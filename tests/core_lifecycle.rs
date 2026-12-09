@@ -410,4 +410,59 @@ mod cli_tests {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["node"]["status"], "running");
     }
+
+    #[test]
+    fn stdin_json_and_inline_report_shortcuts() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let f = Fixture::new();
+        let root = f.root(&[]);
+        let run_stdin = |args: &[&str], payload: &[u8]| -> Value {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_vlv"))
+                .current_dir(f.0.path())
+                .env_remove("VLV_STATE")
+                .env_remove("VLV_ACTOR")
+                .arg("--state")
+                .arg(f.0.path().join("state"))
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(payload).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["ok"], true, "{value}");
+            value
+        };
+
+        let spawned = run_stdin(
+            &["spawn", &root, "--kind", "worker", "--contract", "-", "--as", &root],
+            br#"{"goal":"from stdin","scope":"src","acceptance":"pass"}"#,
+        );
+        let worker = string(&spawned["data"]["node_id"]);
+        f.run(0, &["resume", &worker]);
+
+        f.run(2, &["report", &worker, "--as", &worker]);
+        f.run(2, &["report", &worker, "--status", "blocked", "--as", &worker]);
+        f.run(2, &["report", &worker, "--status", "blocked", "--summary", "   ", "--as", &worker]);
+        f.run(2, &["report", &worker, "--file", "done", "--status", "done", "--summary", "x", "--as", &worker]);
+
+        let blocked = f.run(0, &[
+            "report", &worker, "--status", "blocked", "--summary", "waiting on ask_1", "--as", &worker,
+        ]);
+        assert_eq!(blocked["data"]["status"], "blocked");
+        assert_eq!(f.status("nodes", &worker), "blocked");
+        f.run(0, &["resume", &worker]);
+
+        let done = run_stdin(
+            &["report", &worker, "--file", "-", "--as", &worker],
+            br#"{"status":"done","summary":"completed via stdin","outputs":["a.rs"]}"#,
+        );
+        assert_eq!(done["data"]["status"], "done");
+        assert_eq!(f.status("nodes", &worker), "done");
+    }
 }

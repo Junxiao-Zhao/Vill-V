@@ -144,7 +144,7 @@ Separate execution ordering from result aggregation:
 
 ## 7. Default Report Format
 
-Submit via `vlv report <node> --file <report.json>`:
+Submit via `vlv report <node> --file <report.json|->` (pass `-` to read JSON from stdin) or, for simple reports, `vlv report <node> --status <done|failed|blocked> --summary "<text>"`:
 ```json
 {
   "status": "done | failed | blocked",
@@ -185,46 +185,47 @@ Choose how a parent observes subtree changes per `adapters.md`:
     res = vlv --state <dir> wait <node> --since <cursor> --timeout <s>
     page = res.data
     cursor = page.next_cursor
-    handle page.events (up to 50/page) and page.inbox (returned immediately if open asks exist)
+    handle page.events (up to 50/page) and page.inbox
     if page.has_more: continue immediately with cursor = page.next_cursor
+    if no running/ready children remain and only open asks block progress: stop waiting and end turn
     if page.timed_out: continue wait loop (exit code 0 is normal)
   ```
-  Waiters register per `(node_id, waiter_id)` with `expires_at = now + timeout + grace` and `SIGINT`/`SIGTERM` cleanup; duplicate wake pointers are harmless because `resume <node>` is idempotent.
+  With `--since > 0`, `vlv wait` wakes only on new subtree events (including newly created `ask_created` events) or node termination—it will not hot-spin on previously seen `open` asks while sibling branches are still running (and still includes the full `inbox` snapshot whenever it returns). Waiters register per `(node_id, waiter_id)` with `expires_at = now + timeout + grace` and `SIGINT`/`SIGTERM` cleanup; duplicate wake pointers are harmless because `resume <node>` is idempotent.
 
 ## 10. Human-in-the-Loop Protocol
 
 Questions go straight to the human, answers persist by ID, and affected contract owners are woken directly:
 
-1. **Ask**: Any node runs `vlv ask` (free-text question, optional suggestions, context refs -> `<ask_id>`). Blocking approval gates are simply blocking asks; nodes waiting on an open ask stay out of `vlv next`.
-2. **Notify**: `vlv init --notify <cmd>` triggers an external notification hook on new asks; without a hook, the root node surfaces the open inbox in its report.
-3. **Atomic answer by ID**: Whether the human answers in chat or via CLI, ALWAYS persist via `vlv answer <ask_id>` (atomically closes the ask, records verbatim text/choice/artifact refs, and writes a decision record).
+1. **Ask**: Any node (`thread` or `worker`) runs `vlv ask` (free-text question, optional suggestions, context refs -> `<ask_id>`). Blocking approval gates are simply blocking asks; nodes waiting on an open ask stay out of `vlv next`. `ask` wakes only the node's nearest ancestor `thread` (strict single-hop parent visibility—never bypassing parents to poke `root`).
+2. **Notify & single inbox presenter**: `vlv init --notify <cmd>` triggers an external reminder hook in parallel on new asks. In the main conversation, **`root` is the single designated presenter** of the open inbox (observing subtree `ask_created` via `vlv wait` / `vlv inbox`); non-root intermediate threads do not duplicate-present asks to the human.
+3. **Atomic answer by ID (prefer replying in `root`)**: Prefer having the human reply in **`root`** so `root` wakes natively, records `vlv answer <ask_id>` (atomically closes the ask, records verbatim text/choice/artifact refs, and writes a decision record), and dispatches/resumes all unblocked branches. Whether answered in `root`, in a sub-thread, or via CLI, ALWAYS persist via `vlv answer <ask_id>`.
 4. **Agent-driven wakeup (`blocked` worker recovery)**:
    - A `thread` receiving an answer continues in place.
    - A `worker` MUST preserve `--after` continuity by following this exact sequence:
      1. Worker runs `vlv ask ...` -> receives `<ask_id>`.
-     2. Worker runs `vlv report <node_id> --file blocked_report.json` with `"status": "blocked"` and exits cleanly.
+     2. Worker runs `vlv report <node_id> --status blocked --summary "Waiting on <ask_id>"` (or `--file <report.json|->`) and exits cleanly.
      3. When answered via `vlv answer <ask_id> ...`, `answer` lists `<node_id>` (or its parent `thread`) in `wake`.
      4. The nearest `thread` dispatches a new execution unit with the **same logical `<node_id>`** whose first command is `vlv --state <dir> resume <node_id>`, transitioning `blocked -> running` without breaking downstream `--after` links.
 5. **Decision scope routing**: Decisions declare scope (`self`, `parent_contract`, or `global`). When scope exceeds the current node, `answer` / `decide` outputs the affected contract owner and handle in `wake`; the current agent wakes/notifies that owner directly, skipping intermediate layers (intermediates see the decision in subtree summaries).
 6. **Human unprompted interjection**: When a human gives a direct instruction to a node, first log `vlv decide`. If it goes beyond the node's contract, treat the human instruction as authorization: record `vlv amend --by human` (checking sibling overlap `warnings`) and notify the contract owner. Only pause and `ask` the contract owner if the instruction conflicts with an active sibling's scope.
-7. **Non-deadlocking**: Unblocked sibling branches continue normally; `vlv wait` returns immediately with inbox items whenever the subtree has an unanswered `ask`.
+7. **Non-deadlocking & zero-cost overnight suspension**: Unblocked sibling branches continue normally (`vlv wait` with `--since > 0` sleeps cleanly for sibling events and wakes immediately on new `ask_created` events). Once no `running` or dispatchable sibling nodes remain and all remaining work is blocked on unanswered `open` asks, `root` presents the consolidated open inbox, invites the human to reply directly in `root` to resume, and **ends its turn cleanly** without looping `vlv wait`.
 
 ## 11. CLI Quick Reference, Notes, Resource Slots & Exit Codes
 
 | Command | Purpose |
 | :--- | :--- |
 | `init --goal ... [--roles <f>] [--notify <cmd>] [--new-run]` | Create run & root node (guard against existing active runs) |
-| `spawn <parent> --kind thread\|worker [--role <r>] [--after <id...>] [--gather all\|pick:k] [--round <loop>] --contract <f> [--key <k>]` | Register child node (idempotent with `--key`), emit brief & role hint |
+| `spawn <parent> --kind thread\|worker [--role <r>] [--after <id...>] [--gather all\|pick:k] [--round <loop>] --contract <f\|-> [--key <k>]` | Register child node (idempotent with `--key`), emit brief & role hint (`-` reads stdin) |
 | `resume <node> [--handle <h>] [--model <m>]` | Claim `pending`/`blocked` -> `running` and print bounded summary |
 | `locate [--workspace <dir>] [--handle <h>] [--limit 5]` | Recover active node ID after compaction |
 | `bind <node> --handle <h>` | Record known harness handle on a node |
 | `next [<node>] [--explain]` | List ready / pending-confirmation nodes; `--explain` shows block chains |
 | `event <node> <type> [--data <json>]` | Append custom event |
-| `report <node> --file <report.json>` | Submit report and move node to `done`, `failed`, or `blocked` |
+| `report <node> (--file <f\|-> \| --status <s> --summary <t>)` | Submit report (JSON file/stdin or inline shortcut) and move to `done`, `failed`, or `blocked` |
 | `retry <node> [--reason <text>]` | Reset `failed` -> `pending` preserving history and `--after` |
 | `pick <container> <child>` | Mark a child as selected in a `pick:k` container |
 | `cancel <node> [--reason <text>]` | Prune node & subtree (`cancelled` does not consume `max_rounds`) |
-| `amend <node> --contract <f> --by parent\|human` | Update contract with audit log and overlap warnings |
+| `amend <node> --contract <f\|-> --by parent\|human` | Update contract with audit log and overlap warnings |
 | `ask <node> --question <q>` / `answer <id> --text <t>` / `decide <node> --summary <s>` | Create/resolve asks and record scoped human decisions (`--scope self\|parent_contract\|global`) |
 | `note add <node> --content <t> [--scope <s>] [--supersedes <id>]` / `note list` | Append or query shared knowledge board entries |
 | `lease <node> <resource> [--capacity <n>] [--ttl <s>]` / `release <node> <resource>` | Acquire or release named capacity slots |

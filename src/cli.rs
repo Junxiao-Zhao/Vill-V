@@ -12,7 +12,7 @@ use crate::{
         AmendArgs, AmendBy, AnswerArgs, AskArgs, BindArgs, CancelArgs, DecideArgs, DecisionScope,
         EventArgs, ExportArgs, ExportFormat, GatherPolicy, InboxArgs, InitArgs, LeaseArgs,
         LocateArgs, NextArgs, NodeKind, NoteAddArgs, NoteListArgs, PickArgs, ReleaseArgs,
-        ReportArgs, ResumeArgs, RetryArgs, SpawnArgs, TreeArgs, WaitArgs,
+        ReportArgs, ReportStatus, ResumeArgs, RetryArgs, SpawnArgs, TreeArgs, WaitArgs,
     },
     ops::{collab, execution, lifecycle, views, wait},
     protocol::{render_error, render_success, resolve_state_dir, CommandOutput},
@@ -77,7 +77,15 @@ enum Command {
     /// Append a custom event to a node's log
     Event { node: String, event_type: String, #[arg(long)] data: Option<String> },
     /// Submit a node report and transition to done, failed, or blocked
-    Report { node: String, #[arg(long)] file: PathBuf },
+    Report {
+        node: String,
+        #[arg(long, conflicts_with_all = ["status", "summary"], required_unless_present = "status")]
+        file: Option<PathBuf>,
+        #[arg(long, requires = "summary", conflicts_with = "file", required_unless_present = "file")]
+        status: Option<ReportStatus>,
+        #[arg(long, requires = "status", conflicts_with = "file")]
+        summary: Option<String>,
+    },
     /// Reset a failed node back to pending while preserving history and --after links
     Retry { node: String, #[arg(long)] reason: Option<String> },
     /// Mark a child as selected inside a pick:k container
@@ -184,7 +192,9 @@ impl Command {
             Self::Event { node, event_type, data } => (
                 "event", execution::cmd_event(state, actor, EventArgs { node_id: node, event_type, data }),
             ),
-            Self::Report { node, file } => ("report", execution::cmd_report(state, actor, ReportArgs { node_id: node, file })),
+            Self::Report { node, file, status, summary } => (
+                "report", execution::cmd_report(state, actor, ReportArgs { node_id: node, file, status, summary }),
+            ),
             Self::Retry { node, reason } => ("retry", execution::cmd_retry(state, actor, RetryArgs { node_id: node, reason })),
             Self::Pick { container, child } => (
                 "pick", execution::cmd_pick(state, actor, PickArgs { container_id: container, child_id: child }),

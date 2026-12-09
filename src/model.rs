@@ -343,7 +343,9 @@ pub struct EventArgs {
 
 pub struct ReportArgs {
     pub node_id: String,
-    pub file: PathBuf,
+    pub file: Option<PathBuf>,
+    pub status: Option<ReportStatus>,
+    pub summary: Option<String>,
 }
 
 pub struct RetryArgs {

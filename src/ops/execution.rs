@@ -200,7 +200,27 @@ fn check_gather(conn: &Connection, node: &NodeRecord) -> VlvResult<()> {
 }
 
 pub fn cmd_report(state_dir: &Path, actor: Option<&str>, args: ReportArgs) -> VlvResult {
-    let report: ReportPayload = read_json(&args.file, "report")?;
+    let report: ReportPayload = match (args.file, args.status, args.summary) {
+        (Some(path), None, None) => read_json(&path, "report")?,
+        (None, Some(status), Some(summary)) => {
+            if summary.trim().is_empty() {
+                return Err(VlvError::usage("report summary must not be blank"));
+            }
+            ReportPayload {
+                status,
+                summary,
+                outputs: Vec::new(),
+                score: None,
+                escalations: Vec::new(),
+                followups: Vec::new(),
+            }
+        }
+        _ => {
+            return Err(VlvError::usage(
+                "provide either --file <path|-> or both --status and --summary",
+            ))
+        }
+    };
     write_node(state_dir, actor, &args.node_id, |write| {
         let (tx, node, status) = (write.tx, &write.node, report.status);
         guardrail::check_report(tx, actor, &node.id)?;

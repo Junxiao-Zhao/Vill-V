@@ -109,7 +109,7 @@ mod cli_tests {
 
     #[cfg(unix)]
     #[test]
-    fn ask_notifies_root_and_nearest_thread_with_environment() {
+    fn ask_wakes_only_nearest_thread_and_runs_notify_hook() {
         let f = Fixture::new();
         let hook = r#"printf '%s\n' "$VLV_ASK_ID" "$VLV_NODE_ID" "$VLV_RUN_ID" "$VLV_QUESTION" "$VLV_STATE" > notify-marker"#;
         let init = f.init(&["--notify", hook]);
@@ -117,13 +117,17 @@ mod cli_tests {
         let thread = f.spawn(&root, "thread", &[]);
         let worker = f.running(&thread);
         let leaf = f.running(&worker);
+        let since = f.cursor();
         let ask = f.run(0, &["ask", &leaf, "--question", "Proceed with auth?", "--option", "yes",
             "--option", "no", "--context-ref", "auth.md", "--as", &leaf]);
-        assert_eq!(rows(&ask["data"]["wake"]).len(), 2);
-        for target in [&root, &thread] {
-            assert_eq!(wake(&ask, target), "wake");
-        }
+        assert_eq!(rows(&ask["data"]["wake"]).len(), 1);
+        assert_eq!(wake(&ask, &thread), "wake");
         assert_eq!(ask["data"]["notify_triggered"], true);
+        let root_page = f.wait(&root, since);
+        assert_eq!(root_page["reason"], "open_asks_and_events");
+        assert_eq!(rows(&root_page["events"]).len(), 1);
+        assert_eq!(root_page["events"][0]["event_type"], "ask_created");
+        assert_eq!(rows(&root_page["inbox"]).len(), 1);
         let marker = fs::read_to_string(f.0.path().join("notify-marker")).unwrap();
         let state = f.0.path().join("state");
         assert_eq!(marker.lines().collect::<Vec<_>>(), [
@@ -366,6 +370,34 @@ mod cli_tests {
             .map(|event| event["seq"].as_i64().unwrap()).collect();
         assert_eq!(actual, expected);
         f.run(2, &["wait", &root, "--limit", "51"]);
+    }
+
+    #[test]
+    fn wait_does_not_hot_spin_on_already_seen_open_asks() {
+        let f = Fixture::new();
+        let root = id(&f.init(&[])["root_node_id"]);
+        let branch_a = f.running(&root);
+        let branch_b = f.running(&root);
+        f.run(0, &["ask", &branch_a, "--question", "First question?", "--as", &branch_a]);
+        let first = f.wait(&root, 0);
+        assert_eq!(first["reason"], "open_asks_and_events");
+        assert_eq!(rows(&first["inbox"]).len(), 1);
+        let cursor = first["next_cursor"].as_i64().unwrap();
+
+        let idle = f.wait(&root, cursor);
+        assert_eq!(idle["timed_out"], true);
+        assert_eq!(idle["reason"], "timeout");
+        assert_eq!(idle["events"], json!([]));
+        assert_eq!(rows(&idle["inbox"]).len(), 1);
+
+        let ask2 = f.run(0, &["ask", &branch_b, "--question", "Second question?", "--as", &branch_b]);
+        let woken = f.wait(&root, cursor);
+        assert_eq!(woken["timed_out"], false);
+        assert_eq!(woken["reason"], "open_asks_and_events");
+        assert_eq!(rows(&woken["events"]).len(), 1);
+        assert_eq!(woken["events"][0]["event_type"], "ask_created");
+        assert_eq!(woken["events"][0]["data"]["ask_id"], ask2["data"]["ask_id"]);
+        assert_eq!(rows(&woken["inbox"]).len(), 2);
     }
 
     #[cfg(unix)]

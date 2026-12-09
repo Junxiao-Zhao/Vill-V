@@ -4,7 +4,7 @@ pub mod lifecycle;
 pub mod views;
 pub mod wait;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io::Read, path::Path};
 
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
@@ -21,7 +21,15 @@ use crate::{
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T, VlvError> {
     let usage =
         |err: &dyn std::error::Error| VlvError::usage(format!("{label} {}: {err}", path.display()));
-    let bytes = std::fs::read(path).map_err(|err| usage(&err))?;
+    let bytes = if path == Path::new("-") {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut buf)
+            .map_err(|err| usage(&err))?;
+        buf
+    } else {
+        std::fs::read(path).map_err(|err| usage(&err))?
+    };
     serde_json::from_slice(&bytes).map_err(|err| usage(&err))
 }
 

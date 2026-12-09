@@ -63,7 +63,9 @@ pub fn cmd_wait(
     check_bind_or_event(&conn, actor, &node.id)?;
     if node.status.is_terminal() {
         let page = scan_page(&mut conn, &node.id, args.since, args.limit)?;
-        let reason = page.reason().expect("a terminal node cannot become active");
+        let reason = page
+            .reason(args.since == 0)
+            .expect("a terminal node cannot become active");
         return Ok(wait_output(state_dir, &node.id, reason, page));
     }
 
@@ -96,7 +98,7 @@ pub fn cmd_wait(
             if now >= next_poll {
                 maintain(waiter.conn, &node.run_id)?;
                 page = scan_page(waiter.conn, &node.id, page.next_cursor, args.limit)?;
-                if let Some(reason) = page.reason() {
+                if let Some(reason) = page.reason(args.since == 0) {
                     break reason;
                 }
                 next_poll = now + Duration::from_millis(WAIT_POLL_MS);
@@ -263,12 +265,12 @@ fn wait_output(state_dir: &Path, node_id: &str, reason: &str, page: WaitScanPage
 }
 
 impl WaitScanPage {
-    fn reason(&self) -> Option<&'static str> {
+    fn reason(&self, wake_on_existing_asks: bool) -> Option<&'static str> {
         match (self.inbox.is_empty(), self.events.is_empty()) {
             (false, false) => Some("open_asks_and_events"),
             (true, false) => Some("events"),
-            (false, true) => Some("open_asks"),
-            (true, true) => self.node_is_terminal.then_some("terminal"),
+            (false, true) if wake_on_existing_asks => Some("open_asks"),
+            _ => self.node_is_terminal.then_some("terminal"),
         }
     }
 }

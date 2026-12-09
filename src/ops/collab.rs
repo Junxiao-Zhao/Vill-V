@@ -92,8 +92,7 @@ pub fn cmd_ask(state_dir: &Path, actor: Option<&str>, args: AskArgs) -> Result<C
         let data = json!({"ask_id": ask_id, "node_id": node.id, "blocking": blocking});
         let mut result = output("ask", data);
         let owner = dispatch_owner_thread(tx, &node.id)?;
-        let targets = owner.into_iter().chain([run.root_node_id.clone()]);
-        add_wake(tx, &mut result, targets, actor, event, state_dir)?;
+        add_wake(tx, &mut result, owner, actor, event, state_dir)?;
         result.next_actions.push(answer_action(state_dir, &ask_id, &node.id));
         Ok((result, run, ask_id))
     })?;
