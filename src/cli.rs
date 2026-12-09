@@ -1,9 +1,10 @@
 use std::{
     ffi::OsString,
+    io::IsTerminal,
     path::{Path, PathBuf},
 };
 
-use clap::{error::ErrorKind, Parser, Subcommand};
+use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 
 use crate::{
     error::VlvError,
@@ -17,13 +18,17 @@ use crate::{
     protocol::{render_error, render_success, resolve_state_dir, CommandOutput},
 };
 
+/// Durable state and orchestration CLI for Vill-V
 #[rustfmt::skip]
 #[derive(Parser)]
-#[command(name = "vlv", version)]
+#[command(name = "vlv", version, about = "Durable state and orchestration CLI for Vill-V")]
 struct Cli {
+    /// Path to the shared state directory outside worktrees
     #[arg(long, env = "VLV_STATE", global = true, value_name = "DIR")] state: Option<PathBuf>,
+    /// Acting logical node ID for lightweight tree-relation guardrails
     #[arg(id = "actor", long = "as", env = "VLV_ACTOR", global = true, value_name = "NODE_ID")]
     actor: Option<String>,
+    /// Render human-readable text instead of JSON
     #[arg(long, global = true)] human: bool,
     #[command(subcommand)] command: Command,
 }
@@ -31,6 +36,7 @@ struct Cli {
 #[rustfmt::skip]
 #[derive(Subcommand)]
 enum Command {
+    /// Initialize a new run and root node in the state directory
     Init {
         #[arg(long)] goal: String,
         #[arg(long)] workspace: Option<PathBuf>,
@@ -39,6 +45,7 @@ enum Command {
         #[arg(long)] contract: Option<PathBuf>,
         #[arg(long)] new_run: bool,
     },
+    /// Register a child thread or worker node under a parent
     Spawn {
         parent: String,
         #[arg(long)] kind: NodeKind,
@@ -49,26 +56,37 @@ enum Command {
         #[arg(long)] contract: PathBuf,
         #[arg(long)] key: Option<String>,
     },
+    /// Claim a pending/blocked node and print its bounded context summary
     Resume {
         node: String,
         #[arg(long)] handle: Option<String>,
         #[arg(long)] model: Option<String>,
         #[arg(long, default_value_t = 10)] notes_limit: usize,
     },
+    /// Bind a harness execution handle to an existing node
     Bind { node: String, #[arg(long)] handle: String },
+    /// Locate active candidate nodes by workspace prefix or handle
     Locate {
         #[arg(long)] workspace: Option<PathBuf>,
         #[arg(long)] handle: Option<String>,
         #[arg(long)] all: bool,
         #[arg(long, default_value_t = 5)] limit: usize,
     },
+    /// List ready or pending-confirmation nodes in a subtree
     Next { node: Option<String>, #[arg(long)] explain: bool },
+    /// Append a custom event to a node's log
     Event { node: String, event_type: String, #[arg(long)] data: Option<String> },
+    /// Submit a node report and transition to done, failed, or blocked
     Report { node: String, #[arg(long)] file: PathBuf },
+    /// Reset a failed node back to pending while preserving history and --after links
     Retry { node: String, #[arg(long)] reason: Option<String> },
+    /// Mark a child as selected inside a pick:k container
     Pick { container: String, child: String },
+    /// Cancel a node and cascade cancellation across its subtree
     Cancel { node: String, #[arg(long)] reason: Option<String> },
+    /// Amend a node's contract with an audit record
     Amend { node: String, #[arg(long)] contract: PathBuf, #[arg(long)] by: AmendBy },
+    /// Open a human question or blocking approval gate
     Ask {
         node: String,
         #[arg(long)] question: String,
@@ -76,6 +94,7 @@ enum Command {
         #[arg(long)] context_ref: Vec<String>,
         #[arg(long)] non_blocking: bool,
     },
+    /// Atomically answer an open ask and record a scoped decision
     Answer {
         ask_id: String,
         #[arg(long)] text: String,
@@ -84,6 +103,7 @@ enum Command {
         #[arg(long, default_value = "self")] scope: DecisionScope,
         #[arg(long)] rationale: Option<String>,
     },
+    /// Record an unprompted human decision on a node
     Decide {
         node: String,
         #[arg(long)] summary: String,
@@ -91,22 +111,29 @@ enum Command {
         #[arg(long)] rationale: Option<String>,
         #[arg(long)] artifact: Vec<String>,
     },
+    /// Add or query shared knowledge board notes
     Note { #[command(subcommand)] command: NoteCommand },
+    /// Acquire a named capacity slot for a node
     Lease {
         node: String,
         resource: String,
         #[arg(long)] capacity: Option<u32>,
         #[arg(long)] ttl: Option<u64>,
     },
+    /// Release a previously leased capacity slot
     Release { node: String, resource: String },
+    /// Long-poll for subtree events, open asks, or relay work
     Wait {
         node: String,
         #[arg(long, default_value_t = 0)] since: i64,
         #[arg(long, default_value_t = 30)] timeout: u64,
         #[arg(long, default_value_t = 50)] limit: usize,
     },
+    /// Inspect the node tree and status summary
     Tree { #[arg(long)] run: Option<String>, #[arg(long)] node: Option<String> },
+    /// List open (or all) human asks in a run or subtree
     Inbox { #[arg(long)] run: Option<String>, #[arg(long)] node: Option<String>, #[arg(long)] all: bool },
+    /// Export full run state as JSON or Markdown
     Export {
         #[arg(long)] run: Option<String>,
         #[arg(long, default_value = "json")] format: ExportFormat,
@@ -117,12 +144,14 @@ enum Command {
 #[rustfmt::skip]
 #[derive(Subcommand)]
 enum NoteCommand {
+    /// Append a note to the shared knowledge board
     Add {
         node: String,
         #[arg(long)] content: String,
         #[arg(long, default_value = "*")] scope: String,
         #[arg(long)] supersedes: Option<String>,
     },
+    /// List notes from the shared knowledge board
     List {
         #[arg(long)] run: Option<String>,
         #[arg(long)] node: Option<String>,
@@ -208,17 +237,34 @@ where
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(error) => {
-            use ErrorKind::{DisplayHelp, DisplayVersion};
+            use ErrorKind::{
+                DisplayHelp, DisplayHelpOnMissingArgumentOrSubcommand, DisplayVersion,
+                MissingSubcommand,
+            };
             if matches!(error.kind(), DisplayHelp | DisplayVersion) {
                 print!("{error}");
                 return 0;
+            }
+            if std::io::stdout().is_terminal() {
+                if error.kind() == DisplayHelpOnMissingArgumentOrSubcommand {
+                    print!("{error}");
+                    return 2;
+                }
+                if error.kind() == MissingSubcommand
+                    && !args.iter().skip(1).any(|arg| arg == "note")
+                {
+                    print!("{}", Cli::command().render_help());
+                    return 2;
+                }
             }
             let human = args
                 .iter()
                 .skip(1)
                 .take_while(|arg| *arg != "--")
                 .any(|arg| arg == "--human");
-            return print_error("cli", &VlvError::usage(error.to_string()), human);
+            let raw = error.to_string();
+            let message = raw.strip_prefix("error: ").unwrap_or(&raw);
+            return print_error("cli", &VlvError::usage(message), human);
         }
     };
     let state = match cli
@@ -242,6 +288,8 @@ where
 
 fn print_error(command: &str, error: &VlvError, human: bool) -> i32 {
     println!("{}", render_error(command, error, human));
-    eprintln!("vlv {command}: {error}");
+    if !human {
+        eprintln!("vlv {command}: {error}");
+    }
     error.exit_code()
 }
