@@ -3,7 +3,7 @@ name: villv
 description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI for durable resumable node trees, dependency DAGs, exploration/review loops, shared notes, resource slots, and direct human-in-the-loop escalation.
 ---
 
-# villv — Hierarchical Multi-Agent Orchestration Kernel
+# Vill-V — Hierarchical Multi-Agent Orchestration Kernel
 
 `villv` separates durable orchestration state (`vlv` CLI) from execution units (harness threads and workers). All state transitions, budgets, dependencies, notes, resource slots, and human decisions live in `vlv`; agents make judgments and drive the active harness.
 

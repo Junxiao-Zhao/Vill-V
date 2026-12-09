@@ -1,4 +1,4 @@
-# villv Harness Adapters & Degradation Rules
+# Vill-V Harness Adapters & Degradation Rules
 
 `villv` keeps `SKILL.md` and `patterns/*.md` independent of specific agent runtimes. Use this reference when opening nodes, waking parents, running `vlv wait`, or falling back to timers.
 

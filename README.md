@@ -1,6 +1,6 @@
-# villv
+# Vill-V
 
-`villv` (named after Vill-V / Helix; CLI binary **`vlv`**) is a harness-agnostic **hierarchical multi-agent orchestration meta-skill** paired with a **single-binary Rust state CLI** backed by SQLite WAL.
+**Vill-V** (skill/crate **`villv`**, CLI binary **`vlv`**) is a harness-agnostic **hierarchical multi-agent orchestration meta-skill** paired with a **single-binary Rust state CLI** backed by SQLite WAL.
 
 It separates **durable orchestration state** (node tree, contracts, budgets, `--after` DAGs, `all`/`pick:k` gathering, shared notes, resource leases, and human-in-the-loop asks/decisions) from **agent execution**, enabling clean recovery across crashes, context compaction, and heterogeneous agent harnesses.
 
