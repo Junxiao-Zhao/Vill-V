@@ -105,11 +105,12 @@ coordinator (root thread, run.roles approved at Human Gate #1)
    - Lock `<BASE_SHA>` and clean committed `<HEAD_SHA>`. Spawn a fresh read-only `code_reviewer` (`--round code_review`, `differ_from: [<implementer_ids...>]`) carrying the 4-slot brief and 5-section output contract from [`review-loop.md`](review-loop.md).
    - Exercise **Executor Refusal Right** for pre-existing debt, out-of-allowlist edits, `>= 2`-module cross-cutting band-aids (`Architecture Escalation`), or speculative defensive creep. Seal at the first qualifying review round bound strictly to the diff the reviewer examined (post-review fixes require carrying the disposition ledger into a fresh round before sealing).
 5. **Stage 5 — Safe Rebase, Pre-Push Gate & MR Creation (`--after` code_review)**:
-   - Lock exact 40-char SHAs and back up before any rebase/squash (**NEVER** run `git reset --soft origin/<default>`):
+   - Resolve `TARGET_REF` to the MR's actual target branch/commit (`origin/<default>` for independent MRs, or the locked prerequisite branch/SHA for stacked MRs targeting an unmerged prerequisite). Lock exact 40-char SHAs from `"$TARGET_REF"` and back up before any rebase/squash (**NEVER** run `git reset --soft "$TARGET_REF"` or `git reset --soft origin/<default>`):
      ```sh
-     git fetch origin <default>
-     OLD_BASE=$(git merge-base HEAD origin/<default>)
-     NEW_BASE=$(git rev-parse origin/<default>)
+     # TARGET_REF: origin/<default> for independent MRs, or locked prerequisite ref/SHA for stacked MRs
+     git fetch origin "$TARGET_BRANCH"   # omit for local-only repos without a remote
+     OLD_BASE=$(git merge-base HEAD "$TARGET_REF")
+     NEW_BASE=$(git rev-parse "$TARGET_REF")
      git branch "backup/<mr-slug>-pre-rebase-$(git rev-parse --short HEAD)" HEAD
      ```
      Squash only against locked `$OLD_BASE` before rebase, or against locked `$NEW_BASE` after `git rebase "$NEW_BASE"` completes (`git merge-base HEAD "$NEW_BASE" == $NEW_BASE`). Resolve source conflicts semantically and regenerate generated assets rather than hand-merging them.

@@ -47,7 +47,7 @@ orchestrator (root thread)
   │     ├── hyp_2 (parent/container, budget.max_rounds.iterate: 3)
   │     └── hyp_k (parent/container, budget.max_rounds.iterate: 3)
   │   ──[if 0 picked: container reports failed + negative-result report; orchestrator outputs summary; audit/report stay locked]
-  ├── independent_audit (fresh worker, --after explore_container, role: auditor, differ_from: [picked_ids...])
+  ├── independent_audit (fresh worker, --after explore_container, role: auditor, differ_from: [winning_strategist_iteration_ids...])
   └── final_report (worker, --after independent_audit)
 ```
 
@@ -85,22 +85,28 @@ orchestrator (root thread)
        --kind worker --role strategist --round iterate --contract hyp_1_r1.json --key "hyp-1-r1"
      ```
    - Each `strategist` iteration implements its signal, runs in-sample backtests, logs `report.score`, trial count (`vlv event "$SELF" trial --data '{"trials": 4}'`), and diagnostics, and posts newly discovered pipeline pitfalls via `vlv note add`.
-   - **Resource Slot Discipline (`vlv lease` / `vlv release`)**: Acquire `data_api`, `backtest_slot`, or `gpu` **strictly** around the rate-limited fetch or heavy backtest command, and release immediately afterward — **never** hold slots across coding or analysis:
+   - **Resource Slot Discipline (`vlv lease` / `vlv release`)**: Acquire `data_api`, `backtest_slot`, or `gpu` **strictly** around the rate-limited fetch or heavy backtest command, and release immediately afterward — **never** hold slots across coding or analysis (and never mask `vlv release` failures with `|| true`):
      ```sh
      if vlv --state "$STATE" --as "$SELF" lease backtest_slot; then
        if python3 run_backtest.py --config hyp_1.json; then rc=0; else rc=$?; fi
-       vlv --state "$STATE" --as "$SELF" release backtest_slot || true
-       (exit "$rc")
+       if vlv --state "$STATE" --as "$SELF" release backtest_slot; then rel_rc=0; else rel_rc=$?; fi
+       if [ "$rc" -ne 0 ]; then
+         [ "$rel_rc" -ne 0 ] && printf 'error: release backtest_slot failed (rc=%d)\n' "$rel_rc" >&2
+         (exit "$rc")
+       else
+         (exit "$rel_rc")
+       fi
      else
-       false
+       lease_rc=$?
+       (exit "$lease_rc")
      fi
      ```
      - Slots auto-release when the holder reaches a terminal state (`done`/`cancelled`) or exits `failed`/`blocked`.
      - If a lease times out, `vlv` marks it `"待核实"` (pending verification) rather than silently freeing it; `orchestrator` MUST inspect via harness/host process checks that the timed-out fetch or backtest has actually exited before reclaiming/releasing, preventing silent GPU or API-limit collisions.
-   - `orchestrator` monitors via `vlv wait`, picks up to `m` qualifying strategies (`vlv pick <explore_container> <child>`), and prunes redundant unpicked branches (`vlv cancel <branch>`).
+   - `orchestrator` monitors via `vlv wait`, picks up to `m` qualifying hypothesis containers (`vlv pick <explore_container> <hyp_container>`), and prunes redundant unpicked branches (cancel `pending` branches directly via `vlv cancel <branch>`; for `running` branches, FIRST stop the active harness job and confirm process exit before calling `vlv cancel <branch>` so held resource leases are never freed prematurely).
    - **Zero-Selection Path**: If `0` candidates pass acceptance, `explore_container` reports `status: "failed"` with a structured negative-result report (hypotheses tested, failure causes, dead ends). Downstream `independent_audit` and `final_report` stay **locked**, and `orchestrator` outputs the negative-result summary directly (or escalates via `vlv ask`).
 5. **Stage 5 — `independent_audit` (`worker`, `--after explore_container`)**:
-   - Spawn a **fresh** heterogeneous `auditor` (`role: auditor`, `differ_from: [<picked_child_ids...>]`) reading `vlv export` / event logs and `vlv note list` to execute the §5 adversarial audit:
+   - Spawn a **fresh** heterogeneous `auditor` (`role: auditor`) reading `vlv export` / event logs and `vlv note list` to execute the §5 adversarial audit. While `vlv pick` selects the winning `hyp_*` `orchestrator` containers, `differ_from` MUST list the **specific `strategist` iteration child node IDs** that produced the winning strategy versions (e.g., `["hyp_2_r2", "hyp_4_r1"]`), not the `orchestrator` containers:
      ```json
      {
        "goal": "Adversarial audit of picked strategies for leakage, multiple-testing bias, and OOS validity",
@@ -108,7 +114,7 @@ orchestrator (root thread)
        "acceptance": "OOS net Sharpe >= 0.8, zero look-ahead leaks, trial-adjusted significance verified",
        "budget": { "max_depth": 1 },
        "role": "auditor",
-       "differ_from": ["hyp_2", "hyp_4"],
+       "differ_from": ["hyp_2_r2", "hyp_4_r1"],
        "inputs": ["vlv_export.json", "data/heldout_oos.parquet"]
      }
      ```
@@ -122,7 +128,7 @@ orchestrator (root thread)
 
 ## 5. Check & Verification Nodes
 
-`independent_audit` (`worker`, `--after explore_container`, `role: auditor`, `differ_from: [<selected_children...>]`) runs automatically whenever `>= 1` strategy is picked:
+`independent_audit` (`worker`, `--after explore_container`, `role: auditor`, `differ_from: [<winning_strategist_iteration_ids...>]` — the specific `strategist` child nodes that produced the picked strategy versions, not the `hyp_*` `orchestrator` containers) runs automatically whenever `>= 1` strategy is picked:
 - **Multiple-testing / p-hacking audit**: Count total trials, parameter sweeps, and failed sibling branches from `vlv` events to assess overfitting risk (deflated metrics, parameter-plateau stability).
 - **Leakage & survivorship audit**: Verify feature timestamps precede execution timestamps (zero look-ahead) and cross-check against `vlv note list --scope data`.
 - **Execution realism**: Stress-test slippage, commissions, market impact, and liquidity/turnover capacity.

@@ -9,11 +9,11 @@ All `vlv` commands below assume the platform launcher from `SKILL.md` (`<SKILL_D
 | Capability | T3 Code | Claude Code | Codex CLI | Antigravity |
 | :--- | :--- | :--- | :--- | :--- |
 | **Open Thread** | `t3_thread_launch` | Degrade (`Agent` + `resume`) | Degrade (`spawn_agent` / `vlv resume`) | Degrade (unless T3-hosted) |
-| **Wake Thread** | `t3_thread_send` | `Agent` (`resume` param) | `send_input` | `send_message` |
+| **Wake Thread** | `t3_thread_send` | `SendMessage` (`to`) | `send_input` | `send_message` |
 | **Open Worker** | `delegate_task` (`async`) | `Agent` (fresh) | `spawn_agent` + `wait_agent` | `invoke_subagent` |
-| **Subagent Reuse** | Fresh `delegate_task` for checks | `Agent` (`resume` = weak thread) | `send_input` (= weak thread) | `send_message` (= weak thread) |
+| **Subagent Reuse** | Fresh `delegate_task` for checks | `SendMessage` (`to` = weak thread) | `send_input` (= weak thread) | `send_message` (= weak thread) |
 | **Bg Shell + Notify** | Runtime-dependent | `Bash` (`run_in_background: true`) | Foreground unless confirmed | `run_command` (`NotificationTimeoutSeconds`) |
-| **Timer Fallback** | `schedule_task` | None (use `vlv wait`) | None (use `vlv wait`) | `schedule` |
+| **Timer Fallback** | `schedule_task` | `CronCreate` / `CronDelete` (or `vlv wait`) | None (use `vlv wait`) | `schedule` |
 
 ## 2. Detailed Harness Mappings
 
@@ -34,10 +34,10 @@ All `vlv` commands below assume the platform launcher from `SKILL.md` (`<SKILL_D
 | Capability | Tool & Required Parameters | Operational Notes |
 | :--- | :--- | :--- |
 | **Open Thread** | *Degrade (not native)* | No independent human-chatable top-level thread; run `worker` via `Agent` + `vlv resume <id>`, or use Subagent Reuse below. |
-| **Wake Thread / Reuse** | `Agent` (`resume` parameter) | Pass the previous subagent ID to `Agent` (`resume`) for warm-context continuation (**weakened thread**: loses direct human-to-subagent chat). |
+| **Wake Thread / Reuse** | `SendMessage` (`to` parameter) | Target the existing subagent via `SendMessage` (`to`) to resume/message an existing subagent (**weakened thread**: warm context, no direct human-to-subagent chat). |
 | **Open Worker** | `Agent` | Fresh-context worker; supports `run_in_background: true` or foreground execution. |
 | **Bg Shell + Notify** | `Bash` (`run_in_background: true`) | Runs `vlv wait` in the background and notifies the parent turn when the command finishes. |
-| **Timer Fallback** | *None native* | Use `Bash` (`run_in_background: true`) with `vlv wait` or a foreground `vlv wait` loop. |
+| **Timer Fallback** | `CronCreate` / `CronDelete` (session-scoped) | Use session-scoped `CronCreate` / `CronDelete` when available; when unavailable (or as primary mechanism), fall back to `Bash` (`run_in_background: true`) with `vlv wait` or a foreground `vlv wait` loop. |
 
 ### Codex CLI
 
@@ -68,7 +68,7 @@ Apply the matching degradation whenever a harness lacks a capability; `vlv` sema
    - Direct in-thread human chat is unavailable; route `vlv ask` through `init --notify <cmd>` or the root node's inbox report.
 2. **Workers Cannot Nest (Default) -> Relay Dispatch**:
    - By default, `worker` nodes MUST NOT invoke harness child-spawning tools.
-   - A planning `worker` calls `vlv spawn` (leaving children `pending`) and yields execution without calling `vlv report` (leaving itself `running`); the nearest ancestor `thread` retrieves the `pending` children with `vlv wait` / `vlv next`, dispatches them, and once they settle, dispatches a fresh execution unit with the planning worker's same logical node ID calling `vlv --state <dir> resume <id>` to synthesize results and submit `vlv report`.
+   - A planning `worker` calls `vlv spawn` (leaving children `pending`) and yields execution without calling `vlv report` (leaving itself `running`); relay dispatch is performed by the **nearest ancestor execution unit that actually has child-spawning capability** (typically the nearest ancestor `thread`, or e.g. `root` in `root -> L(thread) -> W(worker) -> C` when `L` degraded to a one-shot `worker` under Rule #1 and workers cannot nest). That capable ancestor retrieves the `pending` children with `vlv wait` / `vlv next`, dispatches them while preserving the original logical parent-child relationship and node IDs in `vlv`, and once they settle, dispatches a fresh execution unit with the planning worker's same logical node ID calling `vlv --state <dir> resume <id>` to synthesize results and submit `vlv report`.
    - Worker-to-worker nesting may be enabled ONLY when a pattern explicitly specifies it AND the active harness supports nested subagents.
 3. **No Background Shell + Completion Notify -> Foreground Blocking `vlv wait`**:
    - Run `vlv --state <dir> wait <node> --since <cursor> --timeout <s>` synchronously in a loop.
@@ -80,14 +80,14 @@ Apply the matching degradation whenever a harness lacks a capability; `vlv` sema
 
 - **Relay Dispatch Flow (flat workers)**:
   1. Planning `worker` (`W1`) calls `vlv --state <dir> spawn W1 --kind worker --contract c1.json --as W1` for each sub-task (`C1`, `C2`) and yields execution **without** calling `vlv report` (leaving `W1` in `running` state).
-  2. Ancestor `thread` (`T0`) wakes from `vlv wait` / `vlv next` seeing the `pending` children (`C1`, `C2`), dispatches them using the harness's **Open Worker** tool with brief pointer `<child_id>`, and waits until they reach `done`.
-  3. Once `W1`'s children settle, `T0` dispatches a fresh execution unit with `W1`'s **same logical node ID** calling `vlv --state <dir> resume W1` to synthesize child results and submit `vlv report W1 --file report.json --as W1` (`status: done`).
+  2. The **nearest ancestor execution unit that actually has child-spawning capability** (`T0`, e.g. the nearest ancestor `thread`, or `root` in `root -> L(thread) -> W1(worker) -> C1/C2` when `L` itself degraded to a one-shot `worker` under Rule #1 and workers cannot nest) wakes from `vlv wait` / `vlv next` seeing the `pending` children (`C1`, `C2`), dispatches them using the harness's **Open Worker** tool with brief pointer `<child_id>` while preserving the original logical parent-child relationship and node IDs in `vlv`, and waits until they reach `done`.
+  3. Once `W1`'s children settle, that same capable ancestor execution unit (`T0`) dispatches a fresh execution unit with `W1`'s **same logical node ID** calling `vlv --state <dir> resume W1` to synthesize child results and submit `vlv report W1 --file report.json --as W1` (`status: done`).
 - **Interruption Verification Flow (spawn-to-claim window)**:
   1. On parent recovery, run `vlv --state <dir> next` and inspect any child still in `pending` or marked `pending_confirmation` ("待确认").
   2. If a `bind` handle is recorded, query the harness first:
      - **T3 Code**: `t3_thread_read` for top-level threads; check conversation/notifications for `delegate_task`.
      - **Antigravity**: check active subagent conversation/state if `conversationId` was bound.
-     - **Claude Code / Codex CLI**: if the harness provides no live handle inspection, treat unverifiable `pending` nodes as `pending_confirmation` and either `cancel` + re-`spawn` (with a new `--key`) or re-dispatch cleanly if idempotency is safe.
+     - **Claude Code / Codex CLI** (or any unverifiable `pending_confirmation` node): if the harness provides no live handle inspection, treat unverifiable `pending` nodes as `pending_confirmation` and follow `SKILL.md` §5's rule — if downstream `--after` nodes reference the `pending_confirmation` node, preserve its logical node ID and re-dispatch `vlv resume <id>` after confirming no live unit is running; only use `cancel` + re-`spawn` (with a new `--key`) when no downstream `--after` depends on it (or when cancelling the dependent chain as well).
 - **Background vs. Foreground `vlv wait` Flow**:
   - **Async background (Antigravity `run_command` / Claude `Bash`)**: Launch `<SKILL_DIR>/bin/vlv --state <dir> wait <node> --since <cursor> --timeout 120` asynchronously and end or continue the turn; handle events when the harness notifies completion, advancing `<cursor>` to `next_cursor` (loop immediately if `has_more: true`).
   - **Foreground fallback (Codex CLI / unverified T3 runtime)**: Run the same `vlv wait --timeout 60` synchronously; exit `0` with `timed_out: true` is normal — advance `--since <next_cursor>` and re-invoke until events or open asks arrive.

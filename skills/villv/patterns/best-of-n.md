@@ -60,20 +60,33 @@ container (--gather pick:1)
      ```
    - If the container contract explicitly permits synthesis, a post-pick `--after` synthesizer (or parent convergence) may port a clean secondary improvement into the winning baseline.
 4. **Zero-Qualifying Path**: If `0` candidates satisfy `acceptance`, do **not** pick a weak fallback. Submit `vlv report "$CONTAINER" --file negative_report.json` with `status: "failed"`, explaining why each candidate failed; downstream `--after` nodes remain locked:
-   ```json
-   {
-     "status": "failed",
-     "summary": "0 of 3 candidates met acceptance threshold (>=75); see per-candidate failures.",
-     "outputs": ["judge/rubric_scores.json"],
-     "escalations": ["Constraints may be over-specified or missing prerequisite API"],
-     "followups": []
-   }
-   ```
+   - **When `judge` ran (`>= 1` `done` candidate, `0` passed acceptance)**: reference `"outputs": ["judge/rubric_scores.json"]`:
+     ```json
+     {
+       "status": "failed",
+       "summary": "0 of 3 candidates met acceptance threshold (>=75); see judge rubric scores.",
+       "outputs": ["judge/rubric_scores.json"],
+       "escalations": ["Constraints may be over-specified or missing prerequisite API"],
+       "followups": []
+     }
+     ```
+   - **When `judge` was skipped (`0` `done` candidates)**: do **not** cite nonexistent `judge/rubric_scores.json`; reference the candidate failure reports/events in `outputs`:
+     ```json
+     {
+       "status": "failed",
+       "summary": "0 of 3 candidates completed (judge skipped); see per-candidate failure reports.",
+       "outputs": ["cand_1/failure_report.json", "cand_2/failure_report.json", "cand_3/failure_report.json"],
+       "escalations": ["All candidates failed before evaluation; inspect candidate failure logs"],
+       "followups": []
+     }
+     ```
 
 ## 4. Human Ask Points
 
 - **Tie-breaker**: Call `vlv ask` if top candidates tie on acceptance criteria with competing trade-offs (e.g., latency vs. maintainability).
-- **All-failed escalation**: Call `vlv ask` when all `N` candidates fail `acceptance`, presenting the judge's diagnostics so the human can relax constraints, supply direction, or abort.
+- **All-failed escalation**: Call `vlv ask` when all `N` candidates fail to qualify:
+  - If `judge` ran (`>= 1` `done` candidate, `0` passed acceptance), present the judge's diagnostics (`judge/rubric_scores.json`).
+  - If `judge` was skipped (`0` `done` candidates), present the candidate failure diagnostics instead so the human can relax constraints, supply direction, or abort.
 
 ## 5. Check & Verification Nodes
 

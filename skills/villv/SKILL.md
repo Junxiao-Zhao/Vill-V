@@ -46,7 +46,7 @@ Select your entry command strictly by what you received:
 | `worker` | Ephemeral, one-shot | No (relay only by default) | None | Brief in -> report out |
 
 - **Logical reconstruction**: Because state lives in `vlv`, a `thread` can always be reconstructed when its execution unit ends or disappears by having a new execution unit run `vlv --state <dir> resume <node>`. Warm thread reuse provides speed and direct human chat, not correctness.
-- **Relay dispatch (default for `worker`)**: By default, a `worker` cannot spawn harness execution units directly. If a `worker` needs to decompose work, it calls `vlv spawn` to register `pending` children and yields execution without calling `vlv report` (leaving itself `running`). The nearest ancestor `thread` picks up those `pending` children from `vlv wait` / `vlv next` and dispatches them; once the children settle, the ancestor `thread` dispatches a fresh execution unit with the planning worker's **same logical node ID** calling `vlv --state <dir> resume <node>` to synthesize child results and submit `vlv report`.
+- **Relay dispatch (default for `worker`)**: By default, a `worker` cannot spawn harness execution units directly. If a `worker` needs to decompose work, it calls `vlv spawn` to register `pending` children and yields execution without calling `vlv report` (leaving itself `running`). The nearest ancestor `thread` (or nearest capable ancestor execution unit when threads degrade; see `adapters.md`) picks up those `pending` children from `vlv wait` / `vlv next` and dispatches them; once the children settle, that capable ancestor dispatches a fresh execution unit with the planning worker's **same logical node ID** calling `vlv --state <dir> resume <node>` to synthesize child results and submit `vlv report`.
 - **Brief-as-pointer**: Keep harness prompts minimal; all context lives in `vlv`. Pass only:
 ```text
 Load skill `villv`.
@@ -92,10 +92,10 @@ Example `--contract <file.json>` and `--roles <roles.json>` payloads:
   "report": "Default 6-field report",
   "pattern": "review-loop",
   "role": "implementer",
-  "differ_from": ["node_prior"],
   "inputs": ["note:n1", "artifact:spec_v1"]
 }
 ```
+*(Optional `differ_from` must reference real existing node IDs — e.g., producer node IDs in `patterns/review-loop.md` — so it is omitted on first spawn.)*
 ```json
 {
   "implementer": "provider=primary; effort=medium",
@@ -129,7 +129,7 @@ pending ──(child resume claims)──▶ running ──▶ done | cancelled 
   5. Synthesize results, submit `vlv report`, and exit (`worker`) or suspend awaiting wake (`thread`).
 - **Spawn-to-claim interruption window**: A child is registered in `pending` before its harness unit is launched and claimed on its first `resume`. On parent recovery:
   - Already claimed (`running` or later) -> follow its current recorded state; NEVER re-spawn.
-  - Still `pending` -> verify via harness (using `bind` handle or harness listing) whether an execution unit already exists. If unverifiable, `resume` marks it `pending_confirmation` ("待确认") so the parent decides whether to re-dispatch or `cancel` + re-spawn.
+  - Still `pending` -> verify via harness (using `bind` handle or harness listing) whether an execution unit already exists. If unverifiable, `resume` marks it `pending_confirmation` ("待确认"). When downstream `--after` dependents already reference that node ID, you MUST **preserve its logical node ID** — verify via harness whether a live unit exists, and if not, re-dispatch using the **same logical node ID** calling `vlv resume <node>`. Only use `vlv cancel` + re-`spawn` (with a new `--key`) when no downstream `--after` depends on that node ID (or when cancelling the dependent chain as well).
 
 ## 6. Dependencies & Gathering
 
@@ -231,7 +231,7 @@ Questions go straight to the human, answers persist by ID, and affected contract
 | `tree` / `inbox` / `export` | Inspect subtree, open asks, or export Markdown/JSON state |
 
 - **Global flags**: `--state <dir>`, `--as <self_node_id>`, `--human`.
-- **Output contract**: Stdout is always a single JSON envelope (`vlv_schema`, `ok`, `command`, `data`, plus optional `warnings` and `next_actions`); diagnostics go to stderr.
+- **Output contract**: In default JSON mode, stdout is a single JSON object containing `vlv_schema`, `ok`, and `command`; callers MUST check `ok` first — when `ok: true`, read command output from `data` (plus optional `warnings`, `next_actions`); when `ok: false`, read failure details from `error` (plus optional `next_actions`). Pass `--human` ONLY for human-readable text output (not JSON parsing). Diagnostics go to stderr.
 - **Exit codes**: `0` success (including `wait` timeout), `2` usage error, `3` rule rejection (budget, unmet dependency, actor guard, `init` blocked), `4` not found, `5` conflict (e.g., `--key` contract mismatch).
 - **Knowledge board (`note`)**: Append-only; pass `--supersedes <id>` to replace stale entries. Contradictory findings coexist; consuming nodes record their synthesis.
 - **Resource slots (`lease`/`release`)**: Acquire only for phases needing scarce capacity; auto-released on terminal states, `failed`, or `blocked`. Lease timeout marks the slot "待核实" (pending verification) so the parent verifies prior work stopped before reclaiming.

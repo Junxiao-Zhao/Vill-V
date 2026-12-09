@@ -28,6 +28,7 @@ producer_r1 ──▶ reviewer_r1 (fresh worker, --round review, differ_from: [p
                     ▼
 producer_r2 ──▶ reviewer_r2 (fresh worker, --round review, differ_from: [producer_r1, producer_r2])
 ```
+- Note: Pass `--after <producer_id>` **only** when the producer is a separate child/sibling node distinct from `$PARENT`. When `$PARENT` itself authored the artifact or applied an inline revision (e.g., `mr_driver` authoring a plan or small inline fix), wait until the artifact is ready and spawn `reviewer` **without `--after`**, while still setting `"differ_from": ["<parent_id>"]` (`vlv spawn` rejects `--after <parent>` with `INVALID_DEPENDENCY`, exit `3`).
 
 ### A. Tool-Enforced Round Cap (`max_rounds.<loop>`)
 Declare `budget.max_rounds.<loop>` (e.g., `max_rounds.review = 3`) on the loop parent and spawn each review attempt with `--round <loop>`:
@@ -43,8 +44,15 @@ Declare `budget.max_rounds.<loop>` (e.g., `max_rounds.review = 3`) on the loop p
 }
 ```
 ```sh
+# When producer is a separate child/sibling node distinct from $PARENT:
 vlv --state "$STATE" --as "$SELF" spawn "$PARENT" \
   --kind worker --role reviewer --after "$PRODUCER_R2" --round review \
+  --contract review_r2.json --key "review-r2"
+
+# When $PARENT itself authored the artifact / inline fix, omit --after (after artifact is ready)
+# and set "differ_from": ["<parent_id>"] in the contract (since --after "$PARENT" exits 3 / INVALID_DEPENDENCY):
+vlv --state "$STATE" --as "$SELF" spawn "$PARENT" \
+  --kind worker --role reviewer --round review \
   --contract review_r2.json --key "review-r2"
 ```
 - `vlv` counts only **non-`cancelled`** nodes per `(parent, loop)`:
