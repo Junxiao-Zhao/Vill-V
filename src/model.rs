@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
+use std::{collections::BTreeMap, fmt, path::PathBuf, str::FromStr};
 
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
@@ -10,6 +10,9 @@ macro_rules! text_enum {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         pub enum $name { $(#[serde(rename = $text)] $variant),+ }
 
+        text_enum!(@impl $name { $($variant => $text),+ });
+    };
+    (@impl $name:ident { $($variant:ident => $text:literal),+ }) => {
         impl $name {
             pub fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $text),+ }
@@ -36,6 +39,21 @@ text_enum!(NodeStatus {
 });
 text_enum!(AmendBy { Parent => "parent", Human => "human" });
 text_enum!(ReportStatus { Done => "done", Failed => "failed", Blocked => "blocked" });
+text_enum!(DecisionScope { SelfScope => "self", ParentContract => "parent_contract", Global => "global" });
+
+impl fmt::Display for DecisionScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Json,
+    Markdown,
+}
+
+text_enum!(@impl ExportFormat { Json => "json", Markdown => "markdown" });
 
 impl NodeStatus {
     pub fn is_terminal(&self) -> bool {
@@ -347,4 +365,80 @@ pub struct AmendArgs {
     pub node_id: String,
     pub contract: PathBuf,
     pub by: AmendBy,
+}
+
+pub struct AskArgs {
+    pub node_id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub context_refs: Vec<String>,
+    pub non_blocking: bool,
+}
+
+pub struct AnswerArgs {
+    pub ask_id: String,
+    pub text: String,
+    pub option: Option<String>,
+    pub artifacts: Vec<String>,
+    pub scope: DecisionScope,
+    pub rationale: Option<String>,
+}
+
+pub struct DecideArgs {
+    pub node_id: String,
+    pub summary: String,
+    pub scope: DecisionScope,
+    pub rationale: Option<String>,
+    pub artifacts: Vec<String>,
+}
+
+pub struct NoteAddArgs {
+    pub node_id: String,
+    pub content: String,
+    pub scope: String,
+    pub supersedes: Option<String>,
+}
+
+pub struct NoteListArgs {
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub scope: Option<String>,
+    pub include_superseded: bool,
+    pub limit: usize,
+}
+
+pub struct LeaseArgs {
+    pub node_id: String,
+    pub resource: String,
+    pub capacity: Option<u32>,
+    pub ttl: Option<u64>,
+}
+
+pub struct ReleaseArgs {
+    pub node_id: String,
+    pub resource: String,
+}
+
+pub struct WaitArgs {
+    pub node_id: String,
+    pub since: i64,
+    pub timeout: u64,
+    pub limit: usize,
+}
+
+pub struct TreeArgs {
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+}
+
+pub struct InboxArgs {
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub all: bool,
+}
+
+pub struct ExportArgs {
+    pub run_id: Option<String>,
+    pub format: ExportFormat,
+    pub out: Option<PathBuf>,
 }

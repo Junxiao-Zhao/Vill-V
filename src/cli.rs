@@ -8,10 +8,12 @@ use clap::{error::ErrorKind, Parser, Subcommand};
 use crate::{
     error::VlvError,
     model::{
-        AmendArgs, AmendBy, BindArgs, CancelArgs, EventArgs, GatherPolicy, InitArgs, LocateArgs,
-        NextArgs, NodeKind, PickArgs, ReportArgs, ResumeArgs, RetryArgs, SpawnArgs,
+        AmendArgs, AmendBy, AnswerArgs, AskArgs, BindArgs, CancelArgs, DecideArgs, DecisionScope,
+        EventArgs, ExportArgs, ExportFormat, GatherPolicy, InboxArgs, InitArgs, LeaseArgs,
+        LocateArgs, NextArgs, NodeKind, NoteAddArgs, NoteListArgs, PickArgs, ReleaseArgs,
+        ReportArgs, ResumeArgs, RetryArgs, SpawnArgs, TreeArgs, WaitArgs,
     },
-    ops::{execution, lifecycle},
+    ops::{collab, execution, lifecycle, views, wait},
     protocol::{render_error, render_success, resolve_state_dir, CommandOutput},
 };
 
@@ -67,6 +69,67 @@ enum Command {
     Pick { container: String, child: String },
     Cancel { node: String, #[arg(long)] reason: Option<String> },
     Amend { node: String, #[arg(long)] contract: PathBuf, #[arg(long)] by: AmendBy },
+    Ask {
+        node: String,
+        #[arg(long)] question: String,
+        #[arg(long)] option: Vec<String>,
+        #[arg(long)] context_ref: Vec<String>,
+        #[arg(long)] non_blocking: bool,
+    },
+    Answer {
+        ask_id: String,
+        #[arg(long)] text: String,
+        #[arg(long)] option: Option<String>,
+        #[arg(long)] artifact: Vec<String>,
+        #[arg(long, default_value = "self")] scope: DecisionScope,
+        #[arg(long)] rationale: Option<String>,
+    },
+    Decide {
+        node: String,
+        #[arg(long)] summary: String,
+        #[arg(long, default_value = "self")] scope: DecisionScope,
+        #[arg(long)] rationale: Option<String>,
+        #[arg(long)] artifact: Vec<String>,
+    },
+    Note { #[command(subcommand)] command: NoteCommand },
+    Lease {
+        node: String,
+        resource: String,
+        #[arg(long)] capacity: Option<u32>,
+        #[arg(long)] ttl: Option<u64>,
+    },
+    Release { node: String, resource: String },
+    Wait {
+        node: String,
+        #[arg(long, default_value_t = 0)] since: i64,
+        #[arg(long, default_value_t = 30)] timeout: u64,
+        #[arg(long, default_value_t = 50)] limit: usize,
+    },
+    Tree { #[arg(long)] run: Option<String>, #[arg(long)] node: Option<String> },
+    Inbox { #[arg(long)] run: Option<String>, #[arg(long)] node: Option<String>, #[arg(long)] all: bool },
+    Export {
+        #[arg(long)] run: Option<String>,
+        #[arg(long, default_value = "json")] format: ExportFormat,
+        #[arg(long)] out: Option<PathBuf>,
+    },
+}
+
+#[rustfmt::skip]
+#[derive(Subcommand)]
+enum NoteCommand {
+    Add {
+        node: String,
+        #[arg(long)] content: String,
+        #[arg(long, default_value = "*")] scope: String,
+        #[arg(long)] supersedes: Option<String>,
+    },
+    List {
+        #[arg(long)] run: Option<String>,
+        #[arg(long)] node: Option<String>,
+        #[arg(long)] scope: Option<String>,
+        #[arg(long)] include_superseded: bool,
+        #[arg(long, default_value_t = 50)] limit: usize,
+    },
 }
 
 impl Command {
@@ -101,6 +164,37 @@ impl Command {
             Self::Amend { node, contract, by } => (
                 "amend", execution::cmd_amend(state, actor, AmendArgs { node_id: node, contract, by }),
             ),
+            Self::Ask { node, question, option, context_ref, non_blocking } => (
+                "ask", collab::cmd_ask(state, actor, AskArgs {
+                    node_id: node, question, options: option, context_refs: context_ref, non_blocking,
+                }),
+            ),
+            Self::Answer { ask_id, text, option, artifact, scope, rationale } => (
+                "answer", collab::cmd_answer(state, actor, AnswerArgs { ask_id, text, option, artifacts: artifact, scope, rationale }),
+            ),
+            Self::Decide { node, summary, scope, rationale, artifact } => (
+                "decide", collab::cmd_decide(state, actor, DecideArgs { node_id: node, summary, scope, rationale, artifacts: artifact }),
+            ),
+            Self::Note { command } => match command {
+                NoteCommand::Add { node, content, scope, supersedes } => (
+                    "note add", collab::cmd_note_add(state, actor, NoteAddArgs { node_id: node, content, scope, supersedes }),
+                ),
+                NoteCommand::List { run, node, scope, include_superseded, limit } => (
+                    "note list", collab::cmd_note_list(state, NoteListArgs { run_id: run, node_id: node, scope, include_superseded, limit }),
+                ),
+            },
+            Self::Lease { node, resource, capacity, ttl } => (
+                "lease", collab::cmd_lease(state, actor, LeaseArgs { node_id: node, resource, capacity, ttl }),
+            ),
+            Self::Release { node, resource } => (
+                "release", collab::cmd_release(state, actor, ReleaseArgs { node_id: node, resource }),
+            ),
+            Self::Wait { node, since, timeout, limit } => (
+                "wait", wait::cmd_wait(state, actor, WaitArgs { node_id: node, since, timeout, limit }),
+            ),
+            Self::Tree { run, node } => ("tree", views::cmd_tree(state, TreeArgs { run_id: run, node_id: node })),
+            Self::Inbox { run, node, all } => ("inbox", views::cmd_inbox(state, InboxArgs { run_id: run, node_id: node, all })),
+            Self::Export { run, format, out } => ("export", views::cmd_export(state, ExportArgs { run_id: run, format, out })),
         }
     }
 }

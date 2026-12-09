@@ -215,6 +215,9 @@ mod cli_tests {
         let other = f.spawn(0, &root, "worker", "auth2", &[]);
         assert!(other["warnings"].is_null());
         let other = string(&other["data"]["node_id"]);
+        let next_id: i64 = f.db().query_row("SELECT next_val FROM id_counters WHERE kind = 'node'", [], |row| row.get(0)).unwrap();
+        f.write("future", json!({"goal":"future", "scope":"", "acceptance":"done", "differ_from":[format!("n{next_id}")]}));
+        assert_eq!(f.spawn(4, &root, "worker", "future", &[])["error"]["code"], "NOT_FOUND");
         f.write("self", json!({"goal":"self", "scope":"", "acceptance":"done", "differ_from":[other]}));
         let init = f.run(3, &["init", "--goal", "new", "--new-run", "--contract", "self"]);
         assert_eq!(init["error"]["code"], "INVALID_DIFFER_FROM");
@@ -307,6 +310,7 @@ mod cli_tests {
         let parent = f.worker(&relay, &[]);
         let upstream = f.worker(&root, &[]);
         let downstream = f.worker(&parent, &["--after", &upstream, "--as", &relay]);
+        f.worker(&parent, &["--after", &upstream, "--as", &relay]);
         let db = f.db();
         db.execute("INSERT INTO waiters VALUES (?1, 'active', ?2, 'now')", params![root, i64::MAX]).unwrap();
         f.run(0, &["resume", &upstream, "--handle", "h-original", "--model", "model-original"]);
@@ -331,7 +335,9 @@ mod cli_tests {
         let mut query = db.prepare("SELECT data_json FROM events WHERE node_id=?1 AND event_type='node_reported' ORDER BY seq").unwrap();
         let rows = query.query_map([&upstream], |r| r.get::<_, String>(0)).unwrap();
         let reports: Vec<Value> = rows.map(|row| serde_json::from_str(&row.unwrap()).unwrap()).collect();
-        assert_eq!(reports, ["failed", "done"].map(report_payload));
+        let mut done = report_payload("done");
+        done["unblocked_dispatch_targets"] = json!([relay]);
+        assert_eq!(reports, [report_payload("failed"), done]);
     }
 
     #[test]

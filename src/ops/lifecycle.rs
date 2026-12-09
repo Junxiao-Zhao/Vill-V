@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension, Params, Row};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::{
     db::{
         append_event, ask_from_row, check_node_blockers, dispatch_owner_thread, get_node, get_run,
         json_column, next_id, node_from_row, now_rfc3339, open_db_existing, open_db_for_init,
-        set_node_status, with_write_tx,
+        query, set_node_status, with_write_tx,
     },
     error::VlvError,
     guardrail::{check_bind_or_event, check_resume, check_spawn},
@@ -29,19 +29,6 @@ fn workspace(raw: Option<PathBuf>) -> Result<PathBuf, VlvError> {
     Ok(normalize_lexical(&resolve_state_dir(
         raw.as_deref().unwrap_or(Path::new(".")),
     )?))
-}
-
-fn query<T>(
-    db: &Connection,
-    sql: &str,
-    params: impl Params,
-    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
-) -> Result<Vec<T>, VlvError> {
-    let mut stmt = db.prepare(sql)?;
-    let rows = stmt
-        .query_map(params, map)?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(rows)
 }
 
 fn resume_action(id: &str, state: &Path, reason: &str) -> NextAction {
@@ -129,13 +116,13 @@ pub fn cmd_init(state_dir: &Path, args: InitArgs) -> Result<CommandOutput, VlvEr
 }
 
 fn spawn_output(
-    tx: &Connection,
     state: &Path,
     node: NodeRecord,
     roles: &BTreeMap<String, String>,
+    ready: bool,
     reused: bool,
     warnings: Vec<WarningItem>,
-) -> Result<CommandOutput, VlvError> {
+) -> CommandOutput {
     let hint = node
         .role
         .as_ref()
@@ -145,13 +132,12 @@ fn spawn_output(
         "brief": format_brief(&node.id, &node.run_id, state, hint), "routing_hint": hint});
     let mut result = output("spawn", data);
     result.warnings = warnings;
-    let ready = node.status == NodeStatus::Pending && check_node_blockers(tx, &node.id)?.is_empty();
     if ready {
         result
             .next_actions
             .push(resume_action(&node.id, state, "claim the spawned node"));
     }
-    Ok(result)
+    result
 }
 
 fn budget_error(limit: &str, id: &str) -> VlvError {
@@ -194,7 +180,10 @@ pub fn cmd_spawn(
                         "spawn key {key} has different inputs"
                     )));
                 }
-                return spawn_output(tx, state_dir, node, &get_run(tx, run)?.roles, true, vec![]);
+                let ready = node.status == NodeStatus::Pending
+                    && check_node_blockers(tx, &node.id)?.is_empty();
+                let roles = get_run(tx, run)?.roles;
+                return Ok(spawn_output(state_dir, node, &roles, ready, true, vec![]));
             }
         }
         if parent.status.is_terminal() {
@@ -274,16 +263,21 @@ pub fn cmd_spawn(
         }
         tx.execute("INSERT INTO contract_revisions(node_id, version, amended_by, actor_node_id, contract_json, created_at)
                     VALUES (?1, 1, 'spawn', ?2, ?3, ?4)", params![id, actor, json, now])?;
+        let ready = check_node_blockers(tx, &id)?.is_empty();
+        let owner = dispatch_owner_thread(tx, &id)?;
         append_event(
             tx,
             run,
             Some(&id),
             "node_spawned",
             actor,
-            &json!({"parent_id": parent.id}),
+            &json!({"parent_id": parent.id, "ready": ready, "dispatch_owner_thread": owner}),
             &now,
         )?;
-        spawn_output(tx, state_dir, get_node(tx, &id)?, &roles, false, warnings)
+        let node = get_node(tx, &id)?;
+        Ok(spawn_output(
+            state_dir, node, &roles, ready, false, warnings,
+        ))
     })
 }
 

@@ -6,11 +6,11 @@ use std::{
 };
 
 use rusqlite::{
-    params, types::Type, Connection, OpenFlags, OptionalExtension, Row, Transaction,
+    params, types::Type, Connection, OpenFlags, OptionalExtension, Params, Row, Transaction,
     TransactionBehavior,
 };
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{
     error::VlvError,
@@ -292,19 +292,113 @@ pub fn nearest_ancestor_thread(
 
 pub use nearest_ancestor_thread as dispatch_owner_thread;
 
+pub(crate) const SUBTREE_CTE: &str = "WITH RECURSIVE subtree(id) AS (
+    SELECT id FROM nodes WHERE id = ?1
+    UNION ALL SELECT n.id FROM nodes n JOIN subtree s ON n.parent_id = s.id
+)";
+
+pub(crate) fn query<T>(
+    db: &Connection,
+    sql: &str,
+    params: impl Params,
+    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, VlvError> {
+    let mut stmt = db.prepare(sql)?;
+    let rows = stmt.query_map(params, map)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn subtree_node_ids(conn: &Connection, root_id: &str) -> Result<Vec<String>, VlvError> {
+    let sql = format!("{SUBTREE_CTE} SELECT id FROM subtree ORDER BY id");
+    query(conn, &sql, [root_id], |row| row.get(0))
+}
+
+pub fn open_asks_in_subtree(conn: &Connection, root_id: &str) -> Result<Vec<AskSummary>, VlvError> {
+    let sql = format!(
+        "{SUBTREE_CTE} SELECT * FROM asks WHERE status = 'open'
+                       AND node_id IN (SELECT id FROM subtree) ORDER BY created_at, id"
+    );
+    query(conn, &sql, [root_id], ask_from_row)
+}
+
+fn mark_overdue_leases(
+    tx: &Transaction<'_>,
+    sql: &str,
+    params: impl Params,
+    now: &str,
+) -> Result<usize, VlvError> {
+    let leases: Vec<(String, String, String, String)> = query(tx, sql, params, |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })?;
+    let mut update = tx.prepare("UPDATE leases SET status = 'needs_verify' WHERE id = ?1")?;
+    for (id, run, resource, holder) in &leases {
+        update.execute([id])?;
+        let kind = "lease_needs_verify";
+        let data = json!({"lease_id": id, "resource": resource, "holder_node_id": holder});
+        append_event(tx, run, Some(holder), kind, None, &data, now)?;
+    }
+    Ok(leases.len())
+}
+
+pub fn expire_overdue_leases(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    resource: Option<&str>,
+    now_ms: i64,
+    now: &str,
+) -> Result<usize, VlvError> {
+    let sql = "SELECT id, run_id, resource, holder_node_id FROM leases
+               WHERE run_id = ?1 AND (?2 IS NULL OR resource = ?2)
+                 AND status = 'active' AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?3 ORDER BY id";
+    mark_overdue_leases(tx, sql, params![run_id, resource, now_ms], now)
+}
+
+pub fn clean_expired_waiters(tx: &Transaction<'_>, now_ms: i64) -> Result<usize, VlvError> {
+    Ok(tx.execute("DELETE FROM waiters WHERE expires_at_ms <= ?1", [now_ms])?)
+}
+
+pub fn has_expired_waiters(conn: &Connection, now_ms: i64) -> Result<bool, VlvError> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM waiters WHERE expires_at_ms <= ?1)";
+    Ok(conn.query_row(sql, [now_ms], |row| row.get(0))?)
+}
+
+pub fn has_overdue_active_leases(
+    conn: &Connection,
+    run_id: &str,
+    now_ms: i64,
+) -> Result<bool, VlvError> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM leases WHERE run_id = ?1 AND status = 'active' AND expires_at_ms <= ?2)";
+    Ok(conn.query_row(sql, params![run_id, now_ms], |row| row.get(0))?)
+}
+
 pub fn set_node_status(
     tx: &Transaction<'_>,
     node_id: &str,
     new_status: NodeStatus,
     now: &str,
 ) -> Result<(), VlvError> {
+    set_node_status_at(tx, node_id, new_status, now, now_epoch_ms())
+}
+
+pub fn set_node_status_at(
+    tx: &Transaction<'_>,
+    node_id: &str,
+    new_status: NodeStatus,
+    now: &str,
+    now_ms: i64,
+) -> Result<(), VlvError> {
     tx.execute(
         "UPDATE nodes SET status = ?1, updated_at = ?2 WHERE id = ?3",
         params![new_status.as_str(), now, node_id],
     )?;
     if new_status.is_terminal() || matches!(new_status, NodeStatus::Failed | NodeStatus::Blocked) {
-        tx.execute("UPDATE leases SET status = 'released', released_at = ?1 WHERE holder_node_id = ?2 AND status = 'active'",
-            params![now, node_id])?;
+        let sql = "SELECT id, run_id, resource, holder_node_id FROM leases
+                   WHERE holder_node_id = ?1 AND status = 'active'
+                     AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2 ORDER BY id";
+        mark_overdue_leases(tx, sql, params![node_id, now_ms], now)?;
+        tx.execute("UPDATE leases SET status = 'released', released_at = ?1
+                    WHERE holder_node_id = ?2 AND status = 'active' AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
+            params![now, node_id, now_ms])?;
     }
     Ok(())
 }
@@ -322,25 +416,14 @@ impl NodeBlockers {
 }
 
 pub fn check_node_blockers(conn: &Connection, node_id: &str) -> Result<NodeBlockers, VlvError> {
-    let mut deps = conn.prepare(
-        "SELECT n.id, n.status FROM node_deps d JOIN nodes n ON n.id = d.dep_node_id
-         WHERE d.node_id = ?1 AND n.status <> 'done' ORDER BY n.id",
-    )?;
-    let unsatisfied_deps = deps
-        .query_map([node_id], |row| {
-            Ok((row.get(0)?, parse_column(row, "status", FromStr::from_str)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-
-    let mut asks = conn.prepare(
-        "SELECT * FROM asks WHERE node_id = ?1 AND status = 'open' AND blocking = 1 ORDER BY created_at, id",
-    )?;
-    let open_blocking_asks = asks
-        .query_map([node_id], ask_from_row)?
-        .collect::<rusqlite::Result<_>>()?;
+    let deps = "SELECT n.id, n.status FROM node_deps d JOIN nodes n ON n.id = d.dep_node_id
+                WHERE d.node_id = ?1 AND n.status <> 'done' ORDER BY n.id";
+    let asks = "SELECT * FROM asks WHERE node_id = ?1 AND status = 'open' AND blocking = 1 ORDER BY created_at, id";
     Ok(NodeBlockers {
-        unsatisfied_deps,
-        open_blocking_asks,
+        unsatisfied_deps: query(conn, deps, [node_id], |row| {
+            Ok((row.get(0)?, parse_column(row, "status", FromStr::from_str)?))
+        })?,
+        open_blocking_asks: query(conn, asks, [node_id], ask_from_row)?,
     })
 }
 
@@ -361,14 +444,14 @@ pub fn list_active_children(
     parent_id: &str,
     exclude_node_id: Option<&str>,
 ) -> Result<Vec<NodeRecord>, VlvError> {
-    let mut query = conn.prepare(
-        "SELECT * FROM nodes WHERE parent_id = ?1 AND status NOT IN ('done', 'cancelled')
-         AND (?2 IS NULL OR id <> ?2) ORDER BY id",
-    )?;
-    let children = query
-        .query_map(params![parent_id, exclude_node_id], node_from_row)?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(children)
+    let sql = "SELECT * FROM nodes WHERE parent_id = ?1 AND status NOT IN ('done', 'cancelled')
+               AND (?2 IS NULL OR id <> ?2) ORDER BY id";
+    query(
+        conn,
+        sql,
+        params![parent_id, exclude_node_id],
+        node_from_row,
+    )
 }
 
 pub fn append_event(
@@ -428,30 +511,46 @@ pub(crate) mod tests {
 
     #[test]
     fn leaving_execution_releases_active_leases() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        seed_node(&conn);
         for status in [
-            NodeStatus::Done,
             NodeStatus::Cancelled,
             NodeStatus::Failed,
             NodeStatus::Blocked,
         ] {
-            conn.execute(
-                "INSERT INTO leases (id, run_id, resource, holder_node_id, status, acquired_at)
-                 VALUES (?1, 'run1', 'gpu', 'n1', 'active', 'before')",
-                [status.as_str()],
-            )
-            .unwrap();
-            with_write_tx(&mut conn, |tx| set_node_status(tx, "n1", status, "now")).unwrap();
-            let lease: (String, String) = conn
-                .query_row(
-                    "SELECT status, released_at FROM leases WHERE id = ?1",
-                    [status.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(lease, ("released".into(), "now".into()));
-            assert_eq!(get_node(&conn, "n1").unwrap().status, status);
+            assert_lease_transition(status, false);
         }
+    }
+
+    #[test]
+    fn leaving_execution_classifies_expired_leases_before_release() {
+        assert_lease_transition(NodeStatus::Done, false);
+        assert_lease_transition(NodeStatus::Done, true);
+    }
+
+    fn assert_lease_transition(status: NodeStatus, poll_first: bool) {
+        let mut conn = Connection::open_in_memory().unwrap();
+        seed_node(&conn);
+        conn.execute_batch(
+            "INSERT INTO leases (id, run_id, resource, holder_node_id, status, acquired_at, expires_at_ms)
+             VALUES ('expired', 'run1', 'gpu', 'n1', 'active', 'before', 1),
+                    ('fresh', 'run1', 'gpu', 'n1', 'active', 'before', 2),
+                    ('no-ttl', 'run1', 'gpu', 'n1', 'active', 'before', NULL);",
+        ).unwrap();
+        if poll_first {
+            let expire = |tx: &Transaction<'_>| expire_overdue_leases(tx, "run1", None, 1, "now");
+            assert_eq!(with_write_tx(&mut conn, expire).unwrap(), 1);
+        }
+        let transition = |tx: &Transaction<'_>| set_node_status_at(tx, "n1", status, "now", 1);
+        with_write_tx(&mut conn, transition).unwrap();
+        let sql = "SELECT status, released_at FROM leases ORDER BY id";
+        let leases: Vec<(String, Option<String>)> =
+            query(&conn, sql, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let released = ("released".into(), Some("now".into()));
+        let expired = ("needs_verify".into(), None);
+        assert_eq!(leases, [expired, released.clone(), released]);
+        let sql = "SELECT data_json FROM events WHERE node_id = 'n1' AND event_type = 'lease_needs_verify'";
+        let events: Vec<Value> = query(&conn, sql, [], |r| json_column(r, "data_json")).unwrap();
+        let event = json!({"lease_id": "expired", "resource": "gpu", "holder_node_id": "n1"});
+        assert_eq!(events, [event]);
+        assert_eq!(get_node(&conn, "n1").unwrap().status, status);
     }
 }
