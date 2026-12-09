@@ -1,5 +1,8 @@
+pub mod collab;
 pub mod execution;
 pub mod lifecycle;
+pub mod views;
+pub mod wait;
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -10,7 +13,7 @@ use serde_json::Value;
 use crate::{
     db,
     error::VlvError,
-    model::Contract,
+    model::{Contract, DecisionScope, NodeRecord, RunRecord},
     path_scope::{paths_overlap, resolve_scope_path},
     protocol::{CommandOutput, WarningItem},
 };
@@ -28,6 +31,21 @@ pub(crate) fn output(command: &'static str, data: Value) -> CommandOutput {
         data,
         warnings: Vec::new(),
         next_actions: Vec::new(),
+        human_override: None,
+    }
+}
+
+pub(crate) fn resolve_decision_owner(
+    node: &NodeRecord,
+    run: &RunRecord,
+    scope: DecisionScope,
+) -> Option<String> {
+    match scope {
+        DecisionScope::SelfScope => None,
+        DecisionScope::ParentContract => {
+            Some(node.parent_id.as_ref().unwrap_or(&run.root_node_id).clone())
+        }
+        DecisionScope::Global => Some(run.root_node_id.clone()),
     }
 }
 
@@ -53,12 +71,12 @@ pub(crate) fn validate_contract_and_warnings(
     let hint = contract.role.as_ref().and_then(|role| roles.get(role));
     for id in &contract.differ_from {
         let run_id = run_id.ok_or_else(|| reject("init contract cannot set differ_from".into()))?;
+        let target = db::get_node(conn, id)?;
         if self_id == Some(id.as_str()) {
             return Err(reject(format!(
                 "differ_from cannot target the node itself ({id})"
             )));
         }
-        let target = db::get_node(conn, id)?;
         if target.run_id != run_id {
             return Err(reject(format!(
                 "differ_from target {id} belongs to another run"

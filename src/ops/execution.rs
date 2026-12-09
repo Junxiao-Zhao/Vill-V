@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, Transaction};
 use serde_json::{json, Value};
 
 use crate::{
-    db,
+    db::{self, SUBTREE_CTE},
     error::VlvError,
     guardrail,
     model::{
@@ -66,18 +66,15 @@ fn invalid_status(node: &NodeRecord, rule: &str) -> VlvError {
 }
 
 fn scan_nodes(conn: &Connection, root: Option<&str>) -> VlvResult<Vec<NodeRecord>> {
-    let sql = "WITH RECURSIVE subtree(id) AS (
-            SELECT id FROM nodes WHERE id = ?1
-            UNION ALL SELECT n.id FROM nodes n JOIN subtree s ON n.parent_id = s.id
-         )
+    let sql = format!(
+        "{SUBTREE_CTE}
          SELECT n.* FROM nodes n WHERE n.id IN (SELECT id FROM subtree)
          OR (?1 IS NULL AND n.run_id IN (
             SELECT r.id FROM runs r JOIN nodes root ON root.id = r.root_node_id
             WHERE root.status NOT IN ('done', 'cancelled')
-         )) ORDER BY n.id";
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map([root], db::node_from_row)?;
-    let nodes: Vec<_> = rows.collect::<Result<_, _>>()?;
+         )) ORDER BY n.id"
+    );
+    let nodes = db::query(conn, &sql, [root], db::node_from_row)?;
     if let Some(root) = root.filter(|_| nodes.is_empty()) {
         return Err(VlvError::not_found(format!("node {root} does not exist")));
     }
@@ -214,14 +211,15 @@ pub fn cmd_report(state_dir: &Path, actor: Option<&str>, args: ReportArgs) -> Vl
             check_gather(tx, node)?;
         }
         db::set_node_status(tx, &node.id, status.into(), &write.now)?;
-        let report = json!(report);
+        let mut report = json!(report);
         let sql = "UPDATE nodes SET last_report_json = ?1 WHERE id = ?2";
         tx.execute(sql, params![report.to_string(), node.id])?;
-        let seq = write.event("node_reported", &report)?;
         let reason = format!("child {} reported {}", node.id, status.as_str());
         let parent = write.wake_other(node.parent_id.as_deref(), reason);
         let mut targets: Vec<_> = parent.into_iter().collect();
         if status == ReportStatus::Done {
+            let mut seen = HashSet::new();
+            let mut unblocked_dispatch_targets = Vec::new();
             let sql = "SELECT d.node_id FROM node_deps d JOIN nodes n ON n.id = d.node_id
                        WHERE d.dep_node_id = ?1 AND n.status = 'pending' ORDER BY d.node_id";
             let mut stmt = tx.prepare(sql)?;
@@ -231,10 +229,15 @@ pub fn cmd_report(state_dir: &Path, actor: Option<&str>, args: ReportArgs) -> Vl
                     continue;
                 }
                 if let Some(owner) = db::dispatch_owner_thread(tx, &id)? {
-                    targets.push((owner, format!("downstream {id} unblocked")));
+                    if seen.insert(owner.clone()) {
+                        unblocked_dispatch_targets.push(owner.clone());
+                        targets.push((owner, format!("downstream {id} unblocked")));
+                    }
                 }
             }
+            report["unblocked_dispatch_targets"] = json!(unblocked_dispatch_targets);
         }
+        let seq = write.event("node_reported", &report)?;
         let data = json!({"node_id": node.id, "status": status, "event_seq": seq});
         write.wake(output("report", data), &targets)
     })

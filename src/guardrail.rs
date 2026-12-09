@@ -3,7 +3,7 @@ use std::{collections::HashSet, path::Path};
 use rusqlite::{params, Connection};
 
 use crate::{
-    db::{is_ancestor, nearest_ancestor_thread},
+    db::{get_node, is_ancestor, nearest_ancestor_thread},
     error::VlvError,
     model::{AmendBy, NodeKind, NodeRecord},
     protocol::{format_resume_command, NextAction, WakeEntry},
@@ -73,6 +73,41 @@ pub fn check_cancel_or_retry(
 
 pub use check_cancel_or_retry as check_bind_or_event;
 pub use check_cancel_or_retry as check_pick;
+
+pub fn check_answer(conn: &Connection, actor: Option<&str>, run_id: &str) -> Result<(), VlvError> {
+    let Some(actor) = actor else {
+        return Ok(());
+    };
+    let node = get_node(conn, actor).map_err(|err| match err {
+        VlvError::NotFound(_) => VlvError::not_found(format!("actor {actor} does not exist")),
+        err => err,
+    })?;
+    if node.run_id != run_id || node.kind != NodeKind::Thread {
+        return Err(VlvError::rule_rejected(
+            "GUARDRAIL_VIOLATION",
+            format!("actor {actor} must be a thread in run {run_id} to answer"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_release(
+    conn: &Connection,
+    actor: Option<&str>,
+    node: &NodeRecord,
+    has_needs_verify: bool,
+) -> Result<(), VlvError> {
+    if !has_needs_verify {
+        return check_cancel_or_retry(conn, actor, &node.id);
+    }
+    ensure_actor_exists(conn, actor)?;
+    if let Some(actor) = actor {
+        if !(node.parent_id.is_none() && actor == node.id || is_ancestor(conn, actor, &node.id)?) {
+            return Err(violation(actor, &node.id));
+        }
+    }
+    Ok(())
+}
 
 pub fn check_amend(
     conn: &Connection,

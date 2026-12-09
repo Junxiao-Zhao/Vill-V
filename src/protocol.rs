@@ -46,6 +46,7 @@ pub struct CommandOutput {
     pub data: Value,
     pub warnings: Vec<WarningItem>,
     pub next_actions: Vec<NextAction>,
+    pub human_override: Option<String>,
 }
 
 pub fn resolve_state_dir(raw: &Path) -> Result<PathBuf, VlvError> {
@@ -81,6 +82,13 @@ pub fn format_retry_command(node_id: &str, state_dir: &Path) -> String {
     )
 }
 
+pub fn format_answer_command(ask_id: &str, state_dir: &Path) -> String {
+    format!(
+        "vlv answer {ask_id} --state {} --text \"...\"",
+        shell_quote_path(state_dir)
+    )
+}
+
 pub fn format_brief(
     node_id: &str,
     run_id: &str,
@@ -100,7 +108,10 @@ pub fn format_brief(
 
 pub fn render_success(output: &CommandOutput, human: bool) -> String {
     if human {
-        let mut text = format!("vlv {} succeeded\n{:#}", output.command, output.data);
+        let mut text = output
+            .human_override
+            .clone()
+            .unwrap_or_else(|| format!("vlv {} succeeded\n{:#}", output.command, output.data));
         for warning in &output.warnings {
             write!(text, "\nWarning [{}]: {}", warning.code, warning.message).unwrap();
         }
