@@ -75,6 +75,7 @@ function Find-CompatibleBinary([string]$Path) {
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
     try {
         $probe = [System.Diagnostics.Process]::Start($info)
     }
@@ -106,11 +107,19 @@ function Find-CompatibleBinary([string]$Path) {
 }
 
 function Invoke-Vlv([string]$FilePath, [string[]]$Arguments) {
-    # Inherit all three standard handles for the business command.
     $info = New-ProcessStartInfo $FilePath $Arguments
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
     $process = [System.Diagnostics.Process]::Start($info)
     try {
+        # Drain stderr concurrently so a full pipe cannot block stdout.
+        $stderrDrain = $process.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
+        while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+            $line
+        }
         $process.WaitForExit()
+        [void]$stderrDrain.GetAwaiter().GetResult()
         $exitCode = $process.ExitCode
     }
     finally {

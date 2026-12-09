@@ -23,18 +23,18 @@ Use `best-of-n` when a single hard problem benefits from diverse independent att
 ```text
 container (--gather pick:1)
   ├── cand_1 (worker, role: cand_a) ──┐
-  ├── cand_2 (worker, role: cand_b) ──┼──(--after cand_1..N)──▶ judge (worker, differ_from: [cand_1..N])
-  └── cand_N (worker, role: cand_c) ──┘                              │
-                                                                     ▼
-                                             parent executes: vlv pick <container> <winner>
+  ├── cand_2 (worker, role: cand_b) ──┼──(after candidates settle)──▶ judge (worker, --after <done_cands>, differ_from: [<done_cands>])
+  └── cand_N (worker, role: cand_c) ──┘                                   │
+                                                                          ▼
+                                                  parent executes: vlv pick <container> <winner>
 ```
 
-1. **Container & Parallel Candidates**: Spawn the container with `--gather pick:1` and register `N` independent candidate workers (no `--after` between candidates). Encourage diversity through distinct `role` hints or `contract.inputs` framing constraints, while isolating candidate output paths (`scope` path lists) so parallel writes never collide.
-2. **Independent Judge (`--after` + `differ_from`)**: Register the `judge` worker depending on all candidates (`--after <cand_1> ... <cand_N>`) with `differ_from: [<cand_1>, ..., <cand_N>]`:
+1. **Container & Parallel Candidates**: Spawn the container with `--gather pick:1` and register `N` independent candidate workers (no `--after` between candidates). Encourage diversity through distinct `role` hints or `contract.inputs` framing constraints, while isolating candidate output paths (`scope` path lists) so parallel writes never collide. If a candidate fails transiently, reset it via `vlv retry <cand>`; if a candidate is permanently non-viable, cancel it via `vlv cancel <cand>`.
+2. **Independent Judge (`--after` + `differ_from` Over Settled Candidates)**: Wait for candidates to settle first. Because `vlv amend` only updates a contract and cannot modify `--after` dependencies (and `cancelled` does not satisfy `--after`), register `judge` only after candidates settle (`0` `done` candidates → skip `judge` and go straight to Step 4's zero-qualifying `failed` + negative-result report; otherwise spawn `judge` with `--after <done_cand_ids...>` and `differ_from: [<done_cand_ids...>]`):
    ```json
    {
-     "goal": "Evaluate candidates cand_1..cand_3 against acceptance rubric and rank them",
-     "scope": { "text": "Read-only inspection of candidate outputs; run verification checks" },
+     "goal": "Evaluate completed candidates cand_1..cand_3 against acceptance rubric and rank them",
+     "scope": "Read-only inspection of candidate outputs; run verification checks",
      "acceptance": "Score correctness (50), edge cases (25), simplicity (15), verification proof (10); pass >= 75",
      "budget": { "max_depth": 1 },
      "role": "judge",
@@ -47,7 +47,6 @@ container (--gather pick:1)
      --kind worker --role judge --after "$CAND_1" "$CAND_2" "$CAND_3" \
      --contract judge.json --key "judge"
    ```
-   - If a candidate fails transiently before judging, either reset it via `vlv retry <cand>` or, if permanently non-viable, cancel it (`vlv cancel <cand>`) and amend the judge's `--after` list (`vlv amend --by parent`) so viable candidates still proceed.
 3. **Evaluation, `vlv pick`, & Cleanup**:
    - The `judge` applies this 4-step verification discipline before scoring:
      1. Run or inspect concrete acceptance tests/checks for every `done` candidate (never trust unverified self-reports).

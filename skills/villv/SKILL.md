@@ -46,7 +46,7 @@ Select your entry command strictly by what you received:
 | `worker` | Ephemeral, one-shot | No (relay only by default) | None | Brief in -> report out |
 
 - **Logical reconstruction**: Because state lives in `vlv`, a `thread` can always be reconstructed when its execution unit ends or disappears by having a new execution unit run `vlv --state <dir> resume <node>`. Warm thread reuse provides speed and direct human chat, not correctness.
-- **Relay dispatch (default for `worker`)**: By default, a `worker` cannot spawn harness execution units directly. If a `worker` needs to decompose work, it calls `vlv spawn` to register `pending` children and exits via `vlv report`; the nearest ancestor `thread` picks up those `pending` nodes from `vlv next` and dispatches them.
+- **Relay dispatch (default for `worker`)**: By default, a `worker` cannot spawn harness execution units directly. If a `worker` needs to decompose work, it calls `vlv spawn` to register `pending` children and yields execution without calling `vlv report` (leaving itself `running`). The nearest ancestor `thread` picks up those `pending` children from `vlv wait` / `vlv next` and dispatches them; once the children settle, the ancestor `thread` dispatches a fresh execution unit with the planning worker's **same logical node ID** calling `vlv --state <dir> resume <node>` to synthesize child results and submit `vlv report`.
 - **Brief-as-pointer**: Keep harness prompts minimal; all context lives in `vlv`. Pass only:
 ```text
 Load skill `villv`.
@@ -63,7 +63,7 @@ Parents define a child's contract on `spawn` via `--contract <file.json>` (9 fie
 | Field | Purpose |
 | :--- | :--- |
 | `goal` | Target outcome to achieve |
-| `scope` | Free-text boundaries + optional path list (path list triggers read-only `warnings` on prefix overlap with active siblings at `spawn`/`amend`) |
+| `scope` | Plain string or `{"description": "...", "paths": [...]}` (directory/file path prefixes compared by path components, not `/**` globs; `paths` triggers read-only `warnings` on prefix overlap with active siblings at `spawn`/`amend`) |
 | `acceptance` | Concrete verification criteria for completion |
 | `budget` | Resource and count limits (see enforced keys below) |
 | `report` | Output requirements (defaults to Section 7) |
@@ -86,7 +86,7 @@ Example `--contract <file.json>` and `--roles <roles.json>` payloads:
 ```json
 {
   "goal": "Implement module A and verify invariants",
-  "scope": { "text": "Only touch module A files", "paths": ["src/mod_a/"] },
+  "scope": { "description": "Only touch module A files", "paths": ["src/mod_a"] },
   "acceptance": "All unit checks pass with zero warnings",
   "budget": { "max_depth": 3, "max_children": 6, "max_rounds.review": 3, "notes": "Keep changes minimal" },
   "report": "Default 6-field report",
@@ -182,10 +182,11 @@ Choose how a parent observes subtree changes per `adapters.md`:
   cursor = 0
   loop:
     res = vlv --state <dir> wait <node> --since <cursor> --timeout <s>
-    cursor = res.next_cursor
-    handle res.events (up to 50/page) and res.inbox (returned immediately if open asks exist)
-    if res.has_more: continue immediately with cursor = res.next_cursor
-    if res.timed_out: continue wait loop (exit code 0 is normal)
+    page = res.data
+    cursor = page.next_cursor
+    handle page.events (up to 50/page) and page.inbox (returned immediately if open asks exist)
+    if page.has_more: continue immediately with cursor = page.next_cursor
+    if page.timed_out: continue wait loop (exit code 0 is normal)
   ```
   Waiters register per `(node_id, waiter_id)` with `expires_at = now + timeout + grace` and `SIGINT`/`SIGTERM` cleanup; duplicate wake pointers are harmless because `resume <node>` is idempotent.
 
@@ -230,7 +231,7 @@ Questions go straight to the human, answers persist by ID, and affected contract
 | `tree` / `inbox` / `export` | Inspect subtree, open asks, or export Markdown/JSON state |
 
 - **Global flags**: `--state <dir>`, `--as <self_node_id>`, `--human`.
-- **Output contract**: Stdout is always a single JSON object (`vlv_schema`, optional `warnings`, `next_actions`); diagnostics go to stderr.
+- **Output contract**: Stdout is always a single JSON envelope (`vlv_schema`, `ok`, `command`, `data`, plus optional `warnings` and `next_actions`); diagnostics go to stderr.
 - **Exit codes**: `0` success (including `wait` timeout), `2` usage error, `3` rule rejection (budget, unmet dependency, actor guard, `init` blocked), `4` not found, `5` conflict (e.g., `--key` contract mismatch).
 - **Knowledge board (`note`)**: Append-only; pass `--supersedes <id>` to replace stale entries. Contradictory findings coexist; consuming nodes record their synthesis.
 - **Resource slots (`lease`/`release`)**: Acquire only for phases needing scarce capacity; auto-released on terminal states, `failed`, or `blocked`. Lease timeout marks the slot "待核实" (pending verification) so the parent verifies prior work stopped before reclaiming.

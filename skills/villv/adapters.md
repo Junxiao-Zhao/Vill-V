@@ -68,7 +68,7 @@ Apply the matching degradation whenever a harness lacks a capability; `vlv` sema
    - Direct in-thread human chat is unavailable; route `vlv ask` through `init --notify <cmd>` or the root node's inbox report.
 2. **Workers Cannot Nest (Default) -> Relay Dispatch**:
    - By default, `worker` nodes MUST NOT invoke harness child-spawning tools.
-   - A planning `worker` calls `vlv spawn` (leaving children `pending`) and exits via `vlv report`; the nearest ancestor `thread` retrieves them with `vlv next` and dispatches them.
+   - A planning `worker` calls `vlv spawn` (leaving children `pending`) and yields execution without calling `vlv report` (leaving itself `running`); the nearest ancestor `thread` retrieves the `pending` children with `vlv wait` / `vlv next`, dispatches them, and once they settle, dispatches a fresh execution unit with the planning worker's same logical node ID calling `vlv --state <dir> resume <id>` to synthesize results and submit `vlv report`.
    - Worker-to-worker nesting may be enabled ONLY when a pattern explicitly specifies it AND the active harness supports nested subagents.
 3. **No Background Shell + Completion Notify -> Foreground Blocking `vlv wait`**:
    - Run `vlv --state <dir> wait <node> --since <cursor> --timeout <s>` synchronously in a loop.
@@ -79,9 +79,9 @@ Apply the matching degradation whenever a harness lacks a capability; `vlv` sema
 ### Concrete Degradation Flows
 
 - **Relay Dispatch Flow (flat workers)**:
-  1. Planning `worker` (`W1`) calls `vlv --state <dir> spawn W1 --kind worker --contract c1.json --as W1` for each sub-task, then calls `vlv report W1 --file report.json --as W1` (`status: done`) and exits.
-  2. Ancestor `thread` (`T0`) wakes from `vlv wait` (seeing `pending` child notification) or `W1`'s wake pointer.
-  3. `T0` calls `vlv --state <dir> next T0`, receives the `pending` sub-nodes (`C1`, `C2`), and dispatches them using the harness's **Open Worker** tool with `--as <child_id>` (remembering `T0` is an ancestor `thread` authorized for relay `spawn` / dispatch).
+  1. Planning `worker` (`W1`) calls `vlv --state <dir> spawn W1 --kind worker --contract c1.json --as W1` for each sub-task (`C1`, `C2`) and yields execution **without** calling `vlv report` (leaving `W1` in `running` state).
+  2. Ancestor `thread` (`T0`) wakes from `vlv wait` / `vlv next` seeing the `pending` children (`C1`, `C2`), dispatches them using the harness's **Open Worker** tool with brief pointer `<child_id>`, and waits until they reach `done`.
+  3. Once `W1`'s children settle, `T0` dispatches a fresh execution unit with `W1`'s **same logical node ID** calling `vlv --state <dir> resume W1` to synthesize child results and submit `vlv report W1 --file report.json --as W1` (`status: done`).
 - **Interruption Verification Flow (spawn-to-claim window)**:
   1. On parent recovery, run `vlv --state <dir> next` and inspect any child still in `pending` or marked `pending_confirmation` ("待确认").
   2. If a `bind` handle is recorded, query the harness first:

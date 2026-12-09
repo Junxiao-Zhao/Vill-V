@@ -83,8 +83,8 @@ export VLV_REPO="<owner>/villv"
 # 1. Initialize a run outside any temporary worktree
 <SKILL_DIR>/bin/vlv --state /path/to/state init --goal "Deliver feature X" --roles roles.json
 
-# 2. Spawn a child worker with a contract JSON file
-<SKILL_DIR>/bin/vlv --state /path/to/state spawn root --kind worker --contract child.json
+# 2. Spawn a child worker using <root_node_id> (e.g., n1) from init's data.root_node_id
+<SKILL_DIR>/bin/vlv --state /path/to/state spawn <root_node_id> --kind worker --contract child.json
 
 # 3. Inside the dispatched child, always resume first (never call init)
 <SKILL_DIR>/bin/vlv --state /path/to/state resume <node_id> --model <model_id>

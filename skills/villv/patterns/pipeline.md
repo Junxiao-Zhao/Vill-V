@@ -46,7 +46,7 @@ stage_b (worker) ──┘
      ```json
      {
        "goal": "Validate built package against schema",
-       "scope": { "text": "Read-only verification of stage_a and stage_b outputs" },
+       "scope": "Read-only verification of stage_a and stage_b outputs",
        "acceptance": "All contract assertions exit 0",
        "budget": { "max_depth": 1 },
        "role": "verifier",

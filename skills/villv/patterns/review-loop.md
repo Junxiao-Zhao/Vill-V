@@ -34,7 +34,7 @@ Declare `budget.max_rounds.<loop>` (e.g., `max_rounds.review = 3`) on the loop p
 ```json
 {
   "goal": "Round 2/3 independent read-only review",
-  "scope": { "text": "Read-only audit of target files; return 5-section review report" },
+  "scope": "Read-only audit of target files; return 5-section review report",
   "acceptance": "Complete 5-section review bound to baseline and disposition ledger",
   "budget": { "max_depth": 1 },
   "role": "reviewer",
@@ -99,7 +99,7 @@ Require every reviewer to output these exact sections in order (write `None` whe
 ## 5. Check & Verification Nodes
 
 - The fresh heterogeneous `reviewer` (`differ_from`) is the round check node.
-- Bind every sealing decision strictly to the exact revision/SHA examined; any post-review modification invalidates prior approval and requires a fresh review round before sealing.
+- Bind every sealing decision strictly to the exact revision/SHA examined; a fresh review round is mandatory whenever the **reviewed diff** changes (if a clean rebase changes only the commit SHA and repository rules confirm the reviewed diff is unchanged, prior approval may be carried forward by recording `<old_SHA> -> <new_SHA>`).
 
 ## 6. Circuit Breakers
 

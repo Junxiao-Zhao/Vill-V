@@ -24,9 +24,9 @@ Register `run.roles` at `vlv init --roles roles.json` and pass `--role <slice_ro
 
 ```text
 parent / container (--gather all)
-  ├── child_1 (worker, scope: [path_a/**], inputs: [spec.md])
-  ├── child_2 (worker, scope: [path_b/**], inputs: [spec.md])
-  └── child_N (worker, scope: [path_c/**], inputs: [spec.md])
+  ├── child_1 (worker, scope: [path_a], inputs: [spec.md])
+  ├── child_2 (worker, scope: [path_b], inputs: [spec.md])
+  └── child_N (worker, scope: [path_c], inputs: [spec.md])
         │
         ▼ (all children reach done)
   single-owner convergence in parent (or --after child_1..child_N verifier)
@@ -36,7 +36,7 @@ parent / container (--gather all)
    ```json
    {
      "goal": "Implement module A according to spec.md",
-     "scope": { "text": "Only touch module A files; no shared snapshots", "paths": ["src/mod_a/**", "tests/mod_a/**"] },
+     "scope": { "description": "Only touch module A files; no shared snapshots", "paths": ["src/mod_a", "tests/mod_a"] },
      "acceptance": "Unit tests for module A pass",
      "budget": { "max_depth": 2 },
      "report": "Include modified files in outputs and commands run in summary",
@@ -49,7 +49,7 @@ parent / container (--gather all)
    vlv --state "$STATE" --as "$SELF" spawn "$CONTAINER" \
      --kind worker --role implementer --contract slice_a.json --key "slice-a"
    ```
-   - `vlv spawn` and `vlv amend` inspect path lists across active (non-terminal) siblings under the same parent and emit read-only `warnings` on prefix overlap. When `warnings` flags an overlap, re-partition via `vlv amend --by parent` or serialize via `--after` before dispatching execution units.
+   - `vlv spawn` and `vlv amend` inspect `scope.paths` as normalized path-component prefixes (not globs—omit `/**`) across active (non-terminal) siblings under the same parent and emit read-only `warnings` on prefix overlap. When `warnings` flags an overlap, re-partition via `vlv amend --by parent` or serialize via `--after` before dispatching execution units.
 2. **Shared Context (`inputs` & `vlv note`)**: Pass stable specs via `contract.inputs` and discovered cross-slice conventions via `vlv note add --scope <topic>` so every child reads bounded active notes on `vlv resume` (and can run `vlv note list` if `omitted_notes > 0`).
 3. **Wait & Recover**: Monitor progress in a loop via `vlv wait`, advancing `--since` with `next_cursor`:
    ```sh

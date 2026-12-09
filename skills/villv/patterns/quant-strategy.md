@@ -42,9 +42,10 @@ orchestrator (root thread)
   ├── hypothesis_gen (worker, --after data_prep) ──▶ k hypotheses + acceptance bars
   ├── [optional] ask (human filters hypotheses & confirms cost/slippage/risk assumptions)
   ├── explore_container (pattern: explore, --gather pick:m, --after hypothesis_gen)
-  │     ├── hyp_1 (strategist: implement → in-sample backtest → score → iterate, max_rounds.iterate)
-  │     ├── hyp_2 (strategist)  ──[brackets fetch/run ONLY with vlv lease data_api / backtest_slot]
-  │     └── hyp_k (strategist)
+  │     ├── hyp_1 (parent/container, budget.max_rounds.iterate: 3)
+  │     │     └── hyp_1_r1..r3 (worker, role: strategist, --round iterate; brackets fetch/run with vlv lease)
+  │     ├── hyp_2 (parent/container, budget.max_rounds.iterate: 3)
+  │     └── hyp_k (parent/container, budget.max_rounds.iterate: 3)
   │   ──[if 0 picked: container reports failed + negative-result report; orchestrator outputs summary; audit/report stay locked]
   ├── independent_audit (fresh worker, --after explore_container, role: auditor, differ_from: [picked_ids...])
   └── final_report (worker, --after independent_audit)
@@ -64,27 +65,35 @@ orchestrator (root thread)
 3. **Stage 3 — Optional Human Checkpoint (`--after hypothesis_gen`)**:
    - Call `vlv ask` so the human can filter hypotheses and confirm transaction-cost, slippage, borrow/funding, and leverage assumptions before launching parallel backtests; record approval via `vlv answer <ask_id>`.
 4. **Stage 4 — `explore_container` (`pattern: explore`, `--gather pick:m`, `--after` prior stage)**:
-   - Spawn `explore_container` (`--kind thread --gather pick:m`) and register one `strategist` child per approved hypothesis with `budget.max_rounds.iterate` (e.g., `3`), referencing `data_prep` outputs and active notes in `contract.inputs`:
+   - Spawn `explore_container` (`--kind thread --gather pick:m`) and register one hypothesis parent/container (`hyp_1`, carrying `"budget": { "max_rounds.iterate": 3 }`) per approved hypothesis, referencing `data_prep` outputs and active notes in `contract.inputs`. Because `vlv` counts `max_rounds.<loop>` across direct children spawned with `--round <loop>` under their round parent, spawn each backtest/refinement iteration as a `strategist` worker under `$HYP_1` with `--round iterate`:
      ```json
      {
        "goal": "Implement and in-sample backtest hypothesis H1",
-       "scope": { "text": "Only modify strategies/hyp_1/**; read-only on shared data", "paths": ["strategies/hyp_1/**"] },
+       "scope": { "description": "Only modify strategies/hyp_1; read-only on shared data", "paths": ["strategies/hyp_1"] },
        "acceptance": "In-sample net Sharpe >= 1.5, maxDD <= 15%, trades >= 120 after configured costs",
-       "budget": { "max_rounds.iterate": 3, "max_depth": 1 },
-       "role": "strategist",
+       "budget": { "max_rounds.iterate": 3, "max_depth": 2 },
+       "role": "orchestrator",
        "inputs": ["data/clean_bars.parquet", "notes/scope:data"]
      }
      ```
      ```sh
-     vlv --state "$STATE" --as "$SELF" spawn "$EXPLORE_ID" \
-       --kind worker --role strategist --round iterate --contract hyp_1.json --key "hyp-1"
+     # Inside $EXPLORE_ID: register hypothesis parent thread
+     vlv --state "$STATE" --as "$EXPLORE_ID" spawn "$EXPLORE_ID" \
+       --kind thread --role orchestrator --contract hyp_1.json --key "hyp-1"
+     # Inside $HYP_1: register each backtest iteration under max_rounds.iterate
+     vlv --state "$STATE" --as "$HYP_1" spawn "$HYP_1" \
+       --kind worker --role strategist --round iterate --contract hyp_1_r1.json --key "hyp-1-r1"
      ```
-   - Each child implements its signal, runs in-sample backtests, logs `report.score`, trial count (`vlv event "$SELF" trial --data '{"trials": 4}'`), and diagnostics, and posts newly discovered pipeline pitfalls via `vlv note add`.
+   - Each `strategist` iteration implements its signal, runs in-sample backtests, logs `report.score`, trial count (`vlv event "$SELF" trial --data '{"trials": 4}'`), and diagnostics, and posts newly discovered pipeline pitfalls via `vlv note add`.
    - **Resource Slot Discipline (`vlv lease` / `vlv release`)**: Acquire `data_api`, `backtest_slot`, or `gpu` **strictly** around the rate-limited fetch or heavy backtest command, and release immediately afterward — **never** hold slots across coding or analysis:
      ```sh
-     vlv --state "$STATE" --as "$SELF" lease backtest_slot
-     python3 run_backtest.py --config hyp_1.json
-     vlv --state "$STATE" --as "$SELF" release backtest_slot
+     if vlv --state "$STATE" --as "$SELF" lease backtest_slot; then
+       if python3 run_backtest.py --config hyp_1.json; then rc=0; else rc=$?; fi
+       vlv --state "$STATE" --as "$SELF" release backtest_slot || true
+       (exit "$rc")
+     else
+       false
+     fi
      ```
      - Slots auto-release when the holder reaches a terminal state (`done`/`cancelled`) or exits `failed`/`blocked`.
      - If a lease times out, `vlv` marks it `"待核实"` (pending verification) rather than silently freeing it; `orchestrator` MUST inspect via harness/host process checks that the timed-out fetch or backtest has actually exited before reclaiming/releasing, preventing silent GPU or API-limit collisions.
@@ -95,7 +104,7 @@ orchestrator (root thread)
      ```json
      {
        "goal": "Adversarial audit of picked strategies for leakage, multiple-testing bias, and OOS validity",
-       "scope": { "text": "Read-only on picked code and full vlv log; execute held-out OOS runner" },
+       "scope": "Read-only on picked code and full vlv log; execute held-out OOS runner",
        "acceptance": "OOS net Sharpe >= 0.8, zero look-ahead leaks, trial-adjusted significance verified",
        "budget": { "max_depth": 1 },
        "role": "auditor",

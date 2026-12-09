@@ -49,16 +49,16 @@ Example `roles.json` passed to `vlv init --roles roles.json` (populate from enab
 
 ```text
 coordinator (root thread, run.roles approved at Human Gate #1)
-  ├── dev_pool (--gather all; NO --after between parallel MRs, even if merge order is serial)
+  ├── [Parallel Development] (direct children under coordinator; NO --after between parallel MRs)
   │     ├── mr_a (thread, isolated worktree)
   │     │     ├── plan + review-loop (max_rounds.plan_review=3, role: plan_reviewer)
   │     │     ├── impl (pattern: fan-out, gather: all, disjoint scope paths) + convergence
   │     │     ├── code_review (pattern: review-loop, max_rounds.code_review=3, differ_from: [impl...])
   │     │     └── delivery_prep (--after code_review: rebase, verify_before_push.py, push/open MR)
   │     └── mr_b (thread; --after mr_a ONLY if B needs A's code/verification)
-  └── merge_queue (serial; never blocks dev_pool)
-        ├── ask (Human Gate #2 bound to mr_a URL + reviewed HEAD_SHA) → merge_a (--after mr_a, ask)
-        └── ask (Human Gate #2 bound to mr_b URL + reviewed HEAD_SHA) → merge_b (--after mr_b, merge_a, ask)
+  └── [Serial Merge Queue] (never blocks Parallel Development)
+        ├── Human Gate #2 (vlv ask bound to mr_a URL + reviewed HEAD_SHA) ──▶ register/dispatch merge_a (--after mr_a)
+        └── Human Gate #2 (vlv ask bound to mr_b URL + reviewed HEAD_SHA) ──▶ register/dispatch merge_b (--after mr_b, merge_a)
 ```
 
 ### Strict Role Boundary (No Recursive Thread Spawning)
@@ -66,11 +66,11 @@ coordinator (root thread, run.roles approved at Human Gate #1)
 - An MR `thread` may **only** spawn `worker` sub-nodes (`--kind worker`) — even when loading `villv` or executing a serial stack (`a -> b -> c`). If work must split into a new independent MR thread, stop and escalate to `coordinator` via `report.escalations` or `vlv ask`.
 
 ### Parallel Development vs. Serial Merge Queue
-- Give independently implementable MRs separate `thread` nodes (`--gather all`) and isolated worktrees with **NO `--after` between them**, even when merge order is sequential:
+- Give independently implementable MRs separate `thread` nodes spawned directly under `$ROOT` (`--gather all`) with isolated worktrees and **NO `--after` between them**, even when merge order is sequential:
   ```sh
-  vlv --state "$STATE" --as "$SELF" spawn "$DEV_POOL" \
+  vlv --state "$STATE" --as "$ROOT" spawn "$ROOT" \
     --kind thread --role mr_driver --contract mr_a.json --key "mr-a"
-  vlv --state "$STATE" --as "$SELF" spawn "$DEV_POOL" \
+  vlv --state "$STATE" --as "$ROOT" spawn "$ROOT" \
     --kind thread --role mr_driver --contract mr_b.json --key "mr-b"
   ```
 - Add `--after <mr_a>` between MR `thread` nodes (or share one worktree with separate per-MR branches, plans, reviews, and merge gates) **only** when a downstream MR (`a -> b -> c`) requires a predecessor's implementation or verification results.
@@ -118,7 +118,10 @@ coordinator (root thread, run.roles approved at Human Gate #1)
      python3 "$VERIFY_HOOK_PATH" \
        --base "$NEW_BASE" \
        --old-base "$OLD_BASE" \
-       --allowlist <allowlist-file-or-globs>
+       --allowlist "$ALLOWLIST_FILE" \
+       --max-lines "$REPO_LINE_BUDGET"
+     # Or pass globs/prefixes directly with repeatable --allow:
+     #   --allow 'src/**' --allow 'README.md'
      ```
      Must exit `0`: clean tree, non-default branch, zero out-of-allowlist files, zero reverse-hunk regressions across `OLD_BASE..NEW_BASE`, and counted lines within repo budget.
    - Push (`git push -u origin <branch>`, or `git push --force-with-lease origin <branch>` after rebase; never bare `--force`). For stacked MRs containing unmerged prerequisite commits, target the prerequisite branch when supported, then retarget after prerequisite merge and apply repo review rules to the resulting diff (if unsupported, hold MR creation until prerequisite merges).
