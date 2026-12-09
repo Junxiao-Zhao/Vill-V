@@ -17,14 +17,12 @@ It separates **durable orchestration state** (node tree, contracts, budgets, `--
         ├── bin/
         │   ├── vlv                # POSIX launcher (`sh`, executable)
         │   └── vlv.ps1            # Windows PowerShell launcher (PS 5.1+ / 7+)
-        └── patterns/              # Composable orchestration templates (7 patterns)
+        └── patterns/              # Composable generic orchestration templates (5 patterns)
             ├── fan-out.md
             ├── pipeline.md
             ├── review-loop.md
             ├── best-of-n.md
-            ├── explore.md
-            ├── mr-delivery.md
-            └── quant-strategy.md
+            └── explore.md
 ```
 
 ## Architecture Highlights
@@ -103,8 +101,8 @@ export VLV_REPO="<owner>/villv"
 | [review-loop.md](skills/villv/patterns/review-loop.md) | Generic | Bounded `max_rounds.<loop>` review cycles with heterogeneous `differ_from` reviewers |
 | [best-of-n.md](skills/villv/patterns/best-of-n.md) | Generic | Parallel `N` candidates + independent judge (`differ_from`) + `gather: pick:1` |
 | [explore.md](skills/villv/patterns/explore.md) | Generic | `gather: pick:k` search, `vlv note` sharing, `cancel` pruning, negative-result `failed` guard |
-| [mr-delivery.md](skills/villv/patterns/mr-delivery.md) | Domain | Multi-MR delivery: Human Gates, parallel MR threads, plan/code review loops, serial Merge Queue |
-| [quant-strategy.md](skills/villv/patterns/quant-strategy.md) | Domain | Data prep, hypothesis gen, `pick:m` backtest exploration w/ resource leases, OOS audit |
+
+Domain-specific workflows (e.g., multi-MR delivery, quantitative strategy research, auto-research) are authored as separate skills or templates composing these 5 generic patterns on top of `villv`.
 
 ## Harness Support
 

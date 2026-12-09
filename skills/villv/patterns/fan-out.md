@@ -85,5 +85,5 @@ parent / container (--gather all)
 
 ## 7. Domain Hooks & Composability
 
-- **Resource throttling**: When parallel workers share a scarce host/API resource, instruct workers to bracket only the contended command with `vlv lease <slot>` / `vlv release <slot>`.
-- **Composability**: Nests cleanly inside a [`pipeline.md`](pipeline.md) stage (`contract.pattern: "fan-out"`), inside [`mr-delivery.md`](mr-delivery.md) implementation, or wrapping per-slice [`review-loop.md`](review-loop.md) containers.
+- **Resource throttling**: When parallel workers share a scarce host/API resource, instruct workers to bracket only the contended command with `vlv lease <node> <slot>` / `vlv release <node> <slot>`.
+- **Composability**: Nests cleanly inside a [`pipeline.md`](pipeline.md) stage (`contract.pattern: "fan-out"`), inside domain workflow implementation stages, or wrapping per-slice [`review-loop.md`](review-loop.md) containers.

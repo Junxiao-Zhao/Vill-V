@@ -205,7 +205,7 @@ Questions go straight to the human, answers persist by ID, and affected contract
      2. Worker runs `vlv report <node_id> --file blocked_report.json` with `"status": "blocked"` and exits cleanly.
      3. When answered via `vlv answer <ask_id> ...`, `answer` lists `<node_id>` (or its parent `thread`) in `wake`.
      4. The nearest `thread` dispatches a new execution unit with the **same logical `<node_id>`** whose first command is `vlv --state <dir> resume <node_id>`, transitioning `blocked -> running` without breaking downstream `--after` links.
-5. **Decision scope routing**: Decisions declare scope (`node`, `parent_contract`, or `global`). When scope exceeds the current node, `answer` / `decide` outputs the affected contract owner and handle in `wake`; the current agent wakes/notifies that owner directly, skipping intermediate layers (intermediates see the decision in subtree summaries).
+5. **Decision scope routing**: Decisions declare scope (`self`, `parent_contract`, or `global`). When scope exceeds the current node, `answer` / `decide` outputs the affected contract owner and handle in `wake`; the current agent wakes/notifies that owner directly, skipping intermediate layers (intermediates see the decision in subtree summaries).
 6. **Human unprompted interjection**: When a human gives a direct instruction to a node, first log `vlv decide`. If it goes beyond the node's contract, treat the human instruction as authorization: record `vlv amend --by human` (checking sibling overlap `warnings`) and notify the contract owner. Only pause and `ask` the contract owner if the instruction conflicts with an active sibling's scope.
 7. **Non-deadlocking**: Unblocked sibling branches continue normally; `vlv wait` returns immediately with inbox items whenever the subtree has an unanswered `ask`.
 
@@ -225,9 +225,9 @@ Questions go straight to the human, answers persist by ID, and affected contract
 | `pick <container> <child>` | Mark a child as selected in a `pick:k` container |
 | `cancel <node> [--reason <text>]` | Prune node & subtree (`cancelled` does not consume `max_rounds`) |
 | `amend <node> --contract <f> --by parent\|human` | Update contract with audit log and overlap warnings |
-| `ask` / `answer <id>` / `decide` | Create/resolve asks and record scoped human decisions |
-| `note add\|list [--scope <s...>] [--supersedes <id>]` | Append or query shared knowledge board entries |
-| `lease <resource>` / `release <resource>` | Acquire or release named capacity slots |
+| `ask <node> --question <q>` / `answer <id> --text <t>` / `decide <node> --summary <s>` | Create/resolve asks and record scoped human decisions (`--scope self\|parent_contract\|global`) |
+| `note add <node> --content <t> [--scope <s>] [--supersedes <id>]` / `note list` | Append or query shared knowledge board entries |
+| `lease <node> <resource> [--capacity <n>] [--ttl <s>]` / `release <node> <resource>` | Acquire or release named capacity slots |
 | `wait <node> --since <cursor> --timeout <s>` | Long-poll subtree changes with bounded cursor pagination |
 | `tree` / `inbox` / `export` | Inspect subtree, open asks, or export Markdown/JSON state |
 
@@ -236,4 +236,4 @@ Questions go straight to the human, answers persist by ID, and affected contract
 - **Exit codes**: `0` success (including `wait` timeout), `2` usage error, `3` rule rejection (budget, unmet dependency, actor guard, `init` blocked), `4` not found, `5` conflict (e.g., `--key` contract mismatch).
 - **Knowledge board (`note`)**: Append-only; pass `--supersedes <id>` to replace stale entries. Contradictory findings coexist; consuming nodes record their synthesis.
 - **Resource slots (`lease`/`release`)**: Acquire only for phases needing scarce capacity; auto-released on terminal states, `failed`, or `blocked`. Lease timeout marks the slot "待核实" (pending verification) so the parent verifies prior work stopped before reclaiming.
-- **References**: See [adapters.md](adapters.md) for harness mappings/degradation and `patterns/` (`fan-out.md`, `pipeline.md`, `review-loop.md`, `best-of-n.md`, `explore.md`, plus domain templates) for reusable topologies.
+- **References**: See [adapters.md](adapters.md) for harness mappings/degradation and `patterns/` (`fan-out.md`, `pipeline.md`, `review-loop.md`, `best-of-n.md`, `explore.md`) for reusable topologies; author domain-specific workflows as separate skills composing them.

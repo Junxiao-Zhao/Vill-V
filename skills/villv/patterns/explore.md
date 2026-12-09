@@ -50,8 +50,8 @@ explore_container (--gather pick:k)
 2. **Shared Knowledge Board (`vlv note`)**:
    - Branches share validated data quirks, environment constraints, and failed paths in real time so siblings avoid repeating dead ends:
      ```sh
-     vlv --state "$STATE" --as "$SELF" note add --scope "<domain>" \
-       --text "Approach X diverges when input variance < 1e-4; skip variants without normalization"
+     vlv --state "$STATE" --as "$SELF" note add "$SELF" --scope "<domain>" \
+       --content "Approach X diverges when input variance < 1e-4; skip variants without normalization"
      ```
    - Inspect omitted notes on demand via `vlv --state "$STATE" note list --scope "<domain>"` whenever `vlv resume` reports `omitted_notes > 0`.
    - When a later branch corrects or refines an earlier note, supersede it via `--supersedes <old_note_id>`. Contradictory observations remain side-by-side in the board (no tool-enforced `disputed` state); downstream consumers evaluate both notes and record which conclusion they adopted and why in their `report.summary`.
@@ -103,5 +103,5 @@ explore_container (--gather pick:k)
 
 ## 7. Domain Hooks & Composability
 
-- **Resource slots**: When branches contend on scarce hardware or API limits, require branches to hold `vlv lease <slot>` / `vlv release <slot>` strictly around the contended execution step.
-- **Composability**: Nests inside [`pipeline.md`](pipeline.md) or [`quant-strategy.md`](quant-strategy.md); individual branches may internally nest [`review-loop.md`](review-loop.md) or bounded iterative refinement.
+- **Resource slots**: When branches contend on scarce hardware or API limits, require branches to hold `vlv lease <node> <slot>` / `vlv release <node> <slot>` strictly around the contended execution step.
+- **Composability**: Nests inside [`pipeline.md`](pipeline.md) or domain research/exploration workflow skills; individual branches may internally nest [`review-loop.md`](review-loop.md) or bounded iterative refinement.

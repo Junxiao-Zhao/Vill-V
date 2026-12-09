@@ -7,7 +7,7 @@ Iterative produce/revise ↔ fresh read-only independent review loop with tool-e
 Use `review-loop` for any high-value plan, diff, specification, or analysis requiring independent defect discovery, scope discipline, and verified convergence across bounded rounds.
 
 **When NOT to use:**
-- Low-risk mechanical edits meeting an explicit exemption predicate defined by the parent template (e.g., [`mr-delivery.md`](mr-delivery.md) plan-review exemption).
+- Low-risk mechanical edits meeting an explicit exemption predicate defined by the parent template or domain workflow.
 - Selecting one winner among competing parallel drafts — use [`best-of-n.md`](best-of-n.md).
 
 ## 2. Roles & Routing (`run.roles`)
@@ -129,4 +129,4 @@ Track these metrics in the `driver`'s ledger after every round. Stop immediately
 ## 7. Domain Hooks & Composability
 
 - **Domain hooks**: Repositories may supply binding review policies (e.g., `REVIEW.md` / `AGENTS.md`) in Slot 3 and customize the sealing gate.
-- **Composability**: Nested inside [`pipeline.md`](pipeline.md) stages and [`mr-delivery.md`](mr-delivery.md) (for both Plan Review and Code Review loops).
+- **Composability**: Nested inside [`pipeline.md`](pipeline.md) stages and domain workflow skills (for plan, design, or code review loops).
