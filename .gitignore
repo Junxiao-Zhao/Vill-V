@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+
+# Local design & planning artifacts (never tracked in git)
+.planning/
+.superpowers/
+
+# OS & editor junk
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local state databases / temp artifacts
+*.db
+*.db-wal
+*.db-shm
