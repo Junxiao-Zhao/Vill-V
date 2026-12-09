@@ -29,7 +29,7 @@ parent / container (--gather all)
   └── child_N (worker, scope: [path_c], inputs: [spec.md])
         │
         ▼ (all non-cancelled children reach done)
-  single-owner convergence in parent (or --after child_1..child_N verifier)
+  single-owner convergence in container (optional external --after <container> verifier)
 ```
 
 1. **Disjoint `scope` Contracts**: Create a contract JSON per slice with explicit `scope` path lists and shared `inputs`:
@@ -74,7 +74,7 @@ parent / container (--gather all)
 
 - **Pre-dispatch overlap check**: Inspect `warnings` on every `vlv spawn` / `vlv amend` for sibling path collisions.
 - **No shared-artifact races**: Explicitly prohibit workers from editing global lockfiles, generated registries, or shared snapshots.
-- **Post-convergence verification (optional)**: Attach a downstream `--after <child_1> ... <child_N>` verifier (`differ_from: [<child_1>, ...]`) or nest [`review-loop.md`](review-loop.md) on the converged deliverable.
+- **Post-convergence verification (optional)**: Attach a downstream verifier **outside** the fan-out container with `--after <container>` (`differ_from: [<child_1>, ...]`—so it waits for parent convergence and never deadlocks if a child is `cancelled`), or nest [`review-loop.md`](review-loop.md) on the converged deliverable.
 
 ## 6. Circuit Breakers
 

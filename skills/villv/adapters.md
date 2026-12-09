@@ -80,7 +80,7 @@ Apply the matching degradation whenever a harness lacks a capability; `vlv` sema
 
 - **Relay Dispatch Flow (flat workers)**:
   1. Planning `worker` (`W1`) calls `vlv --state <dir> spawn W1 --kind worker --contract c1.json --as W1` for each sub-task (`C1`, `C2`) and yields execution **without** calling `vlv report` (leaving `W1` in `running` state).
-  2. The **nearest ancestor execution unit that actually has child-spawning capability** (`T0`, e.g. the nearest ancestor `thread`, or `root` in `root -> L(thread) -> W1(worker) -> C1/C2` when `L` itself degraded to a one-shot `worker` under Rule #1 and workers cannot nest) wakes from `vlv wait` / `vlv next` seeing the `pending` children (`C1`, `C2`), dispatches them using the harness's **Open Worker** tool with brief pointer `<child_id>` while preserving the original logical parent-child relationship and node IDs in `vlv`, and waits until they reach `done`.
+  2. The **nearest ancestor execution unit that actually has child-spawning capability** (`T0`, e.g. the nearest ancestor `thread`, or `root` in `root -> L(thread) -> W1(worker) -> C1/C2` when `L` itself degraded to a one-shot `worker` under Rule #1 and workers cannot nest) wakes from `vlv wait` / `vlv next` seeing the `pending` children (`C1`, `C2`), dispatches them using the harness's **Open Worker** tool with brief pointer `<child_id>` while preserving the original logical parent-child relationship and node IDs in `vlv`, and waits until they satisfy `SKILL.md` §6's `all` gather rule (all non-`cancelled` children `done`).
   3. Once `W1`'s children settle, that same capable ancestor execution unit (`T0`) dispatches a fresh execution unit with `W1`'s **same logical node ID** calling `vlv --state <dir> resume W1` to synthesize child results and submit `vlv report W1 --file report.json --as W1` (`status: done`).
 - **Interruption Verification Flow (spawn-to-claim window)**:
   1. On parent recovery, run `vlv --state <dir> next` and inspect any child still in `pending` or marked `pending_confirmation` ("待确认").
@@ -128,5 +128,5 @@ Run `<SKILL_DIR>/bin/vlv --state <STATE_DIR> resume <TARGET_NODE_ID>` and inspec
 
 **Proactive Parent Callback Rule (for harnesses where launched threads do not auto-wake their launcher, e.g. T3 Code)**:
 ```markdown
-Before ending your turn on an ask, blocked state, circuit breaker, or completion, inspect the `wake` list from `vlv` output. For every entry with `action: wake`, deliver the wake pointer above to its handle using the harness's Wake Thread tool.
+Before ending your turn on an ask, blocked state, circuit breaker, or completion, inspect the `wake` list from `vlv` output per `SKILL.md` §9: send the wake pointer above using the harness's Wake Thread tool **only** for entries with `action: wake` and a non-null `handle`; when `handle` is `null`, rely on the parent's `vlv wait` or periodic timer fallback.
 ```

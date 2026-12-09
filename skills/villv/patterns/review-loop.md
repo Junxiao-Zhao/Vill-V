@@ -56,7 +56,7 @@ vlv --state "$STATE" --as "$SELF" spawn "$PARENT" \
   --contract review_r2.json --key "review-r2"
 ```
 - `vlv` counts only **non-`cancelled`** nodes per `(parent, loop)`:
-  - If a reviewer crashes or times out without returning a valid 5-section review, run `vlv cancel <rev_id>` before re-spawning with the same `--round <loop>` and a **new `--key`** (e.g., `--key "review-r2-b"`), because `vlv spawn` looks up `(parent, key)` across all nodes including `cancelled` and would otherwise return `idempotent_reused: true` on the cancelled node whose `resume` fails with `TERMINAL_NODE`. Only reuse the exact same `--key` when retrying the identical `spawn` request itself, or reset a transient error in place via `vlv retry <rev_id>` — neither `cancel` + new-key replacement nor `retry` consumes an extra round.
+  - If a reviewer crashes or times out without returning a valid 5-section review, run `vlv cancel <rev_id>` before re-spawning with the same `--round <loop>` and a **new `--key`** (e.g., `--key "review-r2-b"`), because `vlv spawn` looks up `(parent, key)` across all nodes including `cancelled` and would otherwise return `idempotent_reused: true` on the cancelled node; calling `vlv resume` on a `cancelled` node returns exit code `0` (`ok: true`) with a `TERMINAL_NODE` warning while leaving the node `cancelled` (do NOT rely on a non-zero exit code to detect that the node cannot continue). Only reuse the exact same `--key` when retrying the identical `spawn` request itself, or reset a transient error in place via `vlv retry <rev_id>` — neither `cancel` + new-key replacement nor `retry` consumes an extra round.
   - Attempting to spawn beyond `max_rounds.<loop>` exits `3` (rule rejection).
 
 ### B. Fresh Reviewer & 4-Slot Review Brief
