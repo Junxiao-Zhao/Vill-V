@@ -221,6 +221,7 @@ mod cli_tests {
         let f = Fixture::new();
         let root = id(&f.init(&[])["root_node_id"]);
         let (first, second, third) = (f.running(&root), f.running(&root), f.running(&root));
+        assert_eq!(f.run(2, &["lease", &first, "gpu", "--ttl", "0"])["error"]["code"], "USAGE_ERROR");
         f.run(0, &["lease", &first, "gpu", "--capacity", "2"]);
         assert_eq!(f.run(0, &["lease", &second, "gpu"])["data"]["capacity"], 2);
         assert_eq!(f.run(5, &["lease", &third, "gpu", "--capacity", "5"])["error"]["code"], "CONFLICT");
@@ -235,6 +236,11 @@ mod cli_tests {
         f.expire(&holder);
         assert_eq!(f.run(3, &["lease", &other, "gpu"])["error"]["code"], "RESOURCE_EXHAUSTED");
         f.assert_needs_verify(&holder, "gpu");
+        let tree = f.run(0, &["tree", "--node", &holder]);
+        let leases = rows(&tree["data"]["tree"][0]["active_leases"]);
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0]["resource"], "gpu");
+        assert_eq!(leases[0]["status"], "needs_verify");
 
         f.run(0, &["lease", &other, "sensor", "--ttl", "60"]);
         f.expire(&other);
@@ -243,6 +249,23 @@ mod cli_tests {
         let release = f.run(0, &["release", &other, "sensor", "--as", &root]);
         assert_eq!(release["data"]["reclaimed_needs_verify"], true);
         assert_eq!(f.lease_status(&other, "sensor"), "released");
+    }
+
+    #[test]
+    fn unauthorized_release_does_not_commit_expiration() {
+        let f = Fixture::new();
+        let root = id(&f.init(&[])["root_node_id"]);
+        let (holder, sibling) = (f.running(&root), f.running(&root));
+        f.run(0, &["lease", &holder, "gpu", "--ttl", "60"]);
+        f.expire(&holder);
+        let since = f.cursor();
+        for (actor, code, error) in [(sibling.as_str(), 3, "GUARDRAIL_VIOLATION"), ("n999", 4, "NOT_FOUND")] {
+            assert_eq!(f.run(code, &["release", &holder, "gpu", "--as", actor])["error"]["code"], error);
+            assert_eq!(f.lease_status(&holder, "gpu"), "active");
+            assert_eq!(f.cursor(), since);
+        }
+        f.run(4, &["release", &sibling, "gpu"]);
+        f.assert_needs_verify(&holder, "gpu");
     }
 
     #[test]
@@ -422,7 +445,7 @@ mod cli_tests {
         let wrapped = f.run(0, &md_args);
         let markdown = wrapped["data"]["markdown"].as_str().unwrap();
         assert!(markdown.starts_with('#') && markdown.contains("Contract Revisions"));
-        assert_eq!(f.human(&md_args).trim_end(), markdown.trim_end());
+        assert_eq!(f.human(&md_args), format!("{}\n", markdown.trim_end_matches('\n')));
         let written = f.run(0, &[&md_args[..], &["--out", "snapshot.md"]].concat());
         let saved = fs::read_to_string(f.0.path().join("snapshot.md")).unwrap();
         assert_eq!(saved, markdown);

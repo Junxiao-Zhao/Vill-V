@@ -24,7 +24,7 @@ pub fn cmd_tree(state_dir: &Path, args: TreeArgs) -> Result<CommandOutput, VlvEr
                 (SELECT COUNT(*) FROM asks WHERE node_id = n.id AND status = 'open') AS open_asks_count,
                 (SELECT json_group_array(json_object('id', id, 'resource', resource, 'capacity', capacity,
                             'status', status, 'expires_at_ms', expires_at_ms))
-                 FROM leases WHERE holder_node_id = n.id AND status = 'active') AS active_leases_json
+                 FROM leases WHERE holder_node_id = n.id AND status IN ('active', 'needs_verify')) AS active_leases_json
          FROM nodes n WHERE (?1 IS NULL OR n.id IN subtree) AND (?2 IS NULL OR n.run_id = ?2)
          ORDER BY n.depth DESC, n.id"
     );
@@ -77,7 +77,7 @@ fn check_scope(db: &Connection, node: Option<&str>, run: Option<&str>) -> Result
     Ok(())
 }
 
-pub(super) fn answer_action(state_dir: &Path, ask_id: &str, node_id: &str) -> NextAction {
+pub(crate) fn answer_action(state_dir: &Path, ask_id: &str, node_id: &str) -> NextAction {
     NextAction {
         kind: "answer".into(),
         node_id: Some(node_id.into()),
@@ -124,7 +124,7 @@ pub fn cmd_export(state_dir: &Path, args: ExportArgs) -> Result<CommandOutput, V
         return Ok(output("export", data));
     }
     let mut out = output("export", json!({"format": format, "markdown": raw}));
-    out.human_override = Some(raw);
+    out.human_override = Some(raw.trim_end_matches('\n').into());
     Ok(out)
 }
 

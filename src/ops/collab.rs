@@ -6,10 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-use super::{output, resolve_decision_owner, warning};
+use super::{output, resolve_decision_owner, views::answer_action, warning};
 use crate::{
     db::{
         append_event, check_node_blockers, dispatch_owner_thread, expire_overdue_leases, get_node,
@@ -26,7 +26,7 @@ use crate::{
         NoteListArgs, ReleaseArgs,
     },
     path_scope::{note_matches_scope, paths_overlap, resolve_scope_path},
-    protocol::{format_answer_command, format_resume_command, CommandOutput, NextAction},
+    protocol::{format_resume_command, CommandOutput, NextAction},
 };
 
 const INSERT_DECISION: &str =
@@ -94,14 +94,7 @@ pub fn cmd_ask(state_dir: &Path, actor: Option<&str>, args: AskArgs) -> Result<C
         let owner = dispatch_owner_thread(tx, &node.id)?;
         let targets = owner.into_iter().chain([run.root_node_id.clone()]);
         add_wake(tx, &mut result, targets, actor, event, state_dir)?;
-        result.next_actions.push(NextAction {
-            kind: "answer".into(),
-            command: Some(format_answer_command(&ask_id, state_dir)),
-            node_id: Some(node.id),
-            target_thread_id: None,
-            handle: None,
-            reason: format!("answer open ask {ask_id}"),
-        });
+        result.next_actions.push(answer_action(state_dir, &ask_id, &node.id));
         Ok((result, run, ask_id))
     })?;
     let hook = run.notify_cmd.as_deref().filter(|cmd| !cmd.trim().is_empty());
@@ -154,7 +147,7 @@ pub fn cmd_answer(state_dir: &Path, actor: Option<&str>, args: AnswerArgs) -> Re
         let (run_id, node_id, status): (String, String, String) = tx.query_row(
             "SELECT run_id, node_id, status FROM asks WHERE id = ?1", [&args.ask_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        ).optional()?.ok_or_else(|| VlvError::not_found(format!("ask {} does not exist", args.ask_id)))?;
         check_answer(tx, actor, &run_id)?;
         if status != "open" {
             return Err(VlvError::conflict(format!("ask {} is {status}", args.ask_id)));
@@ -244,7 +237,8 @@ pub fn cmd_note_add(state_dir: &Path, actor: Option<&str>, args: NoteAddArgs) ->
         check_bind_or_event(tx, actor, &node.id)?;
         if let Some(id) = &args.supersedes {
             let sql = "SELECT run_id FROM notes WHERE id = ?1";
-            let run_id: String = tx.query_row(sql, [id], |r| r.get(0))?;
+            let run_id: String = tx.query_row(sql, [id], |r| r.get(0))
+                .optional()?.ok_or_else(|| VlvError::not_found(format!("note {id} does not exist")))?;
             if run_id != node.run_id {
                 let message = format!("note {id} belongs to another run");
                 return Err(VlvError::rule_rejected("RUN_MISMATCH", message));
@@ -293,8 +287,9 @@ pub fn cmd_note_list(state_dir: &Path, args: NoteListArgs) -> Result<CommandOutp
         let matches = if let Some(filter) = filter {
             let workspace: String = row.get("workspace")?;
             let workspace = Path::new(&workspace);
-            let path = resolve_scope_path(scope.trim(), workspace);
-            scope.trim() == filter || paths_overlap(&path, &resolve_scope_path(filter, workspace))
+            let scope = scope.trim();
+            scope == filter || (!filter.is_empty() && !scope.is_empty()
+                && paths_overlap(&resolve_scope_path(scope, workspace), &resolve_scope_path(filter, workspace)))
         } else {
             node.as_ref().is_none_or(|node| note_matches_scope(&scope, node, &node.contract, &node.workspace))
         };
@@ -319,6 +314,9 @@ pub fn cmd_lease(state_dir: &Path, actor: Option<&str>, args: LeaseArgs) -> Resu
     let resource = required_text(&args.resource, "resource")?;
     if args.capacity == Some(0) {
         return Err(VlvError::usage("capacity must be at least 1"));
+    }
+    if args.ttl == Some(0) {
+        return Err(VlvError::usage("ttl must be at least 1"));
     }
     let mut conn = open_db_existing(state_dir)?;
     match with_write_tx(&mut conn, |tx| {
@@ -384,6 +382,7 @@ pub fn cmd_release(state_dir: &Path, actor: Option<&str>, args: ReleaseArgs) -> 
     let mut conn = open_db_existing(state_dir)?;
     match with_write_tx(&mut conn, |tx| {
         let node = get_node(tx, &args.node_id)?;
+        check_release(tx, actor, &node, false)?;
         let (now_ms, now) = (now_epoch_ms(), now_rfc3339());
         expire_overdue_leases(tx, &node.run_id, Some(resource), now_ms, &now)?;
         let held: Vec<(String, bool)> = query(tx,
@@ -396,8 +395,10 @@ pub fn cmd_release(state_dir: &Path, actor: Option<&str>, args: ReleaseArgs) -> 
             return Ok(ReleaseOutcome::Rejected(VlvError::not_found(message)));
         }
         let has_needs_verify = held.iter().any(|(_, needs_verify)| *needs_verify);
-        if let Err(err) = check_release(tx, actor, &node, has_needs_verify) {
-            return Ok(ReleaseOutcome::Rejected(err));
+        if has_needs_verify {
+            if let Err(err) = check_release(tx, actor, &node, true) {
+                return Ok(ReleaseOutcome::Rejected(err));
+            }
         }
         let sql = "UPDATE leases SET status = 'released', released_at = ?1 WHERE id = ?2";
         let mut update = tx.prepare(sql)?;
