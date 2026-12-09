@@ -141,9 +141,11 @@ mod cli_tests {
         let amended = f.run(0, &["amend", &node, "--contract", "root", "--by", "parent", "--as", &root]);
         assert_eq!(amended["data"]["contract_version"], 2);
         assert_eq!(row(&amended["data"]["wake"], &node)["action"], "wake");
-        for parent_done in [false, true] {
-            if parent_done {
+        for status in ["pending", "running", "done"] {
+            if status == "running" {
                 f.run(0, &["resume", &node]);
+            }
+            if status == "done" {
                 f.report(0, &node, "done");
                 f.report(0, &root, "done");
             }
@@ -151,6 +153,7 @@ mod cli_tests {
             assert_eq!(replay["data"]["node_id"], node);
             assert_eq!(replay["data"]["idempotent_reused"], true);
             assert_eq!(replay["data"]["node"]["contract_version"], 2);
+            assert_eq!(replay.get("next_actions").is_some(), status == "pending");
             f.spawn(5, &root, "worker", "root", &options);
         }
     }
@@ -181,7 +184,9 @@ mod cli_tests {
         ] {
             assert_eq!(f.run(3, &cmd)["error"]["code"], "GUARDRAIL_VIOLATION");
         }
-        f.run(0, &["amend", &child, "--contract", "contract", "--by", "human", "--as", &root]);
+        let amend = f.run(0, &["amend", &child, "--contract", "contract", "--by", "human", "--as", &worker]);
+        assert_eq!(amend["data"]["wake"].as_array().unwrap().len(), 1);
+        assert_eq!(amend["data"]["wake"][0]["node_id"], child);
         f.ask("cancel-me", &child, true);
         f.lease(&deeper);
         f.run(0, &["cancel", &worker, "--as", &root]);
@@ -190,6 +195,11 @@ mod cli_tests {
         }
         assert_eq!(f.status("asks", "cancel-me"), "cancelled");
         assert_eq!(f.status("leases", &deeper), "released");
+        let before = f.run(0, &["resume", &worker]);
+        let repeat = f.run(0, &["cancel", &worker]);
+        assert_eq!(repeat["data"], json!({"node_id": worker, "cancelled_nodes": [], "event_seq": null, "wake": []}));
+        assert!(repeat.get("next_actions").is_none());
+        assert_eq!(f.run(0, &["resume", &worker])["data"]["last_event"], before["data"]["last_event"]);
         f.worker(&root, &round);
     }
 
@@ -205,6 +215,11 @@ mod cli_tests {
         let other = f.spawn(0, &root, "worker", "auth2", &[]);
         assert!(other["warnings"].is_null());
         let other = string(&other["data"]["node_id"]);
+        f.write("self", json!({"goal":"self", "scope":"", "acceptance":"done", "differ_from":[other]}));
+        let init = f.run(3, &["init", "--goal", "new", "--new-run", "--contract", "self"]);
+        assert_eq!(init["error"]["code"], "INVALID_DIFFER_FROM");
+        let amend_self = f.run(3, &["amend", &other, "--contract", "self", "--by", "parent"]);
+        assert_eq!(amend_self["error"]["code"], "INVALID_DIFFER_FROM");
         let amend = |file| f.run(0, &["amend", &other, "--contract", file, "--by", "parent"]);
         assert!(amend("auth2")["warnings"].is_null());
         assert_eq!(amend("login")["warnings"][0]["code"], "PATH_OVERLAP");
@@ -225,7 +240,9 @@ mod cli_tests {
         let a = f.root(&["--contract", "contract"]);
         let b = f.root(&["--new-run"]);
         let one = f.worker(&a, &[]);
-        let two = f.worker(&a, &["--after", &one]);
+        let spawn = f.spawn(0, &a, "worker", "contract", &["--after", &one]);
+        assert!(spawn.get("next_actions").is_none());
+        let two = string(&spawn["data"]["node_id"]);
         let leaf = f.worker(&one, &["--after", &two, "--after", &a]);
         let next = f.run(0, &["next", &a, "--explain"]);
         assert_eq!(row(&next["data"]["ready"], &one)["pending_confirmation"], true);
@@ -260,6 +277,7 @@ mod cli_tests {
             db.execute("INSERT INTO notes (id, run_id, author_node_id, scope, content, created_at)
                 SELECT ?1, run_id, id, ?3, ?1, ?4 FROM nodes WHERE id = ?2", params![format!("note-{i:02}"), node, scope, format!("2026-01-01T00:00:{i:02}Z")]).unwrap();
         }
+        db.execute("UPDATE notes SET supersedes_note_id = 'note-10' WHERE id = 'note-11'", []).unwrap();
         for n in 0..6 {
             f.run(0, &["event", &a, "progress", "--data", &n.to_string()]);
         }
@@ -268,7 +286,8 @@ mod cli_tests {
         assert_eq!(data["recent_decisions"][0]["summary"], "local");
         assert_eq!(data["notes"].as_array().unwrap().len(), 10);
         assert_eq!(data["notes"][0]["content"], "note-11");
-        assert_eq!(data["omitted_notes"], 2);
+        assert!(data["notes"].as_array().unwrap().iter().all(|note| note["id"] != "note-10"));
+        assert_eq!(data["omitted_notes"], 1);
         assert_eq!(data["recent_events"].as_array().unwrap().len(), 5);
         assert_eq!(data["direct_children"].as_array().unwrap().len(), 2);
         assert_eq!(data["descendant_counts"]["pending"], 1);
@@ -290,16 +309,24 @@ mod cli_tests {
         let downstream = f.worker(&parent, &["--after", &upstream, "--as", &relay]);
         let db = f.db();
         db.execute("INSERT INTO waiters VALUES (?1, 'active', ?2, 'now')", params![root, i64::MAX]).unwrap();
-        f.run(0, &["resume", &upstream]);
+        f.run(0, &["resume", &upstream, "--handle", "h-original", "--model", "model-original"]);
         f.lease(&upstream);
         assert_eq!(row(&f.report(0, &upstream, "failed")["data"]["wake"], &root)["action"], "none");
         assert_eq!(f.status("leases", &upstream), "released");
+        let assert_read_only_resume = || {
+            let before = &f.run(0, &["resume", &upstream])["data"];
+            let after = &f.run(0, &["resume", &upstream, "--handle", "h-dup", "--model", "model-dup"])["data"];
+            assert_eq!(after["node"], before["node"]);
+            assert_eq!(after["recent_events"], before["recent_events"]);
+        };
+        assert_read_only_resume();
         f.run(0, &["retry", &upstream, "--reason", "try again"]);
         f.run(3, &["resume", &downstream]);
         f.run(0, &["resume", &upstream]);
         let done = f.report(0, &upstream, "done");
         assert_eq!(row(&done["data"]["wake"], &relay)["action"], "wake");
         assert_eq!(row(&done["next_actions"], &relay)["kind"], "wake");
+        assert_read_only_resume();
         f.run(0, &["resume", &downstream]);
         let mut query = db.prepare("SELECT data_json FROM events WHERE node_id=?1 AND event_type='node_reported' ORDER BY seq").unwrap();
         let rows = query.query_map([&upstream], |r| r.get::<_, String>(0)).unwrap();

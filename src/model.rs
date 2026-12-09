@@ -234,17 +234,6 @@ pub struct NodeRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct EventRecord {
-    pub seq: i64,
-    pub run_id: String,
-    pub node_id: Option<String>,
-    pub event_type: String,
-    pub actor_node_id: Option<String>,
-    pub data: Value,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct AskSummary {
     pub id: String,
     pub node_id: String,
@@ -252,31 +241,6 @@ pub struct AskSummary {
     pub options: Vec<Value>,
     pub context_refs: Vec<Value>,
     pub blocking: bool,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DecisionRecord {
-    pub id: String,
-    pub run_id: String,
-    pub node_id: String,
-    pub ask_id: Option<String>,
-    pub summary: String,
-    pub scope: String,
-    pub rationale: Option<String>,
-    pub artifact_refs: Vec<Value>,
-    pub affected_owner_node_id: Option<String>,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct NoteRecord {
-    pub id: String,
-    pub run_id: String,
-    pub author_node_id: String,
-    pub scope: String,
-    pub content: String,
-    pub supersedes_note_id: Option<String>,
     pub created_at: String,
 }
 

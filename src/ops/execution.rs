@@ -1,7 +1,6 @@
 use std::{collections::HashSet, path::Path};
 
 use rusqlite::{params, Connection, Transaction};
-use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::{
@@ -12,20 +11,12 @@ use crate::{
         AmendArgs, AmendBy, CancelArgs, Contract, EventArgs, GatherPolicy, NextArgs, NodeRecord,
         NodeStatus, PickArgs, ReportArgs, ReportPayload, ReportStatus, RetryArgs,
     },
-    path_scope::{paths_overlap, resolve_scope_path},
-    protocol::{format_resume_command, CommandOutput, NextAction, WarningItem},
+    protocol::{format_resume_command, CommandOutput, NextAction},
 };
 
-type VlvResult<T = CommandOutput> = Result<T, VlvError>;
+use super::{output, read_json, validate_contract_and_warnings};
 
-fn output(command: &'static str, data: Value) -> CommandOutput {
-    CommandOutput {
-        command,
-        data,
-        warnings: Vec::new(),
-        next_actions: Vec::new(),
-    }
-}
+type VlvResult<T = CommandOutput> = Result<T, VlvError>;
 
 struct NodeWrite<'a> {
     tx: &'a Transaction<'a>,
@@ -60,7 +51,6 @@ fn write_node(
     apply: impl FnOnce(NodeWrite<'_>) -> VlvResult,
 ) -> VlvResult {
     db::with_write_tx(&mut db::open_db_existing(state_dir)?, |tx| {
-        guardrail::ensure_actor_exists(tx, actor)?;
         apply(NodeWrite {
             tx,
             node: db::get_node(tx, id)?,
@@ -73,13 +63,6 @@ fn write_node(
 
 fn invalid_status(node: &NodeRecord, rule: &str) -> VlvError {
     VlvError::rule_rejected("INVALID_STATUS", format!("node {} {rule}", node.id))
-}
-
-fn read_json<T: DeserializeOwned>(path: &Path) -> VlvResult<T> {
-    let invalid =
-        |error: &dyn std::error::Error| VlvError::usage(format!("{}: {error}", path.display()));
-    let bytes = std::fs::read(path).map_err(|err| invalid(&err))?;
-    serde_json::from_slice(&bytes).map_err(|err| invalid(&err))
 }
 
 fn scan_nodes(conn: &Connection, root: Option<&str>) -> VlvResult<Vec<NodeRecord>> {
@@ -220,10 +203,10 @@ fn check_gather(conn: &Connection, node: &NodeRecord) -> VlvResult<()> {
 }
 
 pub fn cmd_report(state_dir: &Path, actor: Option<&str>, args: ReportArgs) -> VlvResult {
-    let report: ReportPayload = read_json(&args.file)?;
+    let report: ReportPayload = read_json(&args.file, "report")?;
     write_node(state_dir, actor, &args.node_id, |write| {
         let (tx, node, status) = (write.tx, &write.node, report.status);
-        guardrail::check_report(actor, &node.id)?;
+        guardrail::check_report(tx, actor, &node.id)?;
         if node.status != NodeStatus::Running {
             return Err(invalid_status(node, "must be running to report"));
         }
@@ -321,6 +304,10 @@ pub fn cmd_cancel(state_dir: &Path, actor: Option<&str>, args: CancelArgs) -> Vl
             tx.execute(sql, [&child.id])?;
             cancelled.push(child.id);
         }
+        if cancelled.is_empty() {
+            let data = json!({"node_id": node.id, "cancelled_nodes": cancelled, "event_seq": null, "wake": []});
+            return Ok(output("cancel", data));
+        }
         let event = json!({"reason": args.reason, "cancelled_nodes": cancelled});
         let seq = write.event("node_cancelled", &event)?;
         let reason = format!("child {} cancelled", node.id);
@@ -330,60 +317,24 @@ pub fn cmd_cancel(state_dir: &Path, actor: Option<&str>, args: CancelArgs) -> Vl
     })
 }
 
-fn warnings(
-    conn: &Connection,
-    node: &NodeRecord,
-    contract: &Contract,
-) -> VlvResult<Vec<WarningItem>> {
-    let mut warnings = Vec::new();
-    let warning = |code: &str, message| WarningItem {
-        code: code.into(),
-        message,
-        details: None,
-    };
-    if let Some(parent) = node.parent_id.as_deref() {
-        for sibling in db::list_active_children(conn, parent, Some(&node.id))? {
-            let overlaps = contract.scope.paths().iter().any(|path| {
-                let path = resolve_scope_path(path, &node.workspace);
-                sibling.contract.scope.paths().iter().any(|other| {
-                    paths_overlap(&path, &resolve_scope_path(other, &sibling.workspace))
-                })
-            });
-            if overlaps {
-                let message = format!("scope overlaps active sibling {}", sibling.id);
-                warnings.push(warning("PATH_OVERLAP", message));
-            }
-        }
-    }
-    if contract.differ_from.is_empty() {
-        return Ok(warnings);
-    }
-    let run = db::get_run(conn, &node.run_id)?;
-    let hint = contract.role.as_ref().and_then(|role| run.roles.get(role));
-    for id in &contract.differ_from {
-        let target = db::get_node(conn, id)?;
-        if target.run_id != node.run_id {
-            let message = format!("differ_from target {id} belongs to another run");
-            return Err(VlvError::rule_rejected("INVALID_DIFFER_FROM", message));
-        }
-        let other = target.role.as_ref().and_then(|role| run.roles.get(role));
-        if hint.is_some() && (hint == other || hint == target.actual_model.as_ref()) {
-            let message = format!("routing hint matches node {id}");
-            warnings.push(warning("DIFFER_FROM", message));
-        }
-    }
-    Ok(warnings)
-}
-
 pub fn cmd_amend(state_dir: &Path, actor: Option<&str>, args: AmendArgs) -> VlvResult {
-    let contract: Contract = read_json(&args.contract)?;
+    let contract: Contract = read_json(&args.contract, "contract")?;
     write_node(state_dir, actor, &args.node_id, |write| {
         let (tx, node, now) = (write.tx, &write.node, &write.now);
         guardrail::check_amend(tx, actor, node, args.by)?;
         if node.status.is_terminal() {
             return Err(invalid_status(node, "is terminal and cannot be amended"));
         }
-        let warnings = warnings(tx, node, &contract)?;
+        let run = db::get_run(tx, &node.run_id)?;
+        let warnings = validate_contract_and_warnings(
+            tx,
+            Some(&node.run_id),
+            Some(&node.id),
+            node.parent_id.as_deref(),
+            &node.workspace,
+            &contract,
+            &run.roles,
+        )?;
         let version = node.contract_version + 1;
         let contract_json = json!(contract).to_string();
         tx.execute("UPDATE nodes SET contract_json = ?1, role = ?2, contract_version = ?3, updated_at = ?4 WHERE id = ?5",
@@ -395,9 +346,11 @@ pub fn cmd_amend(state_dir: &Path, actor: Option<&str>, args: AmendArgs) -> VlvR
         let seq = write.event("contract_amended", &event)?;
 
         let mut targets = Vec::new();
-        if let (AmendBy::Human, Some(parent)) = (args.by, &node.parent_id) {
-            let reason = format!("child {} contract amended", node.id);
-            targets.push((parent.clone(), reason));
+        if args.by == AmendBy::Human {
+            targets.extend(write.wake_other(
+                node.parent_id.as_deref(),
+                format!("child {} contract amended", node.id),
+            ));
         }
         if args.by == AmendBy::Parent || actor != Some(node.id.as_str()) {
             targets.push((node.id.clone(), "contract amended".into()));

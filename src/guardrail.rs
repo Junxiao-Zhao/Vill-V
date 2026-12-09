@@ -9,8 +9,7 @@ use crate::{
     protocol::{format_resume_command, NextAction, WakeEntry},
 };
 
-/// Check the supplied actor once at the start of the command's write transaction.
-pub fn ensure_actor_exists(conn: &Connection, actor: Option<&str>) -> Result<(), VlvError> {
+fn ensure_actor_exists(conn: &Connection, actor: Option<&str>) -> Result<(), VlvError> {
     if let Some(actor) = actor {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?1)",
@@ -31,7 +30,8 @@ fn violation(actor: &str, node_id: &str) -> VlvError {
     )
 }
 
-pub fn check_report(actor: Option<&str>, node_id: &str) -> Result<(), VlvError> {
+pub fn check_report(conn: &Connection, actor: Option<&str>, node_id: &str) -> Result<(), VlvError> {
+    ensure_actor_exists(conn, actor)?;
     match actor {
         Some(actor) if actor != node_id => Err(violation(actor, node_id)),
         _ => Ok(()),
@@ -45,6 +45,7 @@ pub fn check_spawn(
     actor: Option<&str>,
     parent: &NodeRecord,
 ) -> Result<(), VlvError> {
+    ensure_actor_exists(conn, actor)?;
     if let Some(actor) = actor {
         if actor != parent.id
             && !(parent.kind == NodeKind::Worker
@@ -61,6 +62,7 @@ pub fn check_cancel_or_retry(
     actor: Option<&str>,
     node_id: &str,
 ) -> Result<(), VlvError> {
+    ensure_actor_exists(conn, actor)?;
     if let Some(actor) = actor {
         if actor != node_id && !is_ancestor(conn, actor, node_id)? {
             return Err(violation(actor, node_id));
@@ -81,6 +83,7 @@ pub fn check_amend(
     match by {
         AmendBy::Human => check_cancel_or_retry(conn, actor, &node.id),
         AmendBy::Parent => {
+            ensure_actor_exists(conn, actor)?;
             let parent_id = node.parent_id.as_deref().ok_or_else(|| {
                 VlvError::rule_rejected(
                     "GUARDRAIL_VIOLATION",
