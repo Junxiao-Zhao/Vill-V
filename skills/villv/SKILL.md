@@ -37,6 +37,7 @@ Select your entry command strictly by what you received:
 3. **Fresh root launch (user starts directly with no node ID)**:
    - Run `vlv --state <dir> init --goal "<goal>" [--roles <roles.json>] [--notify <cmd>]`.
    - If an active run already exists for the workspace, `init` exits `3` and lists existing runs: switch to `resume` on the appropriate node; only pass `--new-run` if the user explicitly confirms a separate run.
+   - `init` creates the root node with `handle: null`; if the root `thread` relies on direct proactive callbacks before suspending its turn, record its harness handle via `vlv --state <dir> bind <root_node> --handle <h>` (or `resume <root_node> --handle <h>`).
 
 ## 3. Node Kinds & Brief-as-Pointer
 
@@ -127,9 +128,9 @@ pending ──(child resume claims)──▶ running ──▶ done | cancelled 
   3. Dispatch ready children (`vlv next`) via the active harness (`adapters.md`), optionally recording known handles via `vlv bind <node> --handle <h>`.
   4. Collect progress via `vlv wait` / `vlv next` / wakeups.
   5. Synthesize results, submit `vlv report`, and exit (`worker`) or suspend awaiting wake (`thread`).
-- **Spawn-to-claim interruption window**: A child is registered in `pending` before its harness unit is launched and claimed on its first `resume`. On parent recovery:
+- **Spawn-to-claim interruption window**: A child is registered in `pending` before its harness unit is launched and claimed on its first `resume`. On parent recovery, inspect `vlv next` to see `pending` / `pending_confirmation` ("待确认") children (NEVER call `vlv resume` on a child to inspect it, since `resume` immediately claims `pending -> running`):
   - Already claimed (`running` or later) -> follow its current recorded state; NEVER re-spawn.
-  - Still `pending` -> verify via harness (using `bind` handle or harness listing) whether an execution unit already exists. If unverifiable, `resume` marks it `pending_confirmation` ("待确认"). When downstream `--after` dependents already reference that node ID, you MUST **preserve its logical node ID** — verify via harness whether a live unit exists, and if not, re-dispatch using the **same logical node ID** calling `vlv resume <node>`. Only use `vlv cancel` + re-`spawn` (with a new `--key`) when no downstream `--after` depends on that node ID (or when cancelling the dependent chain as well).
+  - `pending` / `pending_confirmation` ("待确认", surfaced by `vlv next`) -> verify via harness (using `bind` handle or harness listing) whether a live execution unit already exists. When downstream `--after` dependents already reference that node ID, you MUST **preserve its logical node ID**: if verified absent, re-dispatch using the **same logical node ID** calling `vlv resume <node>`; if the harness cannot verify live execution units, the parent decides whether the task is idempotent/safe to re-dispatch under the **same logical node ID** (`vlv resume <node>`) or escalates via `vlv ask` if re-dispatching could cause unsafe duplicate side effects. Only use `vlv cancel` + re-`spawn` (with a new `--key`) when no downstream `--after` depends on that node ID (or when cancelling the dependent chain as well).
 
 ## 6. Dependencies & Gathering
 
@@ -137,7 +138,7 @@ Separate execution ordering from result aggregation:
 
 - **Dependencies (`--after <id...>`)**: Express sequential steps and DAGs (`{A, B} -> D`). A node enters `vlv next` only when every node in its `--after` list is `done` and no blocking `ask` gates it. Run `vlv next [<node>] --explain` to inspect blocking reasons and dependency chains for unready nodes.
 - **Container gather (`--gather`)**:
-  - `all` (decomposition): Container may finish only when all children are `done`.
+  - `all` (decomposition): Container may finish only when all **non-`cancelled`** children are `done` (preventing deadlock when an obsolete or redundant child is pruned via `vlv cancel`).
   - `pick:k` (exploration): Container may finish when `k` children are selected via `vlv pick <container> <child>` OR when all children have terminated.
   - **Zero-pick rule**: If a `pick:k` container ends with **0** selected children, it MUST report `status: failed` with a negative-result report documenting what was attempted and why it failed; downstream `--after` nodes remain locked.
 
@@ -176,7 +177,7 @@ Choose how a parent observes subtree changes per `adapters.md`:
 | Parent orchestrating + no async shell notify | Run `vlv wait <node> --since <cursor> --timeout <s>` in foreground loop (`timed_out: true` exits `0`). |
 | Parent turn already ended (long work / awaiting human) | Triggering node inspects `wake` list from `report`/`ask`/`answer`/`amend`/`cancel`/`retry` and wakes targets via `adapters.md`. |
 
-- **`wake` list action**: `action: none` means the target already has an active waiter (`wait` will return on its own); `action: wake` includes the target's handle so the triggering agent wakes it directly.
+- **`wake` list action**: `action: none` means the target already has an active waiter (`wait` will return on its own); `action: wake` includes the target's handle so the triggering agent wakes it directly. Any `thread` node relying on direct proactive callbacks (including the root node after `vlv init`) MUST record its harness handle before ending or suspending its turn via `vlv bind <node> --handle <h>` or `vlv resume <node> --handle <h>`. If `wake` outputs `action: wake` with `handle: null` (no usable handle recorded), fall back to `vlv wait` or the harness's periodic timer monitoring path (`adapters.md`).
 - **Cursor pagination & deduplication**:
   ```text
   cursor = 0

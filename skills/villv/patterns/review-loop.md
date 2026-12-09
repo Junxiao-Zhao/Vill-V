@@ -56,7 +56,7 @@ vlv --state "$STATE" --as "$SELF" spawn "$PARENT" \
   --contract review_r2.json --key "review-r2"
 ```
 - `vlv` counts only **non-`cancelled`** nodes per `(parent, loop)`:
-  - If a reviewer crashes or times out without returning a valid 5-section review, cancel it (`vlv cancel <rev_id>`) before re-spawning, or reset a transient error via `vlv retry <rev_id>` — **neither** consumes an extra round.
+  - If a reviewer crashes or times out without returning a valid 5-section review, run `vlv cancel <rev_id>` before re-spawning with the same `--round <loop>` and a **new `--key`** (e.g., `--key "review-r2-b"`), because `vlv spawn` looks up `(parent, key)` across all nodes including `cancelled` and would otherwise return `idempotent_reused: true` on the cancelled node whose `resume` fails with `TERMINAL_NODE`. Only reuse the exact same `--key` when retrying the identical `spawn` request itself, or reset a transient error in place via `vlv retry <rev_id>` — neither `cancel` + new-key replacement nor `retry` consumes an extra round.
   - Attempting to spawn beyond `max_rounds.<loop>` exits `3` (rule rejection).
 
 ### B. Fresh Reviewer & 4-Slot Review Brief
@@ -86,17 +86,23 @@ Require every reviewer to output these exact sections in order (write `None` whe
 5. **Review Baseline & Verification Boundary**: Exact baseline reviewed plus checks actually run vs. unverified boundaries.
 
 ### D. Author Processing, Round Transitions & Executor Refusal Right
-- **Wait & recover cleanly**: Monitor each reviewer via `vlv --state "$STATE" wait "$PARENT" --since "$CURSOR" --timeout <T>`. If a reviewer crashes or times out without returning a valid 5-section review, run `vlv cancel <rev_id>` before re-spawning (or `vlv retry <rev_id>` for transient errors) so the round budget is preserved.
+- **Wait & recover cleanly**: Monitor each reviewer via `vlv --state "$STATE" wait "$PARENT" --since "$CURSOR" --timeout <T>`. If a reviewer crashes or times out without returning a valid 5-section review, run `vlv cancel <rev_id>` before re-spawning with the same `--round <loop>` and a **new `--key`** (e.g., `--key "review-r2-b"`), or reset a transient failure in place via `vlv retry <rev_id>`, so the round budget is preserved without colliding with a `cancelled` node key.
 - **Ledger update**: Log every `Architecture Escalation` and `Out-of-Scope Follow-up` immediately (or via `vlv note add`), and track cumulative fix net LOC against the original submission.
 - **Executor Refusal Right**: Refuse in-place fixes and reclassify items into Follow-up / Architecture Escalation (with code, allowlist, or boundary evidence) when a finding:
   1. Is pre-existing system debt not introduced or widened by this diff;
   2. Requires editing directories/modules outside the approved allowlist;
   3. Requires patching or adding state flags across `>= 2` upstream callers/modules;
   4. Requests speculative defensive checks or domain special-casing inside a generic layer without a concrete failure path.
-- **Fix & seal**: Never trade scope integrity to buy approval. Fix valid blocking items, re-run verification, update the Disposition Ledger, check all 4 circuit breakers below, and spawn Round `k+1` (or seal immediately when `0` Verified in-scope blocking items remain).
+- **Fix & seal**: Never trade scope integrity to buy approval. Fix valid blocking items, re-run verification, update the Disposition Ledger, check all 4 circuit breakers below, and spawn Round `k+1` (or seal immediately when `0` Verified in-scope blocking items remain):
+  - **Dedicated review-loop container (`$PARENT`)**: Submit `vlv report "$PARENT" --file sealed_report.json` (`status: done`) **only** when `$PARENT` is a dedicated review-loop container node.
+  - **Inline-hosted review under a longer-lived thread** (e.g., `mr_driver` hosting Plan Review or Code Review directly under itself as `$PARENT`): Do **not** call `vlv report "$PARENT"` (marking `$PARENT` `done` puts it in a terminal state so subsequent implementation/delivery `spawn` calls fail with `INVALID_PARENT`, exit `3`). Instead, record the passing verdict in the driver's ledger and/or emit a `review_sealed` event so `$PARENT` stays `running`:
   ```sh
-  # Seal after round k passes with 0 blocking items
+  # Dedicated review-loop container ONLY:
   vlv --state "$STATE" --as "$SELF" report "$PARENT" --file sealed_report.json
+
+  # Inline-hosted review under a longer-lived thread (keeps $PARENT running):
+  vlv --state "$STATE" --as "$SELF" event "$PARENT" review_sealed \
+    --data '{"loop": "code_review", "round": 2, "head_sha": "<HEAD_SHA>"}'
   ```
 
 ## 4. Human Ask Points

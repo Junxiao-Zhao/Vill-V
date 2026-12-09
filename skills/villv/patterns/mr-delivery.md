@@ -82,7 +82,7 @@ coordinator (root thread, run.roles approved at Human Gate #1)
 
 ### Per-MR Stages (Inside `mr_driver`)
 1. **Stage 0 & 1 — Worktree, Branch & Plan Authoring**:
-   - For parallel MRs, branch from latest `origin/<default>` (`--no-track`). For serial stacks (`a -> b -> c`), create a separate branch per MR from the approved prerequisite branch and scope base/head to the current MR for review and delivery.
+   - For parallel independent MRs, branch from latest `origin/<default>` (`--no-track`) in remote-backed repos, or from the local default branch (e.g., `main`) / approved local `BASE_SHA` in local-only repos without a remote. For serial stacks (`a -> b -> c`), create a separate branch per MR from the approved prerequisite branch and scope base/head to the current MR for review and delivery.
    - Author one implementation plan per MR in a git-ignored path specifying:
      - **Goal & Non-Goals** (explicit `0 diff` redlines)
      - **File Allowlist** (exact editable directories/files)
@@ -105,10 +105,11 @@ coordinator (root thread, run.roles approved at Human Gate #1)
    - Lock `<BASE_SHA>` and clean committed `<HEAD_SHA>`. Spawn a fresh read-only `code_reviewer` (`--round code_review`, `differ_from: [<implementer_ids...>]`) carrying the 4-slot brief and 5-section output contract from [`review-loop.md`](review-loop.md).
    - Exercise **Executor Refusal Right** for pre-existing debt, out-of-allowlist edits, `>= 2`-module cross-cutting band-aids (`Architecture Escalation`), or speculative defensive creep. Seal at the first qualifying review round bound strictly to the diff the reviewer examined (post-review fixes require carrying the disposition ledger into a fresh round before sealing).
 5. **Stage 5 — Safe Rebase, Pre-Push Gate & MR Creation (`--after` code_review)**:
-   - Resolve `TARGET_REF` to the MR's actual target branch/commit (`origin/<default>` for independent MRs, or the locked prerequisite branch/SHA for stacked MRs targeting an unmerged prerequisite). Lock exact 40-char SHAs from `"$TARGET_REF"` and back up before any rebase/squash (**NEVER** run `git reset --soft "$TARGET_REF"` or `git reset --soft origin/<default>`):
+   - Resolve `TARGET_REF` to the MR's actual target branch/commit (`origin/<default>` for remote-backed independent MRs, the local default branch e.g. `main` or approved local `BASE_SHA` for independent MRs in local-only repos without a remote, or the locked prerequisite branch/SHA for stacked MRs targeting an unmerged prerequisite). Lock exact 40-char SHAs from `"$TARGET_REF"` and back up before any rebase/squash (**NEVER** run `git reset --soft "$TARGET_REF"` or `git reset --soft origin/<default>`):
      ```sh
-     # TARGET_REF: origin/<default> for independent MRs, or locked prerequisite ref/SHA for stacked MRs
-     git fetch origin "$TARGET_BRANCH"   # omit for local-only repos without a remote
+     # TARGET_REF: origin/<default> (remote independent), local <default> / BASE_SHA (local-only), or locked prerequisite ref/SHA (stacked)
+     # Remote-backed repos only (omit git fetch in local-only repos without a remote):
+     git fetch origin "$TARGET_BRANCH"
      OLD_BASE=$(git merge-base HEAD "$TARGET_REF")
      NEW_BASE=$(git rev-parse "$TARGET_REF")
      git branch "backup/<mr-slug>-pre-rebase-$(git rev-parse --short HEAD)" HEAD

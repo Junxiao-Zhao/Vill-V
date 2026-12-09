@@ -23,7 +23,7 @@ Use `explore` when testing open-ended ideas, research directions, or diagnostic 
 explore_container (--gather pick:k)
   ├── branch_1 (hypothesis A) ──▶ failed (writes dead-end insight via vlv note add)
   ├── branch_2 (hypothesis B) ──▶ done + meets bar ──▶ vlv pick <explore_container> branch_2
-  └── branch_M (hypothesis C) ──▶ running ──▶ stop job via harness ──▶ vlv cancel (pruned once k winners picked)
+  └── branch_M (hypothesis C) ──▶ running ──▶ stop ALL running units in subtree via harness ──▶ vlv cancel (pruned once k winners picked)
         │
         ▼ (downstream --after explore_container)
   unlocks ONLY if container finishes done (>=1 picked); stays LOCKED if failed (0 picked)
@@ -63,13 +63,13 @@ explore_container (--gather pick:k)
        vlv --state "$STATE" --as "$SELF" pick "$CONTAINER" "$WINNER_ID"
        ```
      - Once `k` strong winners are picked — or a knowledge-board discovery invalidates remaining unpicked branches — prune redundant branches safely:
-       - **Unstarted (`pending`) branches**: cancel directly via `vlv cancel <branch>`.
-       - **Running (`running`) branches**: FIRST terminate/stop the active execution unit via the harness and confirm the underlying job/process has exited, **THEN** execute `vlv cancel <branch>` so resource leases are never freed while the old job is still running:
+       - **Purely `pending` subtrees (zero running nodes)**: cancel directly via `vlv cancel <branch>`.
+       - **Branches with any `running` execution unit in their subtree**: FIRST terminate/stop **every running execution unit across `<branch>`'s entire subtree** (both the branch node itself and any independently dispatched running descendants) via the harness and confirm all underlying jobs/processes have exited, **THEN** execute `vlv cancel <branch>` so resource leases across the subtree are never freed while an old job is still running:
          ```sh
-         # After stopping any running harness job & confirming process exit:
+         # After stopping EVERY running harness job in <branch>'s subtree & confirming all processes exited:
          vlv --state "$STATE" --as "$SELF" cancel "$BRANCH_ID" --reason "k qualifying winners already picked"
          ```
-       `vlv cancel` updates node status, cascades to the branch's subtree, and immediately frees held resource slots without terminating external harness jobs or consuming `max_rounds` budget.
+       `vlv cancel` updates node status, cascades across the branch's entire subtree, and immediately frees held resource slots for every descendant without terminating external harness jobs or consuming `max_rounds` budget.
 4. **Mandatory Zero-Selection Negative-Result Rule (§5.4)**:
    - If **0** candidates meet the acceptance criteria after all branches conclude, **do NOT lower the threshold or force-pick a weak branch**.
    - The explore container MUST submit `vlv report "$CONTAINER" --file negative_report.json` with **`status: "failed"`** and a structured negative-result report documenting hypotheses tested, failure causes, and dead ends:
@@ -99,7 +99,7 @@ explore_container (--gather pick:k)
 - **Tool-enforced (`vlv`)**: `budget.max_children` (caps total explored branches), `budget.max_rounds.<loop>` (caps per-branch refinement rounds), `budget.max_depth`.
 - **Model-enforced**:
   - Strict enforcement of the zero-selection `failed` + negative-result report rule.
-  - Immediate pruning of branches duplicating a proven dead end on the knowledge board (stop any `running` job via harness first, then `vlv cancel`; `pending` branches may call `vlv cancel` directly).
+  - Immediate pruning of branches duplicating a proven dead end on the knowledge board (stop every `running` execution unit across the branch's entire subtree via the harness and confirm all jobs/processes exited first, then `vlv cancel`; only `pending` subtrees with zero running nodes may call `vlv cancel` directly).
 
 ## 7. Domain Hooks & Composability
 

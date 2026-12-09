@@ -28,7 +28,7 @@ parent / container (--gather all)
   ├── child_2 (worker, scope: [path_b], inputs: [spec.md])
   └── child_N (worker, scope: [path_c], inputs: [spec.md])
         │
-        ▼ (all children reach done)
+        ▼ (all non-cancelled children reach done)
   single-owner convergence in parent (or --after child_1..child_N verifier)
 ```
 
@@ -59,7 +59,7 @@ parent / container (--gather all)
    - **Question (`blocked`)**: Answer via `vlv answer <ask_id>` and dispatch a new execution unit with the **same logical node ID** to run `vlv resume <child>`.
    - **Spawn-to-claim interruption (`pending_confirmation`)**: Verify via harness whether the child execution unit already exists before re-dispatching or calling `vlv cancel` + re-spawn.
    - **Pagination (`has_more: true`)**: Immediately loop `vlv wait` using the returned `next_cursor` before making convergence decisions.
-4. **Single-Owner Convergence Checklist**: Once `vlv tree` / `vlv next` confirms every child is `done`:
+4. **Single-Owner Convergence Checklist**: Once `vlv tree` or the parent's `vlv resume` `direct_children` status table confirms all **non-`cancelled`** children have reached `done`:
    - Audit every child's `report.outputs` against its assigned `scope` and `acceptance`.
    - Run shared schema/index/snapshot generators once in the parent (never in parallel workers).
    - Run integrated build/test checks and emit the container's `vlv report`.
