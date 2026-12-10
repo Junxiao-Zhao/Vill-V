@@ -26,7 +26,7 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
 
 **Fallback rule**: If either precondition is absent or unverified on the active harness, fall back to `depth=1` (`init --max-depth 1`).
 
-## 2. Route A Host Boundary (Transparent Disclosure)
+## 2. State & Host Boundary
 
 `vlv` stores **zero host handles** and has no visibility into host processes, token streams, or external file edits:
 
@@ -89,7 +89,7 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
 
 ### Flow D: Safe Early Pruning (`cancel`)
 
-1. **Stop host units first**: Terminate any live host units in the target subtree (`task_cancel`, `manage_subagents kill`, etc.) so obsolete processes stop modifying files.
+1. **Stop host units first**: Terminate any live host units in the target subtree (using the host's stop/kill primitive from §3) so obsolete processes stop modifying files.
 2. **Cancel in `vlv`**: Run `vlv --state <dir> cancel <target> [--attempt <a_att>] --reason "<why>" --as <ancestor>` (cascades `cancelled` to all non-terminal descendants and closes all subtree `open` asks).
 3. **Handle `affected_dependents`**: Inspect `affected_dependents` in the `cancel` response (or `broken_dep` entries in `vlv next`'s `needs_action` bucket); use `amend --drop-after` / `--add-after` to rewire salvaged dependents, or `cancel` them too.
 

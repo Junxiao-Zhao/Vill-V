@@ -20,9 +20,9 @@ description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI
   - `VLV_BIN`: Explicit override path to the `vlv` binary (must satisfy `>=0.1.0, <0.2.0` and not be a `0.1.0-*` pre-release).
 - **Explicit actor flag**: Every write command except `init` MUST pass `--as <actor>` explicitly (no actor environment variable exists). Human answers and decisions are recorded exclusively by `root` using `--as <root_node_id>`.
 
-## 2. Pure Task State Machine & Route A Boundary
+## 2. Pure Task State Machine & State/Host Boundary
 
-- **Route A boundary (transparent disclosure)**:
+- **Task state vs. host responsibility**:
   - **`vlv` owns pure task state (SQLite WAL, `user_version = 2`)**: node tree, DAG edges, versioned contracts, reports, shared `notes`, blocking `asks`, per-turn CAS `attempt` fences, and budget enforcement.
   - **Host harness owns execution-unit state**: launching workers/threads, host handles/IDs, liveness (actively executing vs. ended turn), concurrency caps, forceful termination of live units, external file isolation, and parent callbacks/wakeup on completion or failure.
   - `vlv` stores **zero host handles**. Stale callbacks and duplicate claims are blocked in SQLite via `--attempt` CAS fences; `vlv next` reports objective task state that the parent reconciles against the host's live child list (see [adapters.md](adapters.md)).
@@ -120,7 +120,7 @@ vlv --state <dir> amend <target> [--attempt <n>] \
   [--contract <file|->] [--drop-after <id>]... [--add-after <id>]... --as <actor>
 ```
 
-- **Authorization**: `actor == target.parent_id || actor == run.root_node_id` (plus actor write fence). **There is NO `--by` flag.**
+- **Authorization**: `actor == target.parent_id || actor == run.root_node_id` (passed via `--as <actor>`, plus actor write fence).
 - Requires at least one of `--contract`, `--drop-after`, or `--add-after`.
 - `--contract` is allowed on `pending | active | failed` targets; **whenever `--contract` is passed**, `contract_version += 1` and the contract snapshot is recorded in `events`.
 - `--drop-after` (idempotent) and `--add-after` (`INSERT OR IGNORE` idempotent, same run, non-self-loop, non-`cancelled`) are allowed ONLY on `pending | failed` targets, run in order drop → add → two-phase hybrid cycle `UNION` CTE, and log `deps_amended` **without** bumping `contract_version`.
@@ -304,7 +304,7 @@ Every non-zero failure returns `code`, an actionable `message` (naming the block
 | `BUDGET_EXCEEDED` | `3` | `max_depth`, `max_children`, `max_retries`, or `runs.max_depth` reached. Stop expanding, `cancel`, or escalate to `root` / human. |
 | `GUARDRAIL_VIOLATION` | `3` | Actor/same-run admission failed, dependency cycle (`details.cycle_nodes`), or unauthorized `amend` / `note`. Fix DAG/actor or escalate to parent/`root`. |
 | `AMBIGUOUS_ACTIVE_RUN` | `3` | `vlv next` omitted `<P>` while `>= 2` active runs exist. Pass `<root_node_id>` from `details.candidate_roots` explicitly. |
-| `UNSUPPORTED_SCHEMA_VERSION` | `3` | State DB `user_version != 2`. Use a fresh `--state <dir>` for Alpha v2 (no online migration from v1). |
+| `UNSUPPORTED_SCHEMA_VERSION` | `3` | Incompatible state DB schema version (expected SQLite `user_version = 2`). Use a fresh `--state <dir>`. |
 | `NOT_FOUND` | `4` | Missing run, node, ask, or note ID. Verify IDs via `tree` / `show` / `note list`. |
 | `CONFLICT` | `5` | Stale `--attempt` / `--target-attempt` / `--contract-version`, ask already answered/cancelled, note already superseded or unauthorized `--supersedes`, or `--key` fingerprint mismatch. **Stop this turn immediately on `--attempt` mismatch** (another unit claimed the node); otherwise inspect `show` / `note list`. |
 

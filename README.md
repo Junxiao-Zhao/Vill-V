@@ -2,13 +2,13 @@
 
 **Vill-V** (skill/crate **`villv`**, CLI binary **`vlv`**) is a harness-agnostic **hierarchical multi-agent orchestration meta-skill** paired with a **single-binary Rust state CLI** backed by SQLite WAL (`user_version = 2`).
 
-Under **Alpha Route A (Pure Task State Machine)**, `vlv` separates **durable task state** (5 pure task states, minimal 5-field contracts, budgets, `--after` DAGs, shared notes, `asks`, `--attempt` CAS fences, and `--contract-version` fences) from **host agent execution** (liveness, handles, termination, concurrency, and model routing), enabling clean recovery across crashes, context compaction, and heterogeneous agent harnesses.
+As a **Pure Task State Machine**, `vlv` separates **durable task state** (5 pure task states, minimal 5-field contracts, budgets, `--after` DAGs, shared notes, `asks`, `--attempt` CAS fences, and `--contract-version` fences) from **host agent execution** (liveness, handles, termination, concurrency, and model routing), enabling clean recovery across crashes, context compaction, and heterogeneous agent harnesses.
 
 ## Repository & Skill Layout
 
 ```text
 .
-├── Cargo.toml / src/              # Rust crate (`villv`, binary `vlv`, SQLite WAL v2)
+├── Cargo.toml / src/              # Rust crate (`villv`, binary `vlv`, SQLite WAL, `user_version = 2`)
 ├── README.md
 └── skills/
     └── villv/                     # `npx skills` installable skill package
@@ -35,7 +35,7 @@ Under **Alpha Route A (Pure Task State Machine)**, `vlv` separates **durable tas
   - **`own_open_asks` gate & `root`-only human interaction**: Blocking `ask` keeps the asking node `active`, surfaces in `vlv tree` `open_asks`, restricts non-`root` writes while open, and is answered exclusively by `root` (`answer ... --as <root_id>`). Once all open asks and blockers on the node clear (`own_blockers_empty`), `vlv next` sets `just_unblocked` until `resume` advances `attempt`.
   - **`vlv next` scheduling truth**: Returns 4 orthogonal buckets (`ready_to_start`, `active`, `needs_action` [`failed` + `broken_dep`], `waiting_deps`) plus `can_report_done: bool`.
 - **Composable Patterns (`patterns/*.md`)**: Express fan-out, `--after` DAG pipelines, note-backed review loops, best-of-N competitions, and parallel exploration without modifying `vlv` itself.
-- **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 2` (rejects older v1 databases with `UNSUPPORTED_SCHEMA_VERSION`; no online migration). Outputs a single JSON object (`vlv_schema: "vlv/v0.1"`, `ok`, `command`, `data` or `error`, `warnings`), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes:
+- **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 2` (rejects incompatible schema versions with `UNSUPPORTED_SCHEMA_VERSION`; use a fresh `--state <dir>`). Outputs a single JSON object (`vlv_schema: "vlv/v0.1"`, `ok`, `command`, `data` or `error`, `warnings`), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes:
   - `0` — Success
   - `2` — Usage error (`USAGE_ERROR`, including missing mandatory `--attempt` or `--contract-version`)
   - `3` — Rule rejection (`INVALID_STATUS`, `NOT_READY`, `GUARDRAIL_VIOLATION`, `BUDGET_EXCEEDED`, `ACTIVE_DESCENDANTS`, `UNSUPPORTED_SCHEMA_VERSION`, `AMBIGUOUS_ACTIVE_RUN`, dependency cycles)
@@ -65,24 +65,20 @@ export VLV_BIN=/path/to/villv/target/release/vlv
 cargo install --path . --force
 ```
 
-### Upgrading / Verifying the Alpha `0.1.0` Binary
+### Verify the Binary & Launcher
 
-Because Alpha Route A keeps crate and CLI semver at `0.1.0`, an older baseline `0.1.0` binary earlier on `PATH` (or pointed to by `VLV_BIN`) still passes the launcher's `--version` check (`>=0.1.0, <0.2.0`) and can silently shadow a fresh Cargo build.
+Confirm that the launcher resolves your built `vlv` binary and initializes a clean state directory:
 
-When upgrading from an earlier Alpha commit:
-1. Rebuild and reinstall:
-   ```bash
-   cargo install --path . --force
-   ```
-2. Verify that the launcher resolves the new Route A binary (`show --help` exists) and test with a fresh v2 state directory:
-   ```bash
-   <SKILL_DIR>/bin/vlv show --help
-   <SKILL_DIR>/bin/vlv --state /tmp/vlv-v2-smoke init --goal "smoke check"
-   ```
-3. If `show --help` still fails due to `PATH` shadowing or a stale `VLV_BIN`, pin `VLV_BIN` directly to your fresh build (or remove the older binary from `PATH`):
-   ```bash
-   export VLV_BIN=/path/to/villv/target/release/vlv
-   ```
+```bash
+<SKILL_DIR>/bin/vlv --version
+<SKILL_DIR>/bin/vlv --state /tmp/vlv-smoke init --goal "smoke check"
+```
+
+If the launcher resolves a different `vlv` binary on `PATH` or via `VLV_BIN`, pin `VLV_BIN` directly to your local build:
+
+```bash
+export VLV_BIN=/path/to/villv/target/release/vlv
+```
 
 ### Launcher Lookup Order & Environment Variables
 
@@ -139,7 +135,7 @@ Domain-specific workflows (e.g., multi-MR delivery, quantitative strategy resear
 
 ## Harness Support
 
-`villv` supports **T3 Code**, **Claude Code**, **Codex CLI**, and **Antigravity** under a transparent Route A boundary: `vlv` owns SQLite WAL task state and `--attempt` CAS fences, while the host harness owns worker execution liveness, handles, process termination, concurrency, and external file isolation.
+`villv` supports **T3 Code**, **Claude Code**, **Codex CLI**, and **Antigravity** with a clean state-vs-host boundary: `vlv` owns SQLite WAL task state and `--attempt` CAS fences, while the host harness owns worker execution liveness, handles, process termination, concurrency, and external file isolation.
 
 - **`depth=1` flat planner (default)**: Use `init --max-depth 1` where `root` is the sole `spawn` caller; planning workers return decompositions via `report done`, and `root` inspects `show` and spawns execution nodes with `--after`.
 - **`depth>=2` nesting**: Enable nested containers only when the host harness both allows waiting containers to yield execution capacity to descendants and surfaces deep `open_asks` / cross-branch completions to notify ancestor schedulers for `vlv next`.

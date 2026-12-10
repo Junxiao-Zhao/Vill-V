@@ -44,7 +44,7 @@ stage_b ──┘
      - **Locked after `best-of-n` / `explore` negative result**: Upstream container reported `failed` (zero qualifiers), keeping downstream `--after` stages out of `ready_to_start`.
 2. **Artifact Handoff (`outputs` -> `inputs`) & Dynamic `amend`**:
    - Upstream stages list produced paths or artifact IDs in `report` `outputs`; the coordinator reads them via `vlv show "$STAGE_A"` before dispatching downstream stages.
-   - Use the minimal 5-field `Contract` JSON (`goal`, `scope`, `acceptance`, `budget`, `inputs`) and `vlv amend` (callable by `target.parent_id` or `root` — no `--by` flag):
+   - Use the minimal 5-field `Contract` JSON (`goal`, `scope`, `acceptance`, `budget`, `inputs`) and `vlv amend` (callable by `target.parent_id` or `root` via `--as`):
      ```json
      {
        "goal": "Validate built package against schema",

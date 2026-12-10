@@ -1,6 +1,6 @@
 # Pattern: `best-of-n`
 
-Generate `N` independent candidate solutions in parallel, evaluate all `done` candidates with an independent heterogeneous judge against an explicit `acceptance` rubric, select one winner or emit a zero-qualifying negative report, and satisfy Route A's `can_report_done` convergence gate.
+Generate `N` independent candidate solutions in parallel, evaluate all `done` candidates with an independent heterogeneous judge against an explicit `acceptance` rubric, select one winner or emit a zero-qualifying negative report, and satisfy `vlv`'s `can_report_done` convergence gate.
 
 ## 1. Purpose & When to Use
 

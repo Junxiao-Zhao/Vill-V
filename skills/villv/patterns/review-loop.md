@@ -52,7 +52,7 @@ vlv --state "$STATE" note add "$PARENT" --attempt "$PARENT_ATTEMPT" \
 
 - **Tool-enforced safety bounds**: The coordinator enforces the round cap using the `review-ledger` note, while `vlv` enforces configured [`../SKILL.md`](../SKILL.md) §4 budgets on `$PARENT` (`budget.max_children` limits non-`cancelled` direct children — cancelled nodes free slots — and `budget.max_retries` caps in-place transient retries).
 - **Clean reviewer crash/timeout recovery**:
-  - If a reviewer crashes or times out without reporting a valid 5-section review (whether pre-claim `pending` or post-claim `active`), either follow [`../adapters.md`](../adapters.md) Flow C (stop live host job, `vlv fail "$REV_ID"` with `--target-attempt` bound to the failed execution, then `vlv retry "$REV_ID"` and dispatch `vlv resume "$REV_ID" --attempt <new_attempt> --as "$REV_ID"`), **OR** cancel via `vlv cancel "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --as "$PARENT"` and spawn a fresh replacement (because Route A excludes `cancelled` nodes from the idempotency lookup, reusing the same `--key` or choosing a new one both work). Neither `retry` nor replacing a crashed `cancelled` reviewer consumes an extra review round in the `review-ledger` note.
+  - If a reviewer crashes or times out without reporting a valid 5-section review (whether pre-claim `pending` or post-claim `active`), either follow [`../adapters.md`](../adapters.md) Flow C (stop live host job, `vlv fail "$REV_ID"` with `--target-attempt` bound to the failed execution, then `vlv retry "$REV_ID"` and dispatch `vlv resume "$REV_ID" --attempt <new_attempt> --as "$REV_ID"`), **OR** cancel via `vlv cancel "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --as "$PARENT"` and spawn a fresh replacement (because `vlv` excludes `cancelled` nodes from the idempotency lookup, reusing the same `--key` or choosing a new one both work). Neither `retry` nor replacing a crashed `cancelled` reviewer consumes an extra review round in the `review-ledger` note.
 
 ### B. Fresh Reviewer & 4-Slot Review Brief
 Every round MUST spawn a **brand-new** read-only reviewer node (never reuse or debate inside a prior reviewer session). Define the reviewer's minimal 5-field `Contract` (`goal`, plain-text `scope`, `acceptance`, `budget`, `inputs`) and pass all **4 mandatory slots** via `inputs` and the `review-ledger` note:
@@ -62,7 +62,7 @@ Every round MUST spawn a **brand-new** read-only reviewer node (never reuse or d
   "scope": "Read-only audit of target artifact; do not modify files; return 5-section review report",
   "acceptance": "Complete 5-section review bound to exact baseline ref and disposition ledger",
   "budget": { "max_depth": 0, "max_children": 0, "max_retries": 1 },
-  "inputs": ["briefs/round2_4slots.md", "artifact:baseline_v1", "artifact:candidate_v2"]
+  "inputs": ["briefs/round2_4slots.md", "artifact:baseline", "artifact:candidate_r2"]
 }
 ```
 ```sh
@@ -118,7 +118,7 @@ Require every reviewer to output these exact sections in order (write `None` whe
     vlv --state "$STATE" note add "$PARENT" --attempt "$PARENT_ATTEMPT" \
       --scope subtree --topic "review-ledger" \
       --supersedes "$PREV_LEDGER_NOTE_ID" \
-      --content '{"round":2,"round_cap":3,"status":"sealed","artifact_ref":"candidate_v2","open_blocking":0,"dispositions":[{"id":"R1-H1","disposition":"fixed","evidence":"..."}]}' \
+      --content '{"round":2,"round_cap":3,"status":"sealed","artifact_ref":"candidate_r2","open_blocking":0,"dispositions":[{"id":"R1-H1","disposition":"fixed","evidence":"..."}]}' \
       --as "$PARENT"
     ```
 
