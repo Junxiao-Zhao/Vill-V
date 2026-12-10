@@ -86,7 +86,7 @@ When upgrading from an earlier Alpha commit:
 
 ### Launcher Lookup Order & Environment Variables
 
-`bin/vlv` and `bin/vlv.ps1` validate semver `>=0.1.0, <0.2.0` (rejecting `0.1.0-*` pre-releases), suppress `--version` noise so stdout stays clean JSON, export `VLV_LAUNCHER` (canonical absolute path to the launcher), and preserve `vlv` stdout and exit codes verbatim:
+`bin/vlv` and `bin/vlv.ps1` validate semver `>=0.1.0, <0.2.0` (rejecting `0.1.0-*` pre-releases), suppress `--version` noise so stdout stays clean JSON, export `VLV_LAUNCHER` (canonical absolute path to the launcher), forward `vlv` JSON output cleanly, and preserve exit codes verbatim:
 
 1. **`VLV_BIN`**: Explicit binary path override. Must exist, be executable, not resolve to the launcher itself, and pass `--version` (`>=0.1.0, <0.2.0`); fails fast to stderr otherwise.
 2. **`PATH` scan**: First executable `vlv` (`vlv.exe` on Windows) on `PATH` (skipping the launcher itself) matching `>=0.1.0, <0.2.0`.

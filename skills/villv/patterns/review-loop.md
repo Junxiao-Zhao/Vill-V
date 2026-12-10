@@ -50,7 +50,7 @@ vlv --state "$STATE" note add "$PARENT" --attempt "$PARENT_ATTEMPT" \
   --as "$PARENT"
 ```
 
-- **Tool-enforced safety bounds**: Pair the ledger's round cap with `vlv` budgets on `$PARENT`: `budget.max_children` (caps total spawned producer + reviewer nodes across rounds) and `budget.max_retries` (caps in-place transient retries).
+- **Tool-enforced safety bounds**: The `review-ledger` note enforces the round cap; pair it with [`../SKILL.md`](../SKILL.md) §4 budgets on `$PARENT` (`budget.max_children` limits non-`cancelled` direct children — cancelled nodes free slots — and `budget.max_retries` caps in-place transient retries).
 - **Clean reviewer crash/timeout recovery**:
   - If a reviewer crashes or times out without reporting a valid 5-section review, stop its live host job, mark it `failed` if still `active` (`vlv fail "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --target-attempt "$REV_ATTEMPT" --as "$PARENT"`), and either:
     - Reset in place via `vlv retry "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --reason "transient reviewer crash" --as "$PARENT"` and dispatch `vlv resume "$REV_ID" --attempt <new_attempt> --as "$REV_ID"`, **OR**
@@ -109,7 +109,7 @@ Require every reviewer to output these exact sections in order (write `None` whe
   2. Requires editing artifacts/modules outside the approved scope/allowlist;
   3. Requires patching or adding state flags across `>= 2` upstream callers/modules;
   4. Requests speculative defensive checks or domain special-casing inside a generic layer without a concrete failure path.
-- **Fix & Seal**: Never trade scope integrity to buy approval. Fix valid blocking items, re-run verification, update the authoritative `review-ledger` note via `--supersedes`, check all 4 circuit breakers below, and spawn Round `k+1` — or seal when `0` Verified in-scope blocking items remain:
+- **Fix & Seal**: Never trade scope integrity to buy approval. Fix valid blocking items, re-run verification, update the authoritative `review-ledger` note via `--supersedes`, check all 4 circuit breakers below, and spawn Round `k+1` — or seal when `0` Verified in-scope blocking items remain per [`../SKILL.md`](../SKILL.md) §4's completion rule:
   - **Dedicated review-loop container (`$PARENT`)**: Verify `can_report_done: true` in `vlv next "$PARENT"`, record the final disposition in `review-ledger` if needed, and call `vlv report "$PARENT"` (`status: done`):
     ```sh
     vlv --state "$STATE" report "$PARENT" --file sealed_report.json \

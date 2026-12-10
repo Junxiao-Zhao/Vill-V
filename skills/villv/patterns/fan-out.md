@@ -77,7 +77,7 @@ parent / container (active)
 3. **Monitor `vlv next` (4 Buckets) & Recover**:
    Reconcile live host child executions with `vlv --state "$STATE" next "$CONTAINER"`:
    - **`ready_to_start`**: `pending` slices with satisfied dependencies; dispatch a host unit executing `vlv resume <child> --attempt <attempt> --as <child>` (initially `--attempt 0`).
-   - **`active`**: Slices currently in progress. Wait for host callbacks while their execution unit is live. If a unit ended cleanly after calling `vlv ask` and `root` answered it, `vlv next` marks `just_unblocked: true`; once `own_open_asks(parent) == 0`, re-dispatch `vlv resume <child> --attempt <c.attempt> --as <child>`.
+   - **`active`**: Slices currently in progress. Wait for host callbacks while their execution unit is live; when a unit has ended without a terminal report, follow [`../SKILL.md`](../SKILL.md) §6's Parent Re-Dispatch Rule (`just_unblocked` / `needs_attention` with `own_open_asks(parent) == 0`).
    - **`needs_action`**:
      - `failed` slice: inspect `vlv show <child>`, reset transient errors in place via `vlv retry <child> [--attempt "$PARENT_ATTEMPT"] --reason "<cause>" --as "$PARENT"` (increments both `retry_count` and `attempt`), and dispatch `vlv resume <child> --attempt <new_attempt> --as <child>`.
      - `broken_dep` (`pending` slice whose `--after` dependency was `cancelled`): repair via `vlv amend <child> [--attempt "$PARENT_ATTEMPT"] --drop-after <cancelled_id> --as "$PARENT"` or prune via `vlv cancel`.
@@ -93,8 +93,9 @@ parent / container (active)
    - Never infer completion merely from empty scheduling buckets; confirm `can_report_done: true` in `vlv next "$CONTAINER"` (`status == active`, `0` open asks across the subtree, and zero `pending | active | failed` descendants).
    - Audit every `done` slice's `last_report` (`summary` and `outputs`) via `vlv --state "$STATE" show "$CHILD"` against its `scope` and `acceptance`.
    - Run shared schema/index/snapshot generators and integrated build/test checks once in the parent (never in parallel workers).
-   - Submit the container's completion report (non-`root` requires `--attempt` and `--contract-version`; `root` may omit both):
+   - Follow [`../SKILL.md`](../SKILL.md) §4's completion rule: if `$CONTAINER` is a dedicated container (or `root` finishing the entire run), submit `report done` (non-`root` requires `--attempt` and `--contract-version`; `root` may omit both); if `root` or a longer-lived parent hosts the fan-out inline with downstream verifiers/stages remaining, keep it `active` instead of calling `report done`:
      ```sh
+     # Dedicated container (or root concluding the entire run):
      vlv --state "$STATE" report "$CONTAINER" \
        --status done --summary "All slices audited and integrated tests passed" \
        --output "dist/integrated_bundle" \

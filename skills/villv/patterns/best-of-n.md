@@ -69,8 +69,9 @@ container (active)
         ```
      3. **Leave `done` non-winning candidates intact** — never call `vlv cancel` on a `done` node (`cancel` on `done` fails with `INVALID_STATUS`, exit `3`).
      4. Inspect `affected_dependents` returned in `vlv cancel`'s JSON `data` in case any external dependency pointed at a cancelled candidate.
-     5. Verify `can_report_done: true` in `vlv --state "$STATE" next "$CONTAINER"` before submitting `report done` (recording the selected winner ID, score, and winning outputs in `summary` / `outputs`):
+     5. Follow [`../SKILL.md`](../SKILL.md) §4's completion rule: verify `can_report_done: true` in `vlv --state "$STATE" next "$CONTAINER"`. For a dedicated container (or `root` concluding the entire run), submit `report done` recording the selected winner ID, score, and winning outputs; if `root` or a longer-lived parent hosts `best-of-n` inline with downstream verification/stages still to spawn, keep it `active` (record the selection in a note if helpful) instead of calling `report done`:
         ```sh
+        # Dedicated container (or root concluding the entire run):
         vlv --state "$STATE" report "$CONTAINER" --file winner_report.json \
           --attempt "$CONTAINER_ATTEMPT" --contract-version "$CONTRACT_VER" --as "$CONTAINER"
         ```
@@ -119,7 +120,7 @@ container (active)
 
 ## 6. Circuit Breakers
 
-- **Tool-enforced (`vlv`)**: `budget.max_children` (caps `N + 1` non-`cancelled` nodes under the container), `budget.max_depth`, `budget.max_retries`.
+- **Tool-enforced (`vlv`)**: Follow [`../SKILL.md`](../SKILL.md) §4 (`budget.max_children` limits non-`cancelled` direct children, plus `budget.max_depth` and `budget.max_retries`).
 - **Model-enforced**:
   - Disqualify candidates lacking concrete verification evidence required by `acceptance`.
   - Refuse forced selection when `0` candidates pass acceptance; follow the Zero-Qualifying Path above.

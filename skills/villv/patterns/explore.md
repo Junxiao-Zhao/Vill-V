@@ -70,7 +70,7 @@ explore_container (active, target: up to k winners)
         ```
      3. **Cancel ALL dispensable `pending`, `active`, AND permanently `failed` branches**: Because `report done` requires zero `pending | active | failed` descendants, you MUST explicitly `vlv cancel` permanently `failed` dead-end branches before calling `report done` — while leaving `done` non-selected branches intact (`cancel` on a `done` node fails with `INVALID_STATUS`, exit `3`).
      4. Inspect `affected_dependents` returned by `vlv cancel` if any cross-branch nodes depended on a cancelled branch.
-   - Verify `can_report_done: true` in `vlv --state "$STATE" next "$CONTAINER"`, then submit `vlv report "$CONTAINER"` (`status: "done"`, listing the selected winner IDs and outputs; non-`root` passes `--attempt` and `--contract-version`).
+   - Verify `can_report_done: true` in `vlv --state "$STATE" next "$CONTAINER"` and follow [`../SKILL.md`](../SKILL.md) §4's completion rule: for a dedicated container (or `root` concluding the entire run), submit `vlv report "$CONTAINER"` (`status: "done"`, listing the selected winner IDs and outputs; non-`root` passes `--attempt` and `--contract-version`); if `root` or a longer-lived parent hosts `explore` inline with a downstream checker or next stage still to spawn, keep it `active` instead of calling `report done`.
 4. **Mandatory Zero-Selection Negative-Result Path**:
    If **`0`** hypotheses qualify after branches settle, **do NOT lower the threshold or force-select a weak branch**:
    - **Nested container (`$CONTAINER != root`)**:
@@ -101,7 +101,7 @@ explore_container (active, target: up to k winners)
 
 ## 6. Circuit Breakers
 
-- **Tool-enforced (`vlv`)**: `budget.max_children` (caps total explored branches), `budget.max_depth`, `budget.max_retries`.
+- **Tool-enforced (`vlv`)**: Follow [`../SKILL.md`](../SKILL.md) §4 (`budget.max_children` limits non-`cancelled` direct children — cancelled branches free slots — alongside `budget.max_depth` and `budget.max_retries`).
 - **Model-enforced**:
   - Strict enforcement of the zero-selection negative-result rule.
   - Immediate pruning of branches duplicating a proven dead end on the knowledge board (stop every live host execution unit across the branch's entire subtree first, then `vlv cancel`).

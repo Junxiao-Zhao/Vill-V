@@ -62,6 +62,7 @@ Select your entry command strictly by what you received:
      vlv --state <dir> show <id>
      ```
      **NEVER call `resume` just to inspect state** (`resume` is forbidden on `root`, bumps `attempt`, and emits `warning: RECLAIMED_ACTIVE_NODE` on an active non-`root` node unless `just_unblocked || needs_attention`).
+   - **Attempt ownership on recovery**: A non-`root` worker MUST write ONLY using the `attempt` returned by its own successful `resume` (retained in `[villv recovery]`). **NEVER copy a newer `attempt` from `show` for writes**: if your retained `attempt` is lost or differs from `show`'s `attempt` (meaning another unit reclaimed the node), end your turn immediately without writing and let the parent handle recovery.
    - If `<id>` was lost during compaction, run pure read-only `vlv --state <dir> tree` (or `tree --all`) to inspect active runs (`run_id`, `root_node_id`, `workspace`) and `open_asks`, then run `vlv --state <dir> show <id>`.
    - **NEVER call `init`.**
    - **Recovery payloads (`resume` and `show`)**:
@@ -144,6 +145,7 @@ Fence & completion rules for `report`:
 - **Non-`root` `report done`**: MUST pass `--attempt <n>` AND `--contract-version <v>` (missing → `USAGE_ERROR` exit `2`; mismatch → `CONFLICT` exit `5`). Rejected if `own_open_asks > 0` (`NOT_READY`, exit `3`) or if subtree has any open ask or `pending | active | failed` descendant (`NOT_READY` / `ACTIVE_DESCENDANTS`, exit `3`).
 - **Non-`root` `report failed`**: MUST pass `--attempt <n>` (does **not** check `--contract-version`). Permitted even when `own_open_asks > 0`; rejected if subtree has any `pending | active` descendant (`ACTIVE_DESCENDANTS`, exit `3`). Automatically cancels the node's own `open` asks.
 - **`root`**: `--attempt` is optional (validated if explicitly passed) and `--contract-version` is not required on `report done`. Same subtree open-ask and descendant rules apply.
+- **Dedicated container vs. inline coordinator completion**: A dedicated container node submits `report done` once `can_report_done: true` holds in `vlv next`. When `root` (or a longer-lived parent) hosts a pattern inline and still needs to spawn follow-on stages or downstream verifiers, keep the parent `active` (record intermediate synthesis/verdicts via `vlv note add` if needed) and call `report done` on `root` only when the entire run itself concludes.
 - Both forms persist `last_report_json` and `last_report_attempt = node.attempt`.
 
 ## 5. Actor Admission, Write Fence & Open-Ask Gates
