@@ -209,16 +209,22 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
         data["waiting_deps"] = json!(waiting_deps);
 
         if args.explain {
-            let mut blockers: Vec<_> = schedule.values()
-                .filter(|entry| !entry.status.is_terminal() && (!entry.own_blockers_empty() || entry.status == NodeStatus::Failed))
-                .map(|entry| json!({"node_id": entry.id, "status": entry.status, "open_ask_ids": entry.open_ask_ids,
-                    "unsatisfied_deps": entry.unsatisfied_deps, "has_cancelled_dep": entry.has_cancelled_dep, "in_subtree": true}))
-                .collect();
+            let blocker_json = |entry: &db::ScheduleNode, in_subtree: bool| {
+                json!({
+                    "node_id": entry.id, "status": entry.status, "open_ask_ids": entry.open_ask_ids,
+                    "unsatisfied_deps": entry.unsatisfied_deps, "has_cancelled_dep": entry.has_cancelled_dep,
+                    "in_subtree": in_subtree,
+                })
+            };
+            let mut blockers = Vec::new();
             let mut queue = VecDeque::new();
             for entry in schedule
                 .values()
                 .filter(|entry| !entry.status.is_terminal())
             {
+                if !entry.own_blockers_empty() || entry.status == NodeStatus::Failed {
+                    blockers.push(blocker_json(entry, true));
+                }
                 for dep in &entry.unsatisfied_deps {
                     if !schedule.contains_key(dep) {
                         queue.push_back((dep.clone(), true));
@@ -236,8 +242,7 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
                         continue;
                     }
                     if seen.insert(id.clone()) {
-                        blockers.push(json!({"node_id": entry.id, "status": entry.status, "open_ask_ids": entry.open_ask_ids,
-                            "unsatisfied_deps": entry.unsatisfied_deps, "has_cancelled_dep": entry.has_cancelled_dep, "in_subtree": false}));
+                        blockers.push(blocker_json(entry, false));
                         for dep in &entry.unsatisfied_deps {
                             if !schedule.contains_key(dep) {
                                 queue.push_back((dep.clone(), true));

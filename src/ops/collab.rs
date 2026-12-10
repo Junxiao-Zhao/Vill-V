@@ -59,7 +59,7 @@ pub fn cmd_ask(
             "ask",
             json!({
                 "ask_id": ask_id, "node_id": node.id, "attempt": node.attempt, "status": AskStatus::Open,
-                "event_seq": event_seq, "notify_triggered": run.notify_cmd.is_some(),
+                "event_seq": event_seq,
             }),
         );
         Ok((result, run, ask_id))

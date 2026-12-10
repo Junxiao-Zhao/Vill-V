@@ -274,7 +274,9 @@ fn open_db_readonly_with(
             let Ok(canonical) = std::fs::canonicalize(&path) else {
                 return Err(err.into());
             };
-            if !wal_is_absent_or_empty(&canonical) {
+            if !wal_is_absent_or_empty(&canonical)
+                || (canonical != path && !wal_is_absent_or_empty(&path))
+            {
                 return Err(err.into());
             }
             let Some(uri) = canonical
@@ -1145,6 +1147,7 @@ mod tests {
         drop(open_db_for_init(&target).unwrap());
         symlink(target.join(DB_FILENAME), link.join(DB_FILENAME)).unwrap();
         let wal = target.join("villv.db-wal");
+        let alias_wal = link.join("villv.db-wal");
         let fail = |code| {
             move |_: &Path| {
                 Err(rusqlite::Error::SqliteFailure(
@@ -1162,6 +1165,10 @@ mod tests {
             std::fs::write(&wal, b"").unwrap();
             assert!(open_db_readonly_with(&link, fail(code)).is_ok());
             std::fs::remove_file(&wal).unwrap();
+            assert!(open_db_readonly_with(&link, fail(code)).is_ok());
+            std::fs::write(&alias_wal, b"data").unwrap();
+            assert!(open_db_readonly_with(&link, fail(code)).is_err());
+            std::fs::remove_file(&alias_wal).unwrap();
             assert!(open_db_readonly_with(&link, fail(code)).is_ok());
         }
         std::fs::set_permissions(
