@@ -30,34 +30,40 @@ pub fn resolve_state_dir(raw: &Path) -> Result<PathBuf, VlvError> {
     Ok(raw.to_path_buf())
 }
 
-fn shell_quote_path(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if !path.is_empty()
-        && path
+fn shell_quote_str(text: &str, windows: bool) -> String {
+    if !text.is_empty()
+        && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_./:-".contains(&byte))
     {
-        return path.into_owned();
+        return text.to_owned();
     }
-    if cfg!(windows) {
-        format!("'{}'", path.replace('\'', "''"))
+    if windows {
+        format!("'{}'", text.replace('\'', "''"))
     } else {
-        format!("'{}'", path.replace('\'', "'\\''"))
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    shell_quote_str(&path.to_string_lossy(), cfg!(windows))
+}
+
+fn format_launcher(raw: Option<&str>, windows: bool) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "vlv".into();
+    };
+    let quoted = shell_quote_str(trimmed, windows);
+    if windows && quoted.starts_with('\'') {
+        format!("& {quoted}")
+    } else {
+        quoted
     }
 }
 
 fn launcher_command() -> String {
-    match std::env::var("VLV_LAUNCHER") {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                "vlv".into()
-            } else {
-                shell_quote_path(Path::new(trimmed))
-            }
-        }
-        Err(_) => "vlv".into(),
-    }
+    let raw = std::env::var("VLV_LAUNCHER").ok();
+    format_launcher(raw.as_deref(), cfg!(windows))
 }
 
 pub fn format_brief(node_id: &str, run_id: &str, state_dir: &Path, current_attempt: u64) -> String {
@@ -105,4 +111,41 @@ pub fn render_error(command: &str, error: &VlvError, human: bool) -> String {
             "message": error.message(), "details": error.details().cloned().unwrap_or_else(|| json!({})),
         },
     }).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_quoting_handles_posix_and_windows_powershell() {
+        assert_eq!(format_launcher(None, false), "vlv");
+        assert_eq!(format_launcher(Some("   "), true), "vlv");
+        assert_eq!(format_launcher(Some("vlv.exe"), true), "vlv.exe");
+        assert_eq!(
+            format_launcher(Some("/opt/villv/bin/vlv"), false),
+            "/opt/villv/bin/vlv"
+        );
+        assert_eq!(
+            format_launcher(Some("/tmp/my skill/bin/vlv"), false),
+            "'/tmp/my skill/bin/vlv'"
+        );
+        assert_eq!(
+            format_launcher(Some("/tmp/o'brien/vlv"), false),
+            "'/tmp/o'\\''brien/vlv'"
+        );
+        assert_eq!(
+            format_launcher(Some(r"C:\Users\Alice\vlv.ps1"), true),
+            r"& 'C:\Users\Alice\vlv.ps1'"
+        );
+        assert_eq!(
+            format_launcher(Some(r"C:\Users\O'Brien\my skill\vlv.ps1"), true),
+            r"& 'C:\Users\O''Brien\my skill\vlv.ps1'"
+        );
+        // Argument values remain plain single-quoted without call operator.
+        assert_eq!(
+            shell_quote_str(r"C:\Users\Alice\state dir", true),
+            r"'C:\Users\Alice\state dir'"
+        );
+    }
 }
