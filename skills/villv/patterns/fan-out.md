@@ -1,6 +1,6 @@
 # Pattern: `fan-out`
 
-Parallel decomposition of independent subtasks under an `all`-gather container, followed by single-owner convergence.
+Parallel decomposition of independent subtasks under an `active` parent, followed by single-owner convergence.
 
 ## 1. Purpose & When to Use
 
@@ -9,81 +9,121 @@ Use `fan-out` when a deliverable partitions cleanly into `N >= 2` independent, n
 **When NOT to use:**
 - Subtasks have sequential data or verification dependencies (`A -> B`) — use [`pipeline.md`](pipeline.md).
 - Subtasks compete for selection or majority failure is expected — use [`best-of-n.md`](best-of-n.md) or [`explore.md`](explore.md).
-- Splitting overhead exceeds single-unit execution (e.g., one trivial 1–2 file edit matching the parent's role).
+- Splitting overhead exceeds single-unit execution (e.g., one trivial 1–2 file edit).
 
-## 2. Roles & Routing (`run.roles`)
+## 2. Harness-Side Execution Roles
 
-| Role Key | Node Kind | Responsibility | Routing Principle |
+`vlv` models pure task state without node kinds or role registries; the host harness assigns execution models and capabilities when dispatching each node:
+
+| Conceptual Role | `vlv` Node State | Responsibility | Routing Principle |
 | :--- | :--- | :--- | :--- |
-| `orchestrator` | `thread` (or container parent) | Partition work, enforce disjoint `scope` paths, wait, and converge outputs | Context-capable coordinator able to spawn workers and run final integration checks |
-| `<slice_role>` | `worker` | Execute one isolated subtask strictly within its assigned `scope` | Map per slice via `run.roles` (e.g., implementation role vs. copy/doc role vs. test role) |
+| **Coordinator / Container** | `active` parent (`root` on `depth=1` hosts, or intermediate container on `depth>=2`) | Partition work into disjoint plain-text `scope` contracts, monitor `vlv next`, audit `show`, and converge outputs | Context-capable coordinator able to spawn/dispatch workers and run final integration checks |
+| **Slice Worker** | Leaf `active` child | Execute one isolated subtask strictly within its assigned `scope` and submit `vlv report` | Route each slice via the host harness to an appropriate model/agent for that subtask |
 
-Register `run.roles` at `vlv init --roles roles.json` and pass `--role <slice_role>` on every `vlv spawn` so `vlv` includes the role hint in each child brief.
-
-## 3. Topology, Stages, Dependencies & Gathering
+## 3. Topology, Contracts, Scheduling & Convergence
 
 ```text
-parent / container (--gather all)
-  ├── child_1 (worker, scope: [path_a], inputs: [spec.md])
-  ├── child_2 (worker, scope: [path_b], inputs: [spec.md])
-  └── child_N (worker, scope: [path_c], inputs: [spec.md])
+parent / container (active)
+  ├── child_1 (scope: "Only touch module A", inputs: ["docs/spec.md"])
+  ├── child_2 (scope: "Only touch module B", inputs: ["docs/spec.md"])
+  └── child_N (scope: "Only touch module C", inputs: ["docs/spec.md"])
         │
-        ▼ (all non-cancelled children reach done)
-  single-owner convergence in container (optional external --after <container> verifier)
+        ▼ (vlv next reports can_report_done: true — 0 open asks, all children done or cancelled)
+  single-owner convergence in container (optional downstream --after <container> verifier)
 ```
 
-1. **Disjoint `scope` Contracts**: Create a contract JSON per slice with explicit `scope` path lists and shared `inputs`:
+1. **Disjoint Plain-Text `scope` Contracts & `spawn`**:
+   Define a minimal 5-field `Contract` JSON (`goal`, plain-text `scope`, `acceptance`, `budget`, `inputs`) per slice, or pass inline `--goal` / `--scope` / `--acceptance` flags on `spawn`:
    ```json
    {
      "goal": "Implement module A according to spec.md",
-     "scope": { "description": "Only touch module A files; no shared snapshots", "paths": ["src/mod_a", "tests/mod_a"] },
+     "scope": "Only touch src/mod_a and tests/mod_a; do not edit lockfiles or shared snapshots",
      "acceptance": "Unit tests for module A pass",
-     "budget": { "max_depth": 2 },
-     "report": "Include modified files in outputs and commands run in summary",
-     "role": "implementer",
+     "budget": { "max_depth": 1, "max_children": 4, "max_retries": 2 },
      "inputs": ["docs/spec.md"]
    }
    ```
-   Spawn each child under the `--gather all` container with an idempotency `--key`:
+   Spawn each child under the `active` container with an idempotency `--key` (pass `--attempt "$CONTAINER_ATTEMPT"` whenever `$CONTAINER` is non-`root`; omit it only when `$CONTAINER` is `root`):
    ```sh
-   vlv --state "$STATE" --as "$SELF" spawn "$CONTAINER" \
-     --kind worker --role implementer --contract slice_a.json --key "slice-a"
+   # Contract file form:
+   vlv --state "$STATE" spawn "$CONTAINER" --attempt "$CONTAINER_ATTEMPT" \
+     --contract slice_a.json --key "slice-a" --as "$CONTAINER"
+
+   # Inline form:
+   vlv --state "$STATE" spawn "$CONTAINER" --attempt "$CONTAINER_ATTEMPT" \
+     --goal "Implement module B according to spec.md" \
+     --scope "Only touch src/mod_b and tests/mod_b; no shared snapshots" \
+     --acceptance "Unit tests for module B pass" \
+     --key "slice-b" --as "$CONTAINER"
    ```
-   - `vlv spawn` and `vlv amend` inspect `scope.paths` as normalized path-component prefixes (not globs—omit `/**`) across active (non-terminal) siblings under the same parent and emit read-only `warnings` on prefix overlap. When `warnings` flags an overlap, re-partition via `vlv amend --by parent` or serialize via `--after` before dispatching execution units.
-2. **Shared Context (`inputs` & `vlv note`)**: Pass stable specs via `contract.inputs` and discovered cross-slice conventions via `vlv note add --scope <topic>` so every child reads bounded active notes on `vlv resume` (and can run `vlv note list` if `omitted_notes > 0`).
-3. **Wait & Recover**: Monitor progress in a loop via `vlv wait`, advancing `--since` with `next_cursor`:
-   ```sh
-   vlv --state "$STATE" wait "$CONTAINER" --since "$CURSOR" --timeout 300
-   ```
-   - **Transient failure (`failed`)**: Reset in place with `vlv --state "$STATE" --as "$SELF" retry <child> --reason "<cause>"` and dispatch a fresh execution unit to `vlv resume <child>`.
-   - **Question (`blocked`)**: Answer via `vlv answer <ask_id>` and dispatch a new execution unit with the **same logical node ID** to run `vlv resume <child>`.
-   - **Spawn-to-claim interruption (`pending_confirmation`)**: Verify via harness whether the child execution unit already exists before re-dispatching or calling `vlv cancel` + re-spawn.
-   - **Pagination (`has_more: true`)**: Immediately loop `vlv wait` using the returned `next_cursor` before making convergence decisions.
-4. **Single-Owner Convergence Checklist**: Once `vlv tree` or the parent's `vlv resume` `direct_children` status table confirms all **non-`cancelled`** children have reached `done`:
-   - Audit every child's `report.outputs` against its assigned `scope` and `acceptance`.
-   - Run shared schema/index/snapshot generators once in the parent (never in parallel workers).
-   - Run integrated build/test checks and emit the container's `vlv report`.
+   - `vlv` stores `scope` as an opaque plain-text string without automated path-overlap checks; the parent MUST partition slice scopes cleanly before dispatch. If an overlap is discovered while a child is still `pending`, `active`, or `failed`, re-partition via `vlv amend "$CHILD" [--attempt "$PARENT_ATTEMPT"] --contract slice_a_v2.json --as "$PARENT"` (which increments `contract_version`) or serialize conflicting `pending`/`failed` slices via `vlv amend "$CHILD_B" [--attempt "$PARENT_ATTEMPT"] --add-after "$CHILD_A" --as "$PARENT"`.
+2. **Shared Context (`inputs` & `vlv note`)**:
+   - Pass stable references in `contract.inputs`.
+   - **Parent-mounted `--scope subtree` notes** establish conventions local to that container and its descendants without leaking to unrelated sibling containers:
+     ```sh
+     vlv --state "$STATE" note add "$CONTAINER" --attempt "$CONTAINER_ATTEMPT" \
+       --scope subtree --topic "conventions" \
+       --content "Use error helper FooError across all slices in this module" \
+       --as "$CONTAINER"
+     ```
+   - **Worker-mounted `--scope run` notes** (the default scope) broadcast cross-slice interface discoveries and environment quirks to all sibling slices in the run:
+     ```sh
+     vlv --state "$STATE" note add "$SELF" --attempt "$ATTEMPT" \
+       --scope run --topic "interface" \
+       --content "Shared trait Bar requires Send + Sync; adapt slice implementations accordingly" \
+       --as "$SELF"
+     ```
+   - Each worker receives applicable notes automatically on `vlv resume` and can inspect full notes on demand via `vlv show "$SELF"` or `vlv note list`.
+3. **Monitor `vlv next` (4 Buckets) & Recover**:
+   Reconcile live host child executions with `vlv --state "$STATE" next "$CONTAINER"`:
+   - **`ready_to_start`**: `pending` slices with satisfied dependencies; dispatch a host unit executing `vlv resume <child> --attempt <attempt> --as <child>` (initially `--attempt 0`).
+   - **`active`**: Slices currently in progress. Wait for host callbacks while their execution unit is live. If a unit ended cleanly after calling `vlv ask` and `root` answered it, `vlv next` marks `just_unblocked: true`; once `own_open_asks(parent) == 0`, re-dispatch `vlv resume <child> --attempt <c.attempt> --as <child>`.
+   - **`needs_action`**:
+     - `failed` slice: inspect `vlv show <child>`, reset transient errors in place via `vlv retry <child> [--attempt "$PARENT_ATTEMPT"] --reason "<cause>" --as "$PARENT"` (increments both `retry_count` and `attempt`), and dispatch `vlv resume <child> --attempt <new_attempt> --as <child>`.
+     - `broken_dep` (`pending` slice whose `--after` dependency was `cancelled`): repair via `vlv amend <child> [--attempt "$PARENT_ATTEMPT"] --drop-after <cancelled_id> --as "$PARENT"` or prune via `vlv cancel`.
+   - **`waiting_deps`**: `pending` slices still waiting on active `--after` predecessors.
+   - **Hung or crashed live slice**: Stop the live host job via the harness, mark it `failed` safely with `--target-attempt` to prevent stale callback races, then `retry` or `cancel` (inspecting `affected_dependents` returned by `cancel`):
+     ```sh
+     vlv --state "$STATE" fail "$CHILD" --attempt "$PARENT_ATTEMPT" \
+       --target-attempt "$CHILD_ATTEMPT" --reason "host job timed out" --as "$PARENT"
+     vlv --state "$STATE" retry "$CHILD" --attempt "$PARENT_ATTEMPT" \
+       --reason "fresh retry after timeout" --as "$PARENT"
+     ```
+4. **Single-Owner Convergence (`can_report_done: true`)**:
+   - Never infer completion merely from empty scheduling buckets; confirm `can_report_done: true` in `vlv next "$CONTAINER"` (`status == active`, `0` open asks across the subtree, and zero `pending | active | failed` descendants).
+   - Audit every `done` slice's `last_report` (`summary` and `outputs`) via `vlv --state "$STATE" show "$CHILD"` against its `scope` and `acceptance`.
+   - Run shared schema/index/snapshot generators and integrated build/test checks once in the parent (never in parallel workers).
+   - Submit the container's completion report (non-`root` requires `--attempt` and `--contract-version`; `root` may omit both):
+     ```sh
+     vlv --state "$STATE" report "$CONTAINER" \
+       --status done --summary "All slices audited and integrated tests passed" \
+       --output "dist/integrated_bundle" \
+       --attempt "$CONTAINER_ATTEMPT" --contract-version "$CONTRACT_VER" --as "$CONTAINER"
+     ```
 
 ## 4. Human Ask Points
 
 - No mandatory human gate inside `fan-out` itself.
-- If any child hits an ambiguous spec or detects an undocumented conflict with a sibling's interface, it runs `vlv ask` and exits `status: blocked`. Unblocked siblings continue executing in parallel; `vlv wait` surfaces the open inbox item immediately.
-- Persist every human decision atomically via `vlv --state "$STATE" --as "$SELF" answer <ask_id>` before resuming the blocked child.
+- If a slice hits an ambiguous spec or interface conflict, it calls `vlv ask "$SELF" --attempt "$ATTEMPT" --question "..." --as "$SELF"` (staying `status: active`) and ends its turn cleanly while unblocked siblings continue.
+- `vlv tree` surfaces all `open_asks`; `root` records the decision atomically via `vlv answer <ask_id> --text "..." --as "$ROOT"`, which sets `just_unblocked: true` on the waiting slice so its parent dispatches `vlv resume <child> --attempt <c.attempt> --as <child>`. (If a non-`root` parent itself has `own_open_asks > 0`, `spawn` and `resume` are rejected with `NOT_READY` until `root` answers it.)
 
 ## 5. Check & Verification Nodes
 
-- **Pre-dispatch overlap check**: Inspect `warnings` on every `vlv spawn` / `vlv amend` for sibling path collisions.
-- **No shared-artifact races**: Explicitly prohibit workers from editing global lockfiles, generated registries, or shared snapshots.
-- **Post-convergence verification (optional)**: Attach a downstream verifier **outside** the fan-out container with `--after <container>` (`differ_from: [<child_1>, ...]`—so it waits for parent convergence and never deadlocks if a child is `cancelled`), or nest [`review-loop.md`](review-loop.md) on the converged deliverable.
+- **Pre-dispatch scope audit**: Review every slice's plain-text `scope` before dispatching host jobs so no two slices touch the same file or generated artifact.
+- **No shared-artifact races**: Explicitly forbid slice workers from editing global lockfiles, generated registries, or shared snapshots.
+- **Post-convergence verification (optional)**: Attach a downstream verifier outside the container (`--after "$CONTAINER"`, routed by the host harness to an independent model), or nest [`review-loop.md`](review-loop.md) on the converged deliverable.
 
 ## 6. Circuit Breakers
 
-- **Tool-enforced (`vlv`)**: `budget.max_children` (caps fan-out width), `budget.max_depth` (caps nesting).
+- **Tool-enforced (`vlv`)**:
+  - `budget.max_children` caps non-`cancelled` direct children under the container.
+  - `budget.max_depth` caps descendant nesting depth (and `runs.max_depth` from `init` cannot be exceeded or relaxed by `amend`).
+  - `budget.max_retries` (tightest limit across ancestors including self) caps `vlv retry` (`BUDGET_EXCEEDED`, exit `3`).
 - **Model-enforced**:
-  - Escalate or serialize via `--after` if sibling `scope` path overlap cannot be eliminated.
-  - Stop `vlv retry` after repeated deterministic failures (e.g., 2 retries with the same error signature) and escalate via `vlv ask` or fail the container.
+  - Serialize or re-partition via `amend` if disjoint scopes cannot be maintained.
+  - Stop retrying after repeated deterministic failures with the same signature; `vlv cancel` obsolete slices or escalate via `vlv ask` while `active`.
 
 ## 7. Domain Hooks & Composability
 
-- **Resource throttling**: When parallel workers share a scarce host/API resource, instruct workers to bracket only the contended command with `vlv lease <node> <slot>` / `vlv release <node> <slot>`.
-- **Composability**: Nests cleanly inside a [`pipeline.md`](pipeline.md) stage (`contract.pattern: "fan-out"`), inside domain workflow implementation stages, or wrapping per-slice [`review-loop.md`](review-loop.md) containers.
+- **Host-managed concurrency throttling**: When slices contend on scarce APIs or hardware, enforce concurrency caps in the host harness or serialize contended slices via `--after`.
+- **Composability & `depth=1` hosts**: Nests cleanly as a stage inside [`pipeline.md`](pipeline.md) or wraps per-slice [`review-loop.md`](review-loop.md) containers when the host supports `depth >= 2` nesting (per [`../adapters.md`](../adapters.md)); on `depth=1` hosts (`init --max-depth 1`), `root` itself acts as the `fan-out` parent directly.

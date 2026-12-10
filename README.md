@@ -1,19 +1,19 @@
 # Vill-V
 
-**Vill-V** (skill/crate **`villv`**, CLI binary **`vlv`**) is a harness-agnostic **hierarchical multi-agent orchestration meta-skill** paired with a **single-binary Rust state CLI** backed by SQLite WAL.
+**Vill-V** (skill/crate **`villv`**, CLI binary **`vlv`**) is a harness-agnostic **hierarchical multi-agent orchestration meta-skill** paired with a **single-binary Rust state CLI** backed by SQLite WAL (`user_version = 2`).
 
-It separates **durable orchestration state** (node tree, contracts, budgets, `--after` DAGs, `all`/`pick:k` gathering, shared notes, resource leases, and human-in-the-loop asks/decisions) from **agent execution**, enabling clean recovery across crashes, context compaction, and heterogeneous agent harnesses.
+Under **Alpha Route A (Pure Task State Machine)**, `vlv` separates **durable task state** (5 pure task states, minimal 5-field contracts, budgets, `--after` DAGs, shared notes, `asks`, `--attempt` CAS fences, and `--contract-version` fences) from **host agent execution** (liveness, handles, termination, concurrency, and model routing), enabling clean recovery across crashes, context compaction, and heterogeneous agent harnesses.
 
 ## Repository & Skill Layout
 
 ```text
 .
-├── Cargo.toml / src/              # Rust crate (`villv`, binary `vlv`, SQLite WAL)
+├── Cargo.toml / src/              # Rust crate (`villv`, binary `vlv`, SQLite WAL v2)
 ├── README.md
 └── skills/
     └── villv/                     # `npx skills` installable skill package
-        ├── SKILL.md               # Domain-agnostic orchestration kernel
-        ├── adapters.md            # Harness mappings, degradation & timeout guidance
+        ├── SKILL.md               # Pure task state machine kernel (14 commands)
+        ├── adapters.md            # Harness mappings, depth=1 vs depth>=2 preconditions
         ├── bin/
         │   ├── vlv                # POSIX launcher (`sh`, executable)
         │   └── vlv.ps1            # Windows PowerShell launcher (PS 5.1+ / 7+)
@@ -27,9 +27,20 @@ It separates **durable orchestration state** (node tree, contracts, budgets, `--
 
 ## Architecture Highlights
 
-- **Domain-agnostic kernel (`SKILL.md`)**: Defines `thread` vs. `worker` node kinds, 9-field contracts, 3 tool-enforced budgets (`max_depth`, `max_children`, `max_rounds.<loop>`), unbroken `--after` recovery (`blocked` same-ID `resume` & `failed` `retry`), and direct human escalation.
-- **Composable templates (`patterns/*.md`)**: Express topologies, role routing hints (`run.roles`), review/exploration loops, and domain rules without modifying `vlv` itself.
-- **Single-binary state store (`vlv`)**: Uses bundled SQLite in WAL mode with short `BEGIN IMMEDIATE` write transactions + `busy_timeout`, single-JSON-object stdout (`vlv_schema`, `warnings`, `next_actions`), and fixed exit codes (`0` success/wait timeout, `2` usage, `3` rule rejection, `4` not found, `5` conflict). Designed for single-host multi-process orchestration.
+- **Pure Task State Machine (`SKILL.md`)**:
+  - **5 pure task states**: `pending`, `active`, `done`, `failed`, and `cancelled` (`vlv` does not store execution liveness or host handles).
+  - **14 orthogonal commands**: `init`, `spawn`, `resume`, `show`, `tree`, `next`, `report`, `fail`, `retry`, `cancel`, `amend`, `ask`, `answer`, and `note add|list`.
+  - **Minimal 5-field `Contract`**: `goal`, `scope` (plain string), `acceptance`, `budget` (`max_depth`, `max_children`, `max_retries`), and `inputs`.
+  - **CAS & write fences**: Every write except `init` requires `--as <actor>` (same run). Non-`root` `resume` requires CAS `--attempt <expected>` (`attempt += 1` on match); other non-`root` writes require `actor.status == active` and `--attempt <n>`; non-`root` `report done` also requires `--contract-version <v>`.
+  - **`own_open_asks` gate & `root`-only human interaction**: Blocking `ask` keeps the asking node `active`, surfaces in `vlv tree` `open_asks`, restricts non-`root` writes while open, and is answered exclusively by `root` (`answer ... --as <root_id>`), setting `just_unblocked` until `resume` advances `attempt`.
+  - **`vlv next` scheduling truth**: Returns 4 orthogonal buckets (`ready_to_start`, `active`, `needs_action` [`failed` + `broken_dep`], `waiting_deps`) plus `can_report_done: bool`.
+- **Composable Patterns (`patterns/*.md`)**: Express fan-out, `--after` DAG pipelines, note-backed review loops, best-of-N competitions, and parallel exploration without modifying `vlv` itself.
+- **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 2` (rejects older v1 databases with `UNSUPPORTED_SCHEMA_VERSION`; no online migration). Outputs a single JSON object (`vlv_schema: "vlv/v0.1"`, `ok`, `command`, `data` or `error`, `warnings`), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes:
+  - `0` — Success
+  - `2` — Usage error (`USAGE_ERROR`, including missing mandatory `--attempt` or `--contract-version`)
+  - `3` — Rule rejection (`INVALID_STATUS`, `NOT_READY`, `GUARDRAIL_VIOLATION`, `BUDGET_EXCEEDED`, `ACTIVE_DESCENDANTS`, `UNSUPPORTED_SCHEMA_VERSION`, `AMBIGUOUS_ACTIVE_RUN`, dependency cycles)
+  - `4` — Not found (`NOT_FOUND`)
+  - `5` — Conflict (`CONFLICT`: `--attempt` / `--target-attempt` / `--contract-version` mismatch, non-`open` `ask`, superseded `note`, `--key` fingerprint collision)
 
 ## Installation
 
@@ -43,7 +54,7 @@ All commands in [skills/villv/SKILL.md](skills/villv/SKILL.md) and `patterns/*.m
 
 ### 2. Build or Point to the `vlv` Binary (`>=0.1.0, <0.2.0`)
 
-> **Note:** Precompiled GitHub Releases binaries are **not published yet**, and the launcher scripts deliberately do **not** hardcode an unconfirmed default GitHub repository. Build `vlv` locally from source until official releases are published.
+Build `vlv` locally from source:
 
 ```bash
 # Option A: build release binary and point VLV_BIN at it
@@ -51,59 +62,86 @@ cargo build --release
 export VLV_BIN=/path/to/villv/target/release/vlv
 
 # Option B: install onto PATH (~/.cargo/bin)
-cargo install --path .
+cargo install --path . --force
 ```
+
+### Upgrading / Verifying the Alpha `0.1.0` Binary
+
+Because Alpha Route A keeps crate and CLI semver at `0.1.0`, an older baseline `0.1.0` binary earlier on `PATH` (or pointed to by `VLV_BIN`) still passes the launcher's `--version` check (`>=0.1.0, <0.2.0`) and can silently shadow a fresh Cargo build.
+
+When upgrading from an earlier Alpha commit:
+1. Rebuild and reinstall:
+   ```bash
+   cargo install --path . --force
+   ```
+2. Verify that the launcher resolves the new Route A binary (`show --help` exists) and test with a fresh v2 state directory:
+   ```bash
+   <SKILL_DIR>/bin/vlv show --help
+   <SKILL_DIR>/bin/vlv --state /tmp/vlv-v2-smoke init --goal "smoke check"
+   ```
+3. If `show --help` still fails due to `PATH` shadowing or a stale `VLV_BIN`, pin `VLV_BIN` directly to your fresh build (or remove the older binary from `PATH`):
+   ```bash
+   export VLV_BIN=/path/to/villv/target/release/vlv
+   ```
 
 ### Launcher Lookup Order & Environment Variables
 
-`bin/vlv` and `bin/vlv.ps1` validate semver `>=0.1.0, <0.2.0` (rejecting `0.1.0-*` pre-releases) across all steps, suppress `--version` output so stdout stays clean JSON, and preserve `vlv` exit codes and arguments verbatim:
+`bin/vlv` and `bin/vlv.ps1` validate semver `>=0.1.0, <0.2.0` (rejecting `0.1.0-*` pre-releases), suppress `--version` noise so stdout stays clean JSON, export `VLV_LAUNCHER` (canonical absolute path to the launcher), and preserve `vlv` stdout and exit codes verbatim:
 
 1. **`VLV_BIN`**: Explicit binary path override. Must exist, be executable, not resolve to the launcher itself, and pass `--version` (`>=0.1.0, <0.2.0`); fails fast to stderr otherwise.
-2. **`PATH` scan**: First executable `vlv` on `PATH` (skipping the launcher itself) matching `>=0.1.0, <0.2.0`.
-3. **Local cache**: `${XDG_CACHE_HOME:-$HOME/.cache}/villv/bin/v0.1.0/<target>/vlv` on POSIX, or `%LOCALAPPDATA%\villv\bin\v0.1.0\<target>\vlv.exe` on Windows.
-4. **Explicit release download (pinned `0.1.0`)**: Triggered **only** when `VLV_RELEASE_BASE_URL` (takes precedence) or `VLV_REPO` (`owner/repo`) is set. Downloads `vlv-v0.1.0-<target>[.exe]` and `.sha256`, verifies SHA-256 atomically, validates `--version`, and caches it. Supported targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`.
-5. **Fallback error**: Prints `cargo install` / `cargo build --release` + `VLV_BIN` (or `VLV_RELEASE_BASE_URL` / `VLV_REPO`) instructions to stderr and exits non-zero.
+2. **`PATH` scan**: First executable `vlv` (`vlv.exe` on Windows) on `PATH` (skipping the launcher itself) matching `>=0.1.0, <0.2.0`.
+3. **Local Cargo build outputs & Cargo bin**: `<repo_root>/target/release/vlv`, `<repo_root>/target/debug/vlv`, and `${CARGO_HOME:-$HOME/.cargo}/bin/vlv` (with `.exe` on Windows).
+4. **Fallback error**: Prints `cargo install --path .`, `cargo build --release`, and `VLV_BIN` instructions to stderr and exits `1`.
 
-Additional runtime env vars: `VLV_STATE` (fallback when `--state` is omitted; briefs always pass `--state` explicitly) and `VLV_ACTOR` (fallback for `--as <self_node_id>`).
+Runtime environment variables:
+- `VLV_STATE`: Fallback state directory when `--state` is omitted (dispatch briefs always pass `--state <dir>` explicitly).
+- `VLV_BIN`: Explicit binary path override for `vlv`.
+- `VLV_LAUNCHER`: Exported automatically by the launcher to the child `vlv` process.
 
-Example explicit release/mirror configuration (once release artifacts are hosted):
-```bash
-# Option 1: explicit base URL (takes precedence over VLV_REPO)
-export VLV_RELEASE_BASE_URL="https://example.internal/villv/releases/v0.1.0"
-
-# Option 2: GitHub owner/repo shorthand (expands to .../releases/download/v0.1.0)
-export VLV_REPO="<owner>/villv"
-```
+> **Note:** Write commands require explicit `--as <actor>` (except `init`); there is no actor environment-variable fallback and no network binary downloader.
 
 ## Quick Start
 
 ```bash
-# 1. Initialize a run outside any temporary worktree
-<SKILL_DIR>/bin/vlv --state /path/to/state init --goal "Deliver feature X" --roles roles.json
+# 1. Initialize a run outside any temporary worktree (creates active root node, e.g. n1)
+<SKILL_DIR>/bin/vlv --state /path/to/state init \
+  --goal "Deliver feature X" --workspace /path/to/workspace
 
-# 2. Spawn a child worker using <root_node_id> (e.g., n1) from init's data.root_node_id
-<SKILL_DIR>/bin/vlv --state /path/to/state spawn <root_node_id> --kind worker --contract child.json
+# 2. Spawn a child worker under <root_node_id> (contract file or inline --goal/--scope/--acceptance)
+<SKILL_DIR>/bin/vlv --state /path/to/state spawn n1 \
+  --contract child.json --key "task-1" --as n1
 
-# 3. Inside the dispatched child, always resume first (never call init)
-<SKILL_DIR>/bin/vlv --state /path/to/state resume <node_id> --model <model_id>
+# 3. Inside the dispatched child (e.g. n2), always claim via CAS resume first (never call init)
+<SKILL_DIR>/bin/vlv --state /path/to/state resume n2 --attempt 0 --as n2
 
-# 4. Inspect ready / blocked nodes or export human-readable state
+# 4. Inspect scheduling buckets, node details, or open_asks across active runs
 <SKILL_DIR>/bin/vlv --state /path/to/state next --explain
-<SKILL_DIR>/bin/vlv --state /path/to/state export --human
+<SKILL_DIR>/bin/vlv --state /path/to/state show n2
+<SKILL_DIR>/bin/vlv --state /path/to/state tree
+
+# 5. Report completion from n2 with mandatory --attempt and --contract-version
+<SKILL_DIR>/bin/vlv --state /path/to/state report n2 \
+  --status done --summary "Implemented and verified slice 1" \
+  --output "src/slice_1.rs" --attempt 1 --contract-version 1 --as n2
 ```
 
 ## Pattern Library
 
 | Pattern | Type | Summary |
 | :--- | :--- | :--- |
-| [fan-out.md](skills/villv/patterns/fan-out.md) | Generic | Parallel decomposition (`gather: all`) with sibling path-overlap warnings and convergence |
-| [pipeline.md](skills/villv/patterns/pipeline.md) | Generic | Multi-stage `--after` DAGs, artifact handoff, `retry` recovery, nested patterns |
-| [review-loop.md](skills/villv/patterns/review-loop.md) | Generic | Bounded `max_rounds.<loop>` review cycles with heterogeneous `differ_from` reviewers |
-| [best-of-n.md](skills/villv/patterns/best-of-n.md) | Generic | Parallel `N` candidates + independent judge (`differ_from`) + `gather: pick:1` |
-| [explore.md](skills/villv/patterns/explore.md) | Generic | `gather: pick:k` search, `vlv note` sharing, `cancel` pruning, negative-result `failed` guard |
+| [fan-out.md](skills/villv/patterns/fan-out.md) | Generic | Parallel disjoint plain-text `scope` slices, `subtree`/`run` notes, `next` 4-bucket convergence (`can_report_done: true`) |
+| [pipeline.md](skills/villv/patterns/pipeline.md) | Generic | Repeatable `--after` DAGs, `next --explain`, dynamic `amend`, unbroken `fail`/`retry` & `ask`/`answer`/`resume` recovery |
+| [review-loop.md](skills/villv/patterns/review-loop.md) | Generic | Heterogeneous fresh reviewer loop, single `review-ledger` note, 4-slot brief, 5-section review, refusal right & breakers |
+| [best-of-n.md](skills/villv/patterns/best-of-n.md) | Generic | Parallel `N` candidates + independent judge (`--after` `done` candidates), `cancel` cleanup (`pending`/`active`/`failed`), zero-qualifying path |
+| [explore.md](skills/villv/patterns/explore.md) | Generic | Parallel hypothesis search, `--scope run` dead-end sharing, `cancel` pruning, `can_report_done`, negative-result `failed` guard |
 
 Domain-specific workflows (e.g., multi-MR delivery, quantitative strategy research, auto-research) are authored as separate skills or templates composing these 5 generic patterns on top of `villv`.
 
 ## Harness Support
 
-`villv` supports **T3 Code**, **Claude Code**, **Codex CLI**, and **Antigravity**, degrading gracefully when persistent top-level threads, worker nesting, or background shell notifications are unavailable (via `vlv next` relay dispatch, logical `vlv resume`, and foreground `vlv wait`). See [skills/villv/adapters.md](skills/villv/adapters.md) for exact tool mappings, degradation rules, and timeout/verification status.
+`villv` supports **T3 Code**, **Claude Code**, **Codex CLI**, and **Antigravity** under a transparent Route A boundary: `vlv` owns SQLite WAL task state and `--attempt` CAS fences, while the host harness owns worker execution liveness, handles, process termination, concurrency, and external file isolation.
+
+- **`depth=1` flat planner (default)**: Use `init --max-depth 1` where `root` is the sole `spawn` caller; planning workers return decompositions via `report done`, and `root` inspects `show` and spawns execution nodes with `--after`.
+- **`depth>=2` nesting**: Enable nested containers only when the host harness both allows waiting containers to yield execution capacity to descendants and surfaces deep `open_asks` / cross-branch completions to notify ancestor schedulers for `vlv next`.
+
+See [skills/villv/adapters.md](skills/villv/adapters.md) for exact tool mappings, topology preconditions, and recovery flows.

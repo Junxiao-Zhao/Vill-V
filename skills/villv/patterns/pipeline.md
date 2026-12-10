@@ -1,89 +1,109 @@
 # Pattern: `pipeline`
 
-Linear or DAG multi-stage workflows expressed with `spawn --after`, passing artifacts via `report.outputs` → `contract.inputs` and supporting unbroken stage recovery.
+Linear or DAG multi-stage workflows expressed with repeatable single-value `spawn --after`, passing artifacts via `outputs` -> `inputs`, supporting dynamic `amend`, and preserving unbroken `--after` recovery.
 
 ## 1. Purpose & When to Use
 
-Use `pipeline` when work moves through ordered stages (`A -> B -> C`) or a fan-in/fan-out DAG (`{A, B} -> D -> E`) where downstream stages require upstream outputs or gates before starting.
+Use `pipeline` when work moves through ordered stages (`A -> B -> C`) or a fan-in/fan-out DAG (`{A, B} -> C -> D`) where downstream stages require upstream outputs or gates before starting.
 
 **When NOT to use:**
 - All subtasks are independent and need no ordering — use [`fan-out.md`](fan-out.md).
-- A stage iterates repeatedly against a critic until quality converges — use [`review-loop.md`](review-loop.md) (or nest it inside a pipeline stage).
+- A stage iterates repeatedly against a critic until quality converges — use [`review-loop.md`](review-loop.md) (or compose it as a stage).
 
-## 2. Roles & Routing (`run.roles`)
+## 2. Harness-Side Execution Roles
 
-| Role Key | Node Kind | Responsibility | Routing Principle |
+| Conceptual Role | `vlv` Node State | Responsibility | Routing Principle |
 | :--- | :--- | :--- | :--- |
-| `orchestrator` | `thread` | Register DAG, inspect `vlv next`, relay-dispatch ready stages, handle retries/amendments | Persistent coordinator preserving DAG state across stages |
-| `<stage_role>` | `worker` or `thread` | Execute one stage (or nested sub-pattern) and publish `report.outputs` | Map each stage's `role` in `run.roles` to domain specialty (prep, build, audit, report) |
+| **Coordinator** | `active` parent (`root` on `depth=1` hosts, or intermediate container on `depth>=2`) | Register DAG, inspect `vlv next`, dispatch ready stages, apply `retry` / `amend` / `cancel` | Persistent coordinator preserving DAG state across stages |
+| **Stage Worker** | `active` child | Execute one stage (or return a proposed sub-DAG on `depth=1`) and publish `outputs` in `report done` | Host harness routes each stage to the appropriate domain model/agent |
 
-## 3. Topology, Stages, Dependencies & Gathering
+## 3. Topology, Stages, Dependencies & Amendments
 
 ```text
-stage_a (worker) ──┐
-                   ├──(--after stage_a stage_b)──▶ stage_c (pattern: fan-out) ──▶ stage_d (verifier)
-stage_b (worker) ──┘
+stage_a ──┐
+          ├──(--after stage_a --after stage_b)──▶ stage_c ──▶ stage_d (verifier)
+stage_b ──┘
 ```
 
-1. **DAG Registration (`--after`)**: Register stages under a `--gather all` parent using `--after <upstream_id...>`:
+1. **DAG Registration (Repeatable `--after <id>`)**:
+   Register stages under an `active` parent using repeatable single-value `--after <id>` flags (`--attempt "$PARENT_ATTEMPT"` is mandatory for non-`root` parents and optional for `root`):
    ```sh
-   vlv --state "$STATE" --as "$SELF" spawn "$PARENT" \
-     --kind worker --role builder --after "$STAGE_A" "$STAGE_B" \
-     --contract stage_c.json --key "stage-c"
+   vlv --state "$STATE" spawn "$PARENT" --attempt "$PARENT_ATTEMPT" \
+     --after "$STAGE_A" --after "$STAGE_B" \
+     --contract stage_c.json --key "stage-c" --as "$PARENT"
    ```
-   - `vlv next "$PARENT"` surfaces a stage **only** when every ID in its `--after` list is `done` and no open `ask` blocks it.
-   - Whenever an expected stage is missing from `vlv next`, inspect blocking chains with:
+   - `vlv next "$PARENT"` places a stage in `ready_to_start` only when every node in its `--after` list is `done` (`own_open_asks(parent) == 0` is also required before dispatching `resume`).
+   - Whenever an expected stage sits in `waiting_deps` or `needs_action`, inspect deep dependency chains with:
      ```sh
      vlv --state "$STATE" next "$PARENT" --explain
      ```
      Common causes surfaced by `--explain`:
-     - **Unmet `--after`**: An upstream node is still `running`, `failed` (needs `vlv retry`), or `blocked` (needs `vlv answer` + same-ID `vlv resume`).
-     - **Open `ask`**: The stage itself or its dependency awaits `vlv answer <ask_id>`.
-     - **Locked after `explore` failure**: Upstream `pick:k` container finished `failed` (0 picks), keeping downstream `--after` stages locked.
-2. **Artifact Handoff (`outputs` → `inputs`)**:
-   - Upstream stages list produced file paths or URIs in `report.outputs` via `vlv report <stage> --file report.json`.
-   - Downstream stages declare static paths in `contract.inputs`; when upstream output paths are discovered dynamically at runtime, the parent amends the downstream contract before dispatch:
+     - **`waiting_deps`**: An upstream stage is still `pending` or `active` (check `vlv tree` if an upstream stage has an `open_ask`).
+     - **`needs_action` (`failed`)**: An upstream stage is `failed` and requires `vlv retry` (or `cancel` + downstream `amend --drop-after`).
+     - **`needs_action` (`broken_dep`)**: An upstream `--after` dependency was `cancelled`.
+     - **Locked after `best-of-n` / `explore` negative result**: Upstream container reported `failed` (zero qualifiers), keeping downstream `--after` stages out of `ready_to_start`.
+2. **Artifact Handoff (`outputs` -> `inputs`) & Dynamic `amend`**:
+   - Upstream stages list produced paths or artifact IDs in `report` `outputs`; the coordinator reads them via `vlv show "$STAGE_A"` before dispatching downstream stages.
+   - Use the minimal 5-field `Contract` JSON (`goal`, `scope`, `acceptance`, `budget`, `inputs`) and `vlv amend` (callable by `target.parent_id` or `root` — no `--by` flag):
      ```json
      {
        "goal": "Validate built package against schema",
        "scope": "Read-only verification of stage_a and stage_b outputs",
        "acceptance": "All contract assertions exit 0",
-       "budget": { "max_depth": 1 },
-       "role": "verifier",
-       "differ_from": ["stage_a", "stage_b"],
+       "budget": { "max_depth": 1, "max_children": 4, "max_retries": 2 },
        "inputs": ["artifacts/build.tar.gz", "artifacts/manifest.json"]
      }
      ```
-     ```sh
-     vlv --state "$STATE" --as "$SELF" amend "$STAGE_C" --contract stage_c_resolved.json --by parent
-     ```
-   - Store cross-stage caveats (data quirks, environment constraints) via `vlv note add --scope <stage_or_topic>`.
+     - **Contract amendment (`pending | active | failed`)**: Passing `--contract` increments `contract_version += 1` and logs a snapshot in `events` (an `active` stage must pass the bumped `--contract-version` when calling `report done`; `amend` cannot relax `runs.max_depth`):
+       ```sh
+       vlv --state "$STATE" amend "$STAGE_C" --attempt "$PARENT_ATTEMPT" \
+         --contract stage_c_resolved.json --as "$PARENT"
+       ```
+     - **Pure dependency repair (`pending | failed` only)**: Passing `--drop-after` / `--add-after` without `--contract` repairs edges atomically (drops first, then idempotent additions checked by the two-phase `(node, start | done)` hybrid cycle CTE) **without** bumping `contract_version`:
+       ```sh
+       vlv --state "$STATE" amend "$STAGE_C" --attempt "$PARENT_ATTEMPT" \
+         --drop-after "$OLD_STAGE" --add-after "$NEW_STAGE" --as "$PARENT"
+       ```
+   - Record cross-stage caveats and environment constraints via `vlv note add "$STAGE" [--attempt "$ATTEMPT"] --scope run --topic "<tag>" --content "..." --as "$SELF"`.
 3. **Recovery Without Breaking `--after`**:
-   - **`failed` stage (`vlv retry`)**: Reset in place:
-     ```sh
-     vlv --state "$STATE" --as "$SELF" retry "$STAGE_B" --reason "transient network error"
-     ```
-     `retry` transitions `failed -> pending`, preserves historical events/reports, and keeps every downstream `--after <stage_b>` link intact. Dispatch a fresh execution unit to `vlv resume "$STAGE_B"`.
-   - **`blocked` stage (same-ID `vlv resume`)**: After persisting `vlv answer <ask_id>`, dispatch a new execution unit with the **same logical node ID** to run `vlv resume "$STAGE_B"` (`blocked -> running`). Never spawn a replacement node with a new ID, or downstream `--after` nodes remain permanently locked.
+   - **`failed` stage (`fail` + `retry`)**:
+     - If a live host unit hung or crashed without reporting, stop it via the host harness and mark it `failed` using `--target-attempt` to reject stale callbacks:
+       ```sh
+       vlv --state "$STATE" fail "$STAGE_B" --attempt "$PARENT_ATTEMPT" \
+         --target-attempt "$STAGE_B_ATTEMPT" --reason "host process crashed" --as "$PARENT"
+       ```
+     - Reset in place via `vlv retry`:
+       ```sh
+       vlv --state "$STATE" retry "$STAGE_B" --attempt "$PARENT_ATTEMPT" \
+         --reason "transient network error" --as "$PARENT"
+       ```
+       `retry` verifies `retry_count < min(ancestors_including_self.budget.max_retries)` and all strict ancestors are `active`, resets `failed -> pending`, increments **both `retry_count += 1` and `attempt += 1`** (invalidating any late callback from the old attempt), preserves history, and keeps every downstream `--after "$STAGE_B"` link intact. Dispatch a host unit to run `vlv resume "$STAGE_B" --attempt <new_attempt> --as "$STAGE_B"`.
+   - **Open `ask` (`ask` -> `root` `answer` -> `just_unblocked` -> `resume`)**:
+     - The stage calls `vlv ask "$STAGE_B" --attempt "$STAGE_B_ATTEMPT" --question "..." --as "$STAGE_B"` (remaining `status: active`, with `asks.attempt` pinned to the current attempt) and ends its turn cleanly.
+     - `root` reads `vlv tree` (`open_asks`) and persists `vlv answer "$ASK_ID" --text "..." --as "$ROOT"`.
+     - `vlv next "$PARENT"` now reports `$STAGE_B` in `active` with `just_unblocked: true`.
+     - The parent dispatches a host unit with the **same logical node ID** executing `vlv resume "$STAGE_B" --attempt <current_attempt> --as "$STAGE_B"` (which increments `attempt += 1` and automatically clears `just_unblocked` to `false`). Never spawn a replacement node with a new ID, or downstream `--after` edges remain waiting on the abandoned node.
+4. **`depth=1` Flat Planner vs. `depth>=2` Nesting**:
+   - **`depth=1` default (`init --max-depth 1`)**: `root` is the sole `spawn` caller. When a planning stage decomposes downstream work, the planner worker returns the proposed stage DAG in `report done` (`outputs` / `summary`); `root` reads it via `vlv show "$PLANNER"` and calls `vlv spawn "$ROOT" --after "$PLANNER" ... --as "$ROOT"` for the execution stages.
+   - **`depth>=2` nesting**: An intermediate stage container spawns and converges its own sub-DAG only when the host harness satisfies both preconditions in [`../adapters.md`](../adapters.md): (a) waiting intermediate containers yield execution capacity to descendants, and (b) deep `open_asks` surface to `root` and `root` answers / cross-branch completions trigger ancestor schedulers to re-run `vlv next`. Otherwise use `depth=1`.
 
 ## 4. Human Ask Points
 
-- Place explicit checkpoints either by having the `orchestrator` call `vlv ask` between stages, or by inserting a gate stage that calls `vlv ask` and exits `status: blocked` until `vlv answer <ask_id>` is recorded.
-- Independent DAG branches without `--after` on the blocked node continue scheduling without deadlock; `vlv wait` immediately surfaces open asks.
+- Place explicit checkpoints either by having the coordinator call `vlv ask` (while `active`) between stages, or by inserting a gate stage that calls `vlv ask` and ends its turn while remaining `active` until `root` runs `vlv answer "$ASK_ID" ... --as "$ROOT"`.
+- Independent DAG branches without `--after` on the waiting stage continue executing without deadlock.
 
 ## 5. Check & Verification Nodes
 
-- Insert an independent verification stage (`--after <producer_stages>`, `differ_from: [<producer_ids...>]`) prior to irreversible actions or final synthesis.
-- If a stage wraps an `explore` container (`--gather pick:k`) that terminates `failed` with zero selections, all downstream `--after` stages stay locked automatically; the `orchestrator` inspects the negative-result report to decide whether to `amend`, add new stages, or ask the human.
+- Insert an independent verification stage (`--after "$STAGE_A" --after "$STAGE_B"`, routed to an independent model via the host harness) prior to irreversible actions or final synthesis.
+- If an upstream stage or nested container (`best-of-n` / `explore`) terminates `failed`, all downstream `--after` stages stay locked in `waiting_deps` / `needs_action` automatically; the coordinator reads `vlv show` to decide whether to `retry`, `amend`, spawn a recovery stage, or escalate via `vlv ask`.
 
 ## 6. Circuit Breakers
 
-- **Tool-enforced (`vlv`)**: `budget.max_depth`, `budget.max_children` (bounds total stages and nested depth).
+- **Tool-enforced (`vlv`)**: `budget.max_depth` (bounded by `runs.max_depth`), `budget.max_children`, `budget.max_retries`, and the two-phase hybrid cycle CTE across `spawn`, `amend`, and `retry`.
 - **Model-enforced**:
-  - Cap `vlv retry` attempts per stage (e.g., max 2 retries on the same failure class) before escalating via `vlv ask` or failing the pipeline.
-  - Reject unilateral DAG edits by stage workers; workers must report needed pipeline changes in `report.escalations` for the parent to apply via `vlv amend` / `vlv cancel` / `vlv spawn`.
+  - Cap `vlv retry` attempts per stage by failure class before cancelling or escalating via `vlv ask`.
+  - Reject unilateral DAG edits by stage workers; workers report needed topology changes in `report` `escalations` or `vlv ask` so the coordinator applies `amend` / `cancel` / `spawn`.
 
 ## 7. Domain Hooks & Composability
 
-- **Stage-level pattern nesting**: Any stage contract can set `"pattern": "<name>"` (e.g., `"fan-out"`, `"review-loop"`, `"best-of-n"`, `"explore"` under `patterns/`) and use `--gather all` or `--gather pick:k` for its own sub-DAG.
-- **Relay dispatch on flat harnesses**: If a nested stage is a `worker` that registers sub-nodes with `vlv spawn` and exits, the ancestor `thread` picks up those `pending` sub-nodes from `vlv next` and dispatches them.
+- **Stage-level composition**: Any stage can host [`fan-out.md`](fan-out.md), [`review-loop.md`](review-loop.md), [`best-of-n.md`](best-of-n.md), or [`explore.md`](explore.md) — either as a nested container on `depth>=2` hosts or flattened directly under `root` on `depth=1` hosts.

@@ -1,6 +1,6 @@
 # Pattern: `explore`
 
-Open-ended parallel hypothesis exploration under a `--gather pick:k` container where majority failure is expected, findings flow through the shared knowledge board, and zero selections trigger a mandatory negative-result failure report.
+Open-ended parallel hypothesis exploration where majority failure is expected, findings flow through the shared `run`-scoped knowledge board, obsolete `pending`/`active`/`failed` branches are pruned via `cancel` before `report done`, and zero selections trigger a mandatory negative-result failure report.
 
 ## 1. Purpose & When to Use
 
@@ -8,31 +8,33 @@ Use `explore` when testing open-ended ideas, research directions, or diagnostic 
 
 **When NOT to use:**
 - Every child must succeed to assemble one whole — use [`fan-out.md`](fan-out.md).
-- You want `N` variations of one known approach scored to pick `1` — use [`best-of-n.md`](best-of-n.md).
+- You want `N` variations of one known approach scored to select `1` — use [`best-of-n.md`](best-of-n.md).
 
-## 2. Roles & Routing (`run.roles`)
+## 2. Harness-Side Execution Roles
 
-| Role Key | Node Kind | Responsibility | Routing Principle |
+| Conceptual Role | `vlv` Node State | Responsibility | Routing Principle |
 | :--- | :--- | :--- | :--- |
-| `orchestrator` | `thread` | Seed branches, curate knowledge board, run `vlv pick` / `vlv cancel`, enforce zero-pick rule | Persistent decision maker judging survivors against `acceptance` |
-| `explorer` | `worker` (or `thread`) | Execute one hypothesis, record dead ends/insights via `vlv note add`, report `score` & evidence | Strong domain experimentation capability; diversify roles across branches if helpful |
+| **Coordinator / Container** | `active` parent (`root` or dedicated container) | Seed branches, curate up to `k` winners, stop/cancel obsolete branches, verify `can_report_done`, enforce zero-selection rule | Persistent decision maker judging survivors against `acceptance` |
+| **Explorer Branch** | `active` child | Execute one hypothesis, share dead ends/insights via `vlv note add --scope run`, report `score`, `outputs`, and evidence | Host harness routes branches to strong experimentation models/agents |
 
-## 3. Topology, Stages, Dependencies & Gathering
+## 3. Topology, Knowledge Board, Pruning & Convergence
 
 ```text
-explore_container (--gather pick:k)
-  ├── branch_1 (hypothesis A) ──▶ failed (writes dead-end insight via vlv note add)
-  ├── branch_2 (hypothesis B) ──▶ done + meets bar ──▶ vlv pick <explore_container> branch_2
-  └── branch_M (hypothesis C) ──▶ running ──▶ stop ALL running units in subtree via harness ──▶ vlv cancel (pruned once k winners picked)
+explore_container (active, target: up to k winners)
+  ├── branch_1 (hypothesis A) ──▶ failed (wrote dead-end insight via note add --scope run)
+  │     └── cancelled before container report done once k winners qualify (or kept failed on 0-selection report failed)
+  ├── branch_2 (hypothesis B) ──▶ done + meets acceptance bar (selected winner)
+  └── branch_3 (hypothesis C) ──▶ active ──▶ stop ALL live host units in subtree ──▶ vlv cancel (pruned once k winners selected)
         │
         ▼ (downstream --after explore_container)
-  unlocks ONLY if container finishes done (>=1 picked); stays LOCKED if failed (0 picked)
+  ready ONLY if explore_container finishes done; stays LOCKED if failed (0 winners)
 ```
 
-1. **Container & Completion Rule (`--gather pick:k`)**: Spawn the container with `--gather pick:k` (`k >= 1`), and require each branch to submit `report.score`, `outputs`, and `followups`:
+1. **Container & Branch Reporting**:
+   Spawn the exploration container (or run directly from `root` on `depth=1` hosts) and spawn hypothesis branches without `--after` dependencies between them. Require each completed branch to report `score`, `outputs`, and `followups`:
    ```sh
-   vlv --state "$STATE" --as "$SELF" spawn "$ROOT" \
-     --kind thread --role orchestrator --gather pick:2 --contract explore.json --key "explore-1"
+   vlv --state "$STATE" spawn "$ROOT" \
+     --contract explore.json --key "explore-1" --as "$ROOT"
    ```
    ```json
    {
@@ -41,67 +43,70 @@ explore_container (--gather pick:k)
      "outputs": ["branches/hyp_b/result.json"],
      "score": 0.86,
      "escalations": [],
-     "followups": ["Note #14 captures edge case on sparse inputs"]
+     "followups": ["Note n_note_14 captures edge case on sparse inputs"]
    }
    ```
-   The container may finish when **either**:
-   - `k` children are marked selected via `vlv --state "$STATE" --as "$SELF" pick <container> <child>`, **OR**
-   - All children have reached a terminal or `failed` state.
-2. **Shared Knowledge Board (`vlv note`)**:
-   - Branches share validated data quirks, environment constraints, and failed paths in real time so siblings avoid repeating dead ends:
+   Track up to `k` qualifying survivors in the coordinator as branches settle in `vlv next "$CONTAINER"`.
+2. **Shared Knowledge Board (`--scope run` vs. `--scope subtree`)**:
+   - Branches share validated data quirks, environment constraints, and failed paths in real time using **`--scope run`** (the default scope) so sibling branches receive them:
      ```sh
-     vlv --state "$STATE" --as "$SELF" note add "$SELF" --scope "<domain>" \
-       --content "Approach X diverges when input variance < 1e-4; skip variants without normalization"
+     vlv --state "$STATE" note add "$SELF" --attempt "$ATTEMPT" \
+       --scope run --topic "<domain>" \
+       --content "Approach X diverges when input variance < 1e-4; skip variants without normalization" \
+       --as "$SELF"
      ```
-   - Inspect omitted notes on demand via `vlv --state "$STATE" note list --scope "<domain>"` whenever `vlv resume` reports `omitted_notes > 0`.
-   - When a later branch corrects or refines an earlier note, supersede it via `--supersedes <old_note_id>`. Contradictory observations remain side-by-side in the board (no tool-enforced `disputed` state); downstream consumers evaluate both notes and record which conclusion they adopted and why in their `report.summary`.
-3. **Wait, Evaluate, Pick, & Prune (`vlv cancel`)**:
-   - Loop on `vlv --state "$STATE" wait "$CONTAINER" --since "$CURSOR" --timeout <T>`, advancing `--since` with `next_cursor` (paginate if `has_more: true`). Evaluate each finished branch as it lands rather than waiting for every slow branch:
-     - If a branch blocks on `vlv ask`, siblings continue unblocked; `vlv wait` surfaces the inbox immediately.
-     - If a branch passes `acceptance` (verified `score` and evidence), pick it right away:
-       ```sh
-       vlv --state "$STATE" --as "$SELF" pick "$CONTAINER" "$WINNER_ID"
-       ```
-     - Once `k` strong winners are picked — or a knowledge-board discovery invalidates remaining unpicked branches — prune redundant branches safely:
-       - **Purely `pending` subtrees (zero running nodes)**: cancel directly via `vlv cancel <branch>`.
-       - **Branches with any `running` execution unit in their subtree**: FIRST terminate/stop **every running execution unit across `<branch>`'s entire subtree** (both the branch node itself and any independently dispatched running descendants) via the harness and confirm all underlying jobs/processes have exited, **THEN** execute `vlv cancel <branch>` so resource leases across the subtree are never freed while an old job is still running:
-         ```sh
-         # After stopping EVERY running harness job in <branch>'s subtree & confirming all processes exited:
-         vlv --state "$STATE" --as "$SELF" cancel "$BRANCH_ID" --reason "k qualifying winners already picked"
-         ```
-       `vlv cancel` updates node status, cascades across the branch's entire subtree, and immediately frees held resource slots for every descendant without terminating external harness jobs or consuming `max_rounds` budget.
-4. **Mandatory Zero-Selection Negative-Result Rule (§5.4)**:
-   - If **0** candidates meet the acceptance criteria after all branches conclude, **do NOT lower the threshold or force-pick a weak branch**.
-   - The explore container MUST submit `vlv report "$CONTAINER" --file negative_report.json` with **`status: "failed"`** and a structured negative-result report documenting hypotheses tested, failure causes, and dead ends:
-     ```json
-     {
-       "status": "failed",
-       "summary": "0 of 5 hypotheses passed acceptance; all dead ends logged to knowledge board.",
-       "outputs": ["notes/negative_summary.md"],
-       "escalations": ["Recommend narrowing problem scope or revising baseline assumptions"],
-       "followups": ["Note IDs #12, #15 document environment quirks for future runs"]
-     }
-     ```
-   - Downstream nodes wired via `--after <explore_container>` remain **locked**, leaving the parent/human to decide whether to spawn a new wave, `amend` constraints, or stop.
+   - **Why `--scope run` matters**: `--scope subtree` is branch-local and visible ONLY to the mount node and its descendants — siblings in other branches cannot see `--scope subtree` notes.
+   - **Peer corrections & supersession**: Follow [`../SKILL.md`](../SKILL.md) for the single authoritative `note --supersedes` authorization rule. When one branch refines or corrects another branch's finding, it appends a **new `--scope run` note** referencing the earlier note ID (never calling `--supersedes` on another author's note). Downstream consumers see applicable notes on `vlv resume` (and can inspect all notes via `vlv show` or `vlv note list`) and record which observation they adopted in `report.summary`.
+3. **Evaluate, Stop Live Host Jobs, `vlv cancel`, & Converge (`can_report_done: true`)**:
+   Monitor progress via `vlv --state "$STATE" next "$CONTAINER"` and inspect settled branches via `vlv show <branch>` as they finish rather than waiting for every slow branch:
+   - If a branch opens a `vlv ask` (staying `active`), unblocked sibling branches continue executing; `vlv tree` surfaces the `open_ask` for `root` to `answer`.
+   - Once `k` qualifying winners reach `done` — or a knowledge-board discovery invalidates remaining branches — prune all dispensable non-terminal branches safely:
+     1. **For purely `pending` subtrees (zero live host units)**: call `vlv cancel` directly.
+     2. **For any branch with live host execution units in its subtree**: FIRST stop/terminate **every live host execution unit across `<branch>`'s entire subtree** via the host harness and confirm all underlying jobs have exited, **THEN** execute `vlv cancel`:
+        ```sh
+        # After stopping EVERY live host job in <branch>'s subtree & confirming all processes exited:
+        vlv --state "$STATE" cancel "$BRANCH_ID" --attempt "$CONTAINER_ATTEMPT" \
+          --reason "k qualifying winners selected" --as "$CONTAINER"
+        ```
+     3. **Cancel ALL dispensable `pending`, `active`, AND permanently `failed` branches**: Because `report done` requires zero `pending | active | failed` descendants, you MUST explicitly `vlv cancel` permanently `failed` dead-end branches before calling `report done` — while leaving `done` non-selected branches intact (`cancel` on a `done` node fails with `INVALID_STATUS`, exit `3`).
+     4. Inspect `affected_dependents` returned by `vlv cancel` if any cross-branch nodes depended on a cancelled branch.
+   - Verify `can_report_done: true` in `vlv --state "$STATE" next "$CONTAINER"`, then submit `vlv report "$CONTAINER"` (`status: "done"`, listing the selected winner IDs and outputs; non-`root` passes `--attempt` and `--contract-version`).
+4. **Mandatory Zero-Selection Negative-Result Path**:
+   If **`0`** hypotheses qualify after branches settle, **do NOT lower the threshold or force-select a weak branch**:
+   - **Nested container (`$CONTAINER != root`)**:
+     1. Ensure no `pending | active` descendants remain (wait for settling, or stop live host jobs and `vlv cancel` remaining `pending | active` branches; `report failed` rejects `ACTIVE_DESCENDANTS`, exit `3`).
+     2. Submit `vlv report "$CONTAINER" --file negative_report.json --attempt "$CONTAINER_ATTEMPT" --as "$CONTAINER"` with **`status: "failed"`** documenting hypotheses tested, failure causes, and dead ends:
+        ```json
+        {
+          "status": "failed",
+          "summary": "0 of 5 hypotheses passed acceptance; all dead ends logged to knowledge board.",
+          "outputs": ["notes/negative_summary.md"],
+          "escalations": ["Recommend narrowing problem scope or revising baseline assumptions"],
+          "followups": ["Run-scoped notes document environment quirks for future runs"]
+        }
+        ```
+     3. Downstream nodes wired via `--after "$CONTAINER"` remain locked automatically. `$CONTAINER`'s **`active` parent** reads `vlv show "$CONTAINER"` and calls `vlv ask` on itself (NEVER from the `failed` container, because `ask` requires `status == active`).
+   - **Direct `root` orchestration (`$CONTAINER == root`)**:
+     - `root` calls `vlv ask "$ROOT" --question "..." --as "$ROOT"` **while still `active`** so the human can choose via `vlv answer` whether to spawn a new wave, `amend` constraints, or report `failed`.
 
 ## 4. Human Ask Points
 
-- **Pre-launch / mid-exploration checkpoint**: Optionally call `vlv ask` to let the human filter proposed hypotheses or confirm evaluation thresholds before committing heavy compute.
-- **Zero-selection checkpoint**: When the container terminates `failed` with a negative-result report, call `vlv ask` with the negative findings so the human chooses next steps (unless bounded auto-replan was pre-authorized).
+- **Pre-launch / mid-exploration checkpoint**: Optionally call `vlv ask` (while `active`) to let the human filter proposed hypotheses or confirm evaluation thresholds before committing heavy compute.
+- **Zero-selection checkpoint**: On a nested container's negative-result `failed` report, the **`active` parent** reads `vlv show` and calls `vlv ask` with the negative findings; when `root` orchestrates directly, `root` calls `vlv ask` while still `active`.
 
 ## 5. Check & Verification Nodes
 
-- Attach an independent checker (`--after <explore_container>`, `differ_from: [<picked_children...>]`) downstream of the explore container to audit selected winners before final adoption.
-- Because a zero-selection container exits `status: failed`, the downstream checker stays locked automatically when nothing qualifies.
+- Attach an independent checker (`--after "$EXPLORE_CONTAINER"`, routed to a distinct model via the host harness) downstream of the explore container to audit selected winners before final adoption.
+- Because a zero-selection nested container exits `status: failed`, the downstream checker stays locked automatically when nothing qualifies.
 
 ## 6. Circuit Breakers
 
-- **Tool-enforced (`vlv`)**: `budget.max_children` (caps total explored branches), `budget.max_rounds.<loop>` (caps per-branch refinement rounds), `budget.max_depth`.
+- **Tool-enforced (`vlv`)**: `budget.max_children` (caps total explored branches), `budget.max_depth`, `budget.max_retries`.
 - **Model-enforced**:
-  - Strict enforcement of the zero-selection `failed` + negative-result report rule.
-  - Immediate pruning of branches duplicating a proven dead end on the knowledge board (stop every `running` execution unit across the branch's entire subtree via the harness and confirm all jobs/processes exited first, then `vlv cancel`; only `pending` subtrees with zero running nodes may call `vlv cancel` directly).
+  - Strict enforcement of the zero-selection negative-result rule.
+  - Immediate pruning of branches duplicating a proven dead end on the knowledge board (stop every live host execution unit across the branch's entire subtree first, then `vlv cancel`).
 
 ## 7. Domain Hooks & Composability
 
-- **Resource slots**: When branches contend on scarce hardware or API limits, require branches to hold `vlv lease <node> <slot>` / `vlv release <node> <slot>` strictly around the contended execution step.
-- **Composability**: Nests inside [`pipeline.md`](pipeline.md) or domain research/exploration workflow skills; individual branches may internally nest [`review-loop.md`](review-loop.md) or bounded iterative refinement.
+- **Host-managed resource contention**: When branches contend on scarce hardware or API limits, throttle concurrency in the host harness or serialize contended phases with `--after`.
+- **Composability**: Nests inside [`pipeline.md`](pipeline.md) or domain research/exploration skills (or runs flattened under `root` on `depth=1` hosts); individual branches may internally nest [`review-loop.md`](review-loop.md) on `depth>=2` hosts.
