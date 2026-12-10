@@ -70,7 +70,7 @@ Select your entry command strictly by what you received:
    - **Recovery payloads (`resume` and `show`)**:
      - `resume <id> --attempt <expected> [--notes-limit <n>] --as <id>` (default `--notes-limit 10`) returns the new `attempt`, `contract_version`, `retry_count`, `contract`, `last_report` (with `last_report_attempt`), all own answered `asks`, applicable `notes`, `omitted_notes`, direct children report summaries, and `recent_events`.
      - `show <id> [--notes-limit <n>]` (default `--notes-limit 10`) returns the full read-only node state: `contract`, `status`, `attempt`, `retry_count`, `contract_version`, full `last_report` (with `last_report_attempt`), `deps`, all own `asks` (untruncated), applicable `notes`, `omitted_notes`, non-`cancelled` subtree Q&A summary, and recent `events`.
-     - **Truncated notes (`omitted_notes > 0`)**: Whenever `resume` or `show` reports `omitted_notes > 0`, retrieve full notes via `vlv --state <dir> note list --node <id> [--topic "<tag>"] [--limit <n>]`.
+     - **Truncated notes (`omitted_notes > 0`)**: Whenever `resume` or `show` reports `omitted_notes > 0`, retrieve the remaining notes via `vlv --state <dir> note list --node <id> [--topic "<tag>"]` (filter by `--topic` when known; if `note list` still reports `omitted > 0`, re-run with `--limit <total_matching>`).
      - **Distinguishing prior vs. current reports**: Compare `last_report_attempt` against your current `attempt`. When `last_report_attempt < attempt` (for example after `retry` or reclaim), `last_report` is historical context from an earlier attempt rather than a report submitted by the current turn.
 3. **Fresh `root` launch (user starts directly with no node ID)**:
    - Choose `--max-depth` from the topology contract in [adapters.md](adapters.md) §1 — default to `--max-depth 1` on flat hosts (omit or raise `--max-depth` only when the active harness satisfies both `depth >= 2` nesting preconditions):
@@ -205,7 +205,7 @@ Combine the host's live child list with `vlv next` on every parent turn:
 
 ### Dispatch Brief Forwarding
 
-Do not hand-write custom dispatch templates: forward `spawn`'s returned `data.brief` verbatim when dispatching a child unit. Append at most one host-level wakeup line ONLY when the host execution primitive lacks native parent callbacks (see [adapters.md](adapters.md)).
+Do not hand-write custom dispatch templates: forward `spawn`'s returned `data.brief` verbatim when dispatching a child unit. Append at most one host-level wakeup line ONLY when the host execution primitive lacks native parent callbacks (see [adapters.md](adapters.md)). If `data.brief` is `null` (an idempotent `--key` reuse of a child that has already left `pending`, emitted with warning `IDEMPOTENT_REUSE_NON_PENDING`), reconcile the existing child via `vlv next` / `show` and skip dispatch.
 
 ### Crash, Stale & Dependency Recovery (`fail`, `retry`, `cancel`, `amend`)
 
@@ -253,7 +253,7 @@ vlv --state <dir> note list [--run <run_id>] [--node <node_id>] [--scope run|sub
 - **Scope & `note list` defaults**: `note add` defaults to `run` (visible across the entire run; `root` adding a `run`-scoped note on a non-`root` node emits an informational warning), while `--scope subtree` limits visibility to `<target_node>` and its descendants. On `note list` (default `--limit 50`):
   - Omitting both `--run` and `--node` when `>= 2` active runs exist returns `AMBIGUOUS_ACTIVE_RUN` (exit `3`).
   - Omitting `--node` returns **`run`-scoped notes only** (pass `--node <node_id>` to inspect `subtree`-scoped notes; `--scope subtree` requires `--node`).
-  - Whenever `resume` or `show` reports `omitted_notes > 0`, query `vlv --state <dir> note list --node <id> [--topic "<tag>"] [--limit <n>]`.
+  - Whenever `resume` or `show` reports `omitted_notes > 0`, query `vlv --state <dir> note list --node <id> [--topic "<tag>"]` (filtering by `--topic` when known; if `note list` itself still reports `omitted > 0`, re-run with `--limit <total_matching>`).
 - **Author & target**: `author_node_id` records the real `actor` (`actor == target` when `target` is `active`, OR `actor == run.root_node_id`). Target may be `pending | active | failed`.
 - **Authoritative `--supersedes` rule**: `--supersedes <old_id>` is permitted ONLY for `root` or the original `author_node_id`, in the same `run_id`, with the same `scope` and mount `node_id` (unauthorized cross-author, cross-run, or mismatched `scope` / mount `node_id` returns `GUARDRAIL_VIOLATION`, exit `3`), when `<old_id>` has not already been superseded (`CONFLICT`, exit `5`). `root` may supersede a `run`-scoped note even if its mount node is `done | cancelled`. Another worker wishing to correct or refine a peer's note MUST append a new note (never `--supersedes` another author's note) or ask `root` to supersede it.
 
@@ -293,7 +293,7 @@ Every non-zero failure returns `code`, an actionable `message` (naming the block
 
 | Error `code` | Exit | Meaning & Agent Reaction |
 | :--- | :---: | :--- |
-| `USAGE_ERROR` | `2` | Missing/invalid CLI flags (e.g., omitted `--attempt` or `--contract-version`). Fix invocation syntax and re-run. |
+| `USAGE_ERROR` | `2` | Missing/invalid CLI flags (e.g., omitted `--attempt` or `--contract-version`) or unreadable/invalid JSON input from `--contract` / `--file` (including `-` stdin). Fix invocation syntax or input and re-run. |
 | `NOT_READY` | `3` | Unanswered `open_ask_ids`, unmet `--after` dependencies, or parent not ready. Wait for `root` to answer, end turn cleanly, or follow `details.open_ask_ids`. |
 | `INVALID_STATUS` | `3` | Action forbidden in current node state (e.g., writing to `done`/`cancelled`, or `pending` calling anything other than `resume`). Inspect `show`/`tree` instead of retrying the invalid write. |
 | `ACTIVE_DESCENDANTS` | `3` | `report` or `fail` blocked by `pending \| active` (or `failed` on `report done`) descendants listed in `details.active_descendants`. Wait for descendants or `cancel` / `fail --cascade` first. |
@@ -304,7 +304,7 @@ Every non-zero failure returns `code`, an actionable `message` (naming the block
 | `AMBIGUOUS_ACTIVE_RUN` | `3` | `vlv next` (omitting `<P>`) or `vlv note list` (omitting both `--run` and `--node`) while `>= 2` active runs exist. Pass `<root_node_id>` from `details.candidate_roots` (or `--run` / `--node`). |
 | `UNSUPPORTED_SCHEMA_VERSION` | `3` | Incompatible state DB schema version (expected SQLite `user_version = 2`). Use a fresh `--state <dir>`. |
 | `DATABASE_ERROR` | `3` | Unexpected SQLite storage failure. Check state path permissions/disk health and inspect `details`. |
-| `IO_ERROR` | `3` | Filesystem or stdin/file I/O error (e.g., unreadable `--contract` / `--file` or state directory error). Fix path/permissions and retry. |
+| `IO_ERROR` | `3` | Filesystem error outside JSON input parsing (e.g., failing to create or access `--state <dir>` or resolve the working directory). Fix path/permissions and retry. |
 | `NOT_FOUND` | `4` | Missing run, node, ask, or note ID. Verify IDs via `tree` / `show` / `note list`. |
 | `CONFLICT` | `5` | Inspect `details` to distinguish three separate causes: (1) `details.expected_attempt`: actor's own `--attempt` lease changed (another unit claimed the node) → **stop this turn immediately**; (2) `details.expected_target_attempt`: stale `fail --target-attempt` callback → **discard the stale failure callback** (parent's own lease is intact); (3) `details.sqlite_error`: SQLite database busy/locked under concurrent writes → **retry with short backoff**. Also returned for `--expected-contract-version` mismatch on `amend`, `--contract-version` mismatch on `report done`, non-`open` ask, already-superseded `<old_id>` note, and `--key` fingerprint collision (inspect `show` / `note list`). |
 

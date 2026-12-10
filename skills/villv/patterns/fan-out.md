@@ -73,7 +73,7 @@ parent / container (active)
        --content "Shared trait Bar requires Send + Sync; adapt slice implementations accordingly" \
        --as "$SELF"
      ```
-   - Each worker receives applicable notes automatically on `vlv resume` and can inspect full notes on demand (including when `omitted_notes > 0`) via `vlv show "$SELF"` or `vlv note list --node "$SELF"`.
+   - Each worker receives applicable notes automatically on `vlv resume`; if `omitted_notes > 0`, recover remaining notes per [`../SKILL.md`](../SKILL.md) §7 via `vlv note list --node "$SELF"` (filtering by `--topic` when known, and passing `--limit <total_matching>` if `omitted > 0`).
 3. **Monitor `vlv next` (4 Buckets) & Recover**:
    Reconcile live host child executions with `vlv --state "$STATE" next "$CONTAINER"`:
    - **`ready_to_start`**: `pending` slices with satisfied dependencies; dispatch a host unit executing `vlv resume <child> --attempt <attempt> --as <child>` (initially `--attempt 0`).

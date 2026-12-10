@@ -95,7 +95,6 @@ function Find-CompatibleBinary([string]$Path) {
 function Invoke-Vlv([string]$FilePath, [string[]]$Arguments, [bool]$HasPipelineInput, [object[]]$PipelineInput) {
     $PSNativeCommandArgumentPassing = 'Standard'
     $PSNativeCommandUseErrorActionPreference = $false
-    if ($null -eq $Arguments) { $Arguments = @() }
     $prevLauncher = [Environment]::GetEnvironmentVariable('VLV_LAUNCHER', 'Process')
     try {
         $env:VLV_LAUNCHER = $launcherPath

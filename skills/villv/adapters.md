@@ -83,17 +83,16 @@ A parent waking without a terminal `report` MUST distinguish two mutually exclus
   2. If an open ask exists: keep the ask open, leave `c` `active`, and notify/escalate to `root` (`vlv --state <dir> tree --run <run_id>`). **Never** call `fail` on a normal turn-end waiting on an open ask (which would cancel the ask).
   3. If `c` is a waiting container awaiting child callbacks: keep waiting and re-dispatch only per [SKILL.md](SKILL.md) §6's Parent Re-Dispatch Rule.
 - **Host-confirmed abnormal exit or timeout (Crash Takeover)** — restricted **strictly** to process crashes, error terminations, or timeouts:
+  - **Shared prerequisite (before touching `vlv` state or dispatching any replacement)**: Confirm in the host that the old unit `c` has actually terminated. If a timed-out or stuck unit is still live, stop/kill it first via §3's host primitive and confirm it has exited so two workers cannot edit the same workspace concurrently (`vlv fail` only updates task state and does not stop host processes).
   - **Leaf (or target in `pending | active` with zero `pending | active` descendants)**:
-    1. Confirm the host unit for `c` exited abnormally or timed out without a terminal `report`.
-    2. Mark `c` failed per [SKILL.md](SKILL.md) §6 using `--target-attempt <failed_attempt>` bound to the specific failed host execution (if the callback's originating attempt cannot be established, reconcile live host units and `show <c>` first so a late callback never fails a newer replacement attempt):
+    1. After confirming the host unit for `c` has exited without a terminal `report`, mark `c` failed per [SKILL.md](SKILL.md) §6 using `--target-attempt <failed_attempt>` bound to the specific failed host execution (if the callback's originating attempt cannot be established, reconcile live host units and `show <c>` first so a late callback never fails a newer replacement attempt):
        `vlv --state <dir> fail <c> [--attempt <p_att>] --target-attempt <failed_attempt> --reason "host unit exited abnormally" --as <parent>`
-    3. Reset `c` to `pending` (bumps `retry_count += 1` and `attempt += 1`):
+    2. Reset `c` to `pending` (bumps `retry_count += 1` and `attempt += 1`):
        `vlv --state <dir> retry <c> [--attempt <p_att>] --reason "re-dispatch after host crash" --as <parent>`
-    4. Read the new `attempt` from `vlv --state <dir> next <parent>` (`ready_to_start`) and dispatch a fresh unit calling `resume <c> --attempt <new_attempt>`.
+    3. Read the new `attempt` from `vlv --state <dir> next <parent>` (`ready_to_start`) and dispatch a fresh unit calling `resume <c> --attempt <new_attempt>`.
   - **Crashed `active` nested container with live child work**:
     - Do **NOT** call `fail --cascade` + `retry` when you want to preserve live or completed descendant work.
-    - Confirm in the host that the old container unit `c` exited abnormally or timed out (stop it first if stuck).
-    - Read `c.attempt` from `vlv --state <dir> next <parent>` and dispatch a replacement unit calling CAS `vlv --state <dir> --as <c> resume <c> --attempt <c.attempt>`.
+    - After confirming the old container unit `c` has exited, read `c.attempt` from `vlv --state <dir> next <parent>` and dispatch a replacement unit calling CAS `vlv --state <dir> --as <c> resume <c> --attempt <c.attempt>`.
     - The replacement unit increments `c.attempt += 1` (blocking any zombie writes from the prior unit with `CONFLICT`), inspects `vlv next <c>`, and continues managing the existing subtree.
 
 ### Flow D: Safe Early Pruning (`cancel`)
@@ -106,7 +105,7 @@ A parent waking without a terminal `report` MUST distinguish two mutually exclus
 
 ### Dispatch Brief Forwarding
 
-Do not hand-write custom dispatch templates: parents MUST forward `spawn`'s returned `data.brief` verbatim when launching a child unit. Append at most one host-level wakeup line ONLY when the host execution primitive lacks native parent callbacks (per §2).
+Do not hand-write custom dispatch templates: parents MUST forward `spawn`'s returned `data.brief` verbatim when launching a child unit. Append at most one host-level wakeup line ONLY when the host execution primitive lacks native parent callbacks (per §2). If `data.brief` is `null` (an idempotent `--key` reuse of a child that has already left `pending`), reconcile the existing child via `vlv next` / `show` and skip dispatch.
 
 ### Compaction / Amnesia Recovery Bookmark
 
