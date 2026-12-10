@@ -54,7 +54,7 @@ vlv --state "$STATE" note add "$PARENT" --attempt "$PARENT_ATTEMPT" \
 - **Clean reviewer crash/timeout recovery**:
   - If a reviewer crashes or times out without reporting a valid 5-section review, stop its live host job, mark it `failed` if still `active` (`vlv fail "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --target-attempt "$REV_ATTEMPT" --as "$PARENT"`), and either:
     - Reset in place via `vlv retry "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --reason "transient reviewer crash" --as "$PARENT"` and dispatch `vlv resume "$REV_ID" --attempt <new_attempt> --as "$REV_ID"`, **OR**
-    - Cancel via `vlv cancel "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --as "$PARENT"` and spawn a fresh replacement with a **new `--key`** (e.g., `--key "review-r2-b"`). Neither `retry` nor replacing a crashed `cancelled` reviewer consumes an extra review round in the `review-ledger` note.
+    - Cancel via `vlv cancel "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --as "$PARENT"` and spawn a fresh replacement (because Route A excludes `cancelled` nodes from the idempotency lookup, reusing the same `--key` or choosing a new one both work). Neither `retry` nor replacing a crashed `cancelled` reviewer consumes an extra review round in the `review-ledger` note.
 
 ### B. Fresh Reviewer & 4-Slot Review Brief
 Every round MUST spawn a **brand-new** read-only reviewer node (never reuse or debate inside a prior reviewer session). Define the reviewer's minimal 5-field `Contract` (`goal`, plain-text `scope`, `acceptance`, `budget`, `inputs`) and pass all **4 mandatory slots** via `inputs` and the `review-ledger` note:
@@ -63,7 +63,7 @@ Every round MUST spawn a **brand-new** read-only reviewer node (never reuse or d
   "goal": "Round 2/3 independent read-only review",
   "scope": "Read-only audit of target artifact; do not modify files; return 5-section review report",
   "acceptance": "Complete 5-section review bound to exact baseline ref and disposition ledger",
-  "budget": { "max_depth": 1, "max_children": 0, "max_retries": 1 },
+  "budget": { "max_depth": 0, "max_children": 0, "max_retries": 1 },
   "inputs": ["briefs/round2_4slots.md", "artifact:baseline_v1", "artifact:candidate_v2"]
 }
 ```
@@ -115,19 +115,21 @@ Require every reviewer to output these exact sections in order (write `None` whe
     vlv --state "$STATE" report "$PARENT" --file sealed_report.json \
       --attempt "$PARENT_ATTEMPT" --contract-version "$CONTRACT_VER" --as "$PARENT"
     ```
-  - **Inline-hosted review under a longer-lived parent (`$PARENT`, e.g., `root` or a pipeline coordinator)**: Do **NOT** call `vlv report "$PARENT"` (marking `$PARENT` `done` moves it to a terminal state so subsequent `spawn` calls fail with `INVALID_STATUS`, exit `3`). Instead, record the sealed verdict in the same authoritative `review-ledger` note (`--supersedes "$PREV_LEDGER_NOTE_ID"`) so `$PARENT` stays `active`:
+  - **Inline-hosted review under a longer-lived parent (`$PARENT`, e.g., `root` or a pipeline coordinator)**: Do **NOT** call `vlv report "$PARENT"` (marking `$PARENT` `done` moves it to a terminal state so subsequent `spawn` calls fail with `INVALID_STATUS`, exit `3`). Instead, record the sealed verdict in the same authoritative `review-ledger` note (`--supersedes "$PREV_LEDGER_NOTE_ID"`), carrying forward the cumulative `dispositions` array so later readers retain the full decision history while `$PARENT` stays `active`:
     ```sh
     vlv --state "$STATE" note add "$PARENT" --attempt "$PARENT_ATTEMPT" \
       --scope subtree --topic "review-ledger" \
       --supersedes "$PREV_LEDGER_NOTE_ID" \
-      --content '{"round":2,"round_cap":3,"status":"sealed","artifact_ref":"candidate_v2","open_blocking":0}' \
+      --content '{"round":2,"round_cap":3,"status":"sealed","artifact_ref":"candidate_v2","open_blocking":0,"dispositions":[{"id":"R1-H1","disposition":"fixed","evidence":"..."}]}' \
       --as "$PARENT"
     ```
 
 ## 4. Human Ask Points
 
 - Call `vlv ask "$SELF" [--attempt "$ATTEMPT"] --question "..." --as "$SELF"` immediately (while `status: active`) whenever any hard circuit breaker trips, attaching round counts, the `review-ledger` note ID, unresolved findings, refusal rebuttals, and decision options, then end the turn cleanly.
-- Resume, amend scope, or terminate only after `root` persists `vlv answer <ask_id> ... --as "$ROOT"` and the parent dispatches `vlv resume` with the current `attempt`.
+- Resume, amend scope, or terminate only after `root` persists `vlv answer <ask_id> ... --as "$ROOT"`:
+  - **When `root` hosts the loop inline**: `root` has no parent and never calls `resume`; once `root` records `vlv answer`, `root` continues directly in its own turn.
+  - **When a non-`root` container hosts the loop**: follow [`../SKILL.md`](../SKILL.md) §6 — once `own_blockers_empty(container)` holds, its parent observes `just_unblocked: true` in `vlv next` and dispatches `vlv resume` with the container's current `attempt`.
 
 ## 5. Check & Verification Nodes
 

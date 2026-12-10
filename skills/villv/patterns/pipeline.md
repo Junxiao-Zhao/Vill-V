@@ -50,7 +50,7 @@ stage_b ──┘
        "goal": "Validate built package against schema",
        "scope": "Read-only verification of stage_a and stage_b outputs",
        "acceptance": "All contract assertions exit 0",
-       "budget": { "max_depth": 1, "max_children": 4, "max_retries": 2 },
+       "budget": { "max_depth": 0, "max_children": 0, "max_retries": 2 },
        "inputs": ["artifacts/build.tar.gz", "artifacts/manifest.json"]
      }
      ```
@@ -81,8 +81,7 @@ stage_b ──┘
    - **Open `ask` (`ask` -> `root` `answer` -> `just_unblocked` -> `resume`)**:
      - The stage calls `vlv ask "$STAGE_B" --attempt "$STAGE_B_ATTEMPT" --question "..." --as "$STAGE_B"` (remaining `status: active`, with `asks.attempt` pinned to the current attempt) and ends its turn cleanly.
      - `root` reads `vlv tree` (`open_asks`) and persists `vlv answer "$ASK_ID" --text "..." --as "$ROOT"`.
-     - `vlv next "$PARENT"` now reports `$STAGE_B` in `active` with `just_unblocked: true`.
-     - The parent dispatches a host unit with the **same logical node ID** executing `vlv resume "$STAGE_B" --attempt <current_attempt> --as "$STAGE_B"` (which increments `attempt += 1` and automatically clears `just_unblocked` to `false`). Never spawn a replacement node with a new ID, or downstream `--after` edges remain waiting on the abandoned node.
+     - Follow [`../SKILL.md`](../SKILL.md) §6: once `own_blockers_empty($STAGE_B)` holds (all open asks on `$STAGE_B` are answered and dependencies are `done`), `vlv next "$PARENT"` reports `$STAGE_B` in `active` with `just_unblocked: true`, and the parent (with `own_open_asks(parent) == 0`) dispatches a host unit with the **same logical node ID** executing `vlv resume "$STAGE_B" --attempt <current_attempt> --as "$STAGE_B"` (incrementing `attempt += 1` and resetting `just_unblocked` to `false`). Never spawn a replacement node with a new ID, or downstream `--after` edges remain waiting on the abandoned node.
 4. **`depth=1` Flat Planner vs. `depth>=2` Nesting**:
    - **`depth=1` default (`init --max-depth 1`)**: `root` is the sole `spawn` caller. When a planning stage decomposes downstream work, the planner worker returns the proposed stage DAG in `report done` (`outputs` / `summary`); `root` reads it via `vlv show "$PLANNER"` and calls `vlv spawn "$ROOT" --after "$PLANNER" ... --as "$ROOT"` for the execution stages.
    - **`depth>=2` nesting**: An intermediate stage container spawns and converges its own sub-DAG only when the host harness satisfies both preconditions in [`../adapters.md`](../adapters.md): (a) waiting intermediate containers yield execution capacity to descendants, and (b) deep `open_asks` surface to `root` and `root` answers / cross-branch completions trigger ancestor schedulers to re-run `vlv next`. Otherwise use `depth=1`.

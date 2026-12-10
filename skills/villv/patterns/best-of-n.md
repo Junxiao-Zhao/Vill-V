@@ -45,7 +45,7 @@ container (active)
      "goal": "Evaluate completed candidates cand_1 and cand_2 against acceptance rubric and rank them",
      "scope": "Read-only inspection of candidate outputs; run verification checks",
      "acceptance": "Score correctness (50), edge cases (25), simplicity (15), verification proof (10); pass >= 75",
-     "budget": { "max_depth": 1, "max_children": 0, "max_retries": 1 },
+     "budget": { "max_depth": 0, "max_children": 0, "max_retries": 1 },
      "inputs": ["cand_1/output", "cand_2/output"]
    }
    ```
@@ -115,7 +115,7 @@ container (active)
 ## 5. Check & Verification Nodes
 
 - The heterogeneous `judge` worker (`--after` settled `done` candidates) is the built-in verification node.
-- Pair `best-of-n` with a downstream [`review-loop.md`](review-loop.md) (`--after "$CONTAINER"`) when the winning candidate requires formal defect-free sealing before adoption.
+- Pair `best-of-n` with a downstream [`review-loop.md`](review-loop.md) when the winning candidate requires formal defect-free sealing before adoption: pass `--after "$CONTAINER"` when running inside a dedicated container node, or—when `root` hosts the candidates inline—spawn the downstream reviewer/checker directly under `root` once the winning candidate is selected (never `--after "$ROOT"`).
 
 ## 6. Circuit Breakers
 

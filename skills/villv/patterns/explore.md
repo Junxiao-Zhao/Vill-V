@@ -96,8 +96,8 @@ explore_container (active, target: up to k winners)
 
 ## 5. Check & Verification Nodes
 
-- Attach an independent checker (`--after "$EXPLORE_CONTAINER"`, routed to a distinct model via the host harness) downstream of the explore container to audit selected winners before final adoption.
-- Because a zero-selection nested container exits `status: failed`, the downstream checker stays locked automatically when nothing qualifies.
+- Attach an independent checker (routed to a distinct model via the host harness) to audit selected winners before final adoption: pass `--after "$EXPLORE_CONTAINER"` when running inside a dedicated container node, or—when `root` hosts the exploration inline—spawn the checker directly under `root` once qualifying winners are selected (never `--after "$ROOT"`).
+- When running inside a dedicated container node, a zero-selection container exits `status: failed`, keeping the downstream `--after "$EXPLORE_CONTAINER"` checker locked automatically.
 
 ## 6. Circuit Breakers
 

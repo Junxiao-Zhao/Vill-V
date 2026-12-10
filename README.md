@@ -32,7 +32,7 @@ Under **Alpha Route A (Pure Task State Machine)**, `vlv` separates **durable tas
   - **14 orthogonal commands**: `init`, `spawn`, `resume`, `show`, `tree`, `next`, `report`, `fail`, `retry`, `cancel`, `amend`, `ask`, `answer`, and `note add|list`.
   - **Minimal 5-field `Contract`**: `goal`, `scope` (plain string), `acceptance`, `budget` (`max_depth`, `max_children`, `max_retries`), and `inputs`.
   - **CAS & write fences**: Every write except `init` requires `--as <actor>` (same run). Non-`root` `resume` requires CAS `--attempt <expected>` (`attempt += 1` on match); other non-`root` writes require `actor.status == active` and `--attempt <n>`; non-`root` `report done` also requires `--contract-version <v>`.
-  - **`own_open_asks` gate & `root`-only human interaction**: Blocking `ask` keeps the asking node `active`, surfaces in `vlv tree` `open_asks`, restricts non-`root` writes while open, and is answered exclusively by `root` (`answer ... --as <root_id>`), setting `just_unblocked` until `resume` advances `attempt`.
+  - **`own_open_asks` gate & `root`-only human interaction**: Blocking `ask` keeps the asking node `active`, surfaces in `vlv tree` `open_asks`, restricts non-`root` writes while open, and is answered exclusively by `root` (`answer ... --as <root_id>`). Once all open asks and blockers on the node clear (`own_blockers_empty`), `vlv next` sets `just_unblocked` until `resume` advances `attempt`.
   - **`vlv next` scheduling truth**: Returns 4 orthogonal buckets (`ready_to_start`, `active`, `needs_action` [`failed` + `broken_dep`], `waiting_deps`) plus `can_report_done: bool`.
 - **Composable Patterns (`patterns/*.md`)**: Express fan-out, `--after` DAG pipelines, note-backed review loops, best-of-N competitions, and parallel exploration without modifying `vlv` itself.
 - **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 2` (rejects older v1 databases with `UNSUPPORTED_SCHEMA_VERSION`; no online migration). Outputs a single JSON object (`vlv_schema: "vlv/v0.1"`, `ok`, `command`, `data` or `error`, `warnings`), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes:
@@ -103,9 +103,9 @@ Runtime environment variables:
 ## Quick Start
 
 ```bash
-# 1. Initialize a run outside any temporary worktree (creates active root node, e.g. n1)
+# 1. Initialize a run outside any temporary worktree (default --max-depth 1 for flat hosts; see adapters.md for depth>=2)
 <SKILL_DIR>/bin/vlv --state /path/to/state init \
-  --goal "Deliver feature X" --workspace /path/to/workspace
+  --goal "Deliver feature X" --max-depth 1 --workspace /path/to/workspace
 
 # 2. Spawn a child worker under <root_node_id> (contract file or inline --goal/--scope/--acceptance)
 <SKILL_DIR>/bin/vlv --state /path/to/state spawn n1 \

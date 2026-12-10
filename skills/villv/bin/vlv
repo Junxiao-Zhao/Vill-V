@@ -22,7 +22,7 @@ while [ -L "$launcher" ] && [ "$symlink_hops" -lt 40 ] && command -v readlink >/
     symlink_hops=$((symlink_hops + 1))
 done
 
-launcher_dir=$(cd "$(dirname "$launcher")" 2>/dev/null && pwd -P) || launcher_dir=
+launcher_dir=$(cd -P "$(dirname "$launcher")" 2>/dev/null && pwd -P) || launcher_dir=
 if [ -n "$launcher_dir" ]; then
     launcher_abs=${launcher_dir%/}/$(basename "$launcher")
 else
@@ -110,7 +110,7 @@ while :; do
     esac
 done
 
-if [ -n "$launcher_dir" ] && repo_root=$(cd "$launcher_dir/../../.." 2>/dev/null && pwd -P); then
+if [ -n "$launcher_dir" ] && repo_root=$(cd -P "$launcher_dir/../../.." 2>/dev/null && pwd -P); then
     for bin in \
         "${repo_root%/}/target/release/vlv" \
         "${repo_root%/}/target/debug/vlv"

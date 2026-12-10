@@ -39,7 +39,7 @@ parent / container (active)
      "goal": "Implement module A according to spec.md",
      "scope": "Only touch src/mod_a and tests/mod_a; do not edit lockfiles or shared snapshots",
      "acceptance": "Unit tests for module A pass",
-     "budget": { "max_depth": 1, "max_children": 4, "max_retries": 2 },
+     "budget": { "max_depth": 0, "max_children": 0, "max_retries": 2 },
      "inputs": ["docs/spec.md"]
    }
    ```
@@ -56,7 +56,7 @@ parent / container (active)
      --acceptance "Unit tests for module B pass" \
      --key "slice-b" --as "$CONTAINER"
    ```
-   - `vlv` stores `scope` as an opaque plain-text string without automated path-overlap checks; the parent MUST partition slice scopes cleanly before dispatch. If an overlap is discovered while a child is still `pending`, `active`, or `failed`, re-partition via `vlv amend "$CHILD" [--attempt "$PARENT_ATTEMPT"] --contract slice_a_v2.json --as "$PARENT"` (which increments `contract_version`) or serialize conflicting `pending`/`failed` slices via `vlv amend "$CHILD_B" [--attempt "$PARENT_ATTEMPT"] --add-after "$CHILD_A" --as "$PARENT"`.
+   - `vlv` stores `scope` as an opaque plain-text string without automated path-overlap checks; the parent MUST partition slice scopes cleanly before dispatch. If an overlap is discovered while a slice is still `pending` or `failed`, re-partition directly via `vlv amend "$CHILD" [--attempt "$PARENT_ATTEMPT"] --contract slice_a_v2.json --as "$PARENT"` (which increments `contract_version`) or serialize via `vlv amend "$CHILD_B" [--attempt "$PARENT_ATTEMPT"] --add-after "$CHILD_A" --as "$PARENT"`. If conflicting slices are already **live (`active`)**, `amend` alone cannot stop in-flight external file writes (`contract_version` is checked at `report done`): stop the conflicting host unit(s) first via the host harness, then `amend` and re-dispatch (or `fail`/`retry`/`cancel`) under the revised scopes.
 2. **Shared Context (`inputs` & `vlv note`)**:
    - Pass stable references in `contract.inputs`.
    - **Parent-mounted `--scope subtree` notes** establish conventions local to that container and its descendants without leaking to unrelated sibling containers:
@@ -105,13 +105,13 @@ parent / container (active)
 
 - No mandatory human gate inside `fan-out` itself.
 - If a slice hits an ambiguous spec or interface conflict, it calls `vlv ask "$SELF" --attempt "$ATTEMPT" --question "..." --as "$SELF"` (staying `status: active`) and ends its turn cleanly while unblocked siblings continue.
-- `vlv tree` surfaces all `open_asks`; `root` records the decision atomically via `vlv answer <ask_id> --text "..." --as "$ROOT"`, which sets `just_unblocked: true` on the waiting slice so its parent dispatches `vlv resume <child> --attempt <c.attempt> --as <child>`. (If a non-`root` parent itself has `own_open_asks > 0`, `spawn` and `resume` are rejected with `NOT_READY` until `root` answers it.)
+- `vlv tree` surfaces all `open_asks`; `root` records decisions atomically via `vlv answer <ask_id> --text "..." --as "$ROOT"`. Follow [`../SKILL.md`](../SKILL.md) §6: once `own_blockers_empty(child)` holds (all open asks on the slice are answered and dependencies are met), `vlv next` marks `just_unblocked: true` so the parent dispatches `vlv resume <child> --attempt <c.attempt> --as <child>` (when `own_open_asks(parent) == 0`).
 
 ## 5. Check & Verification Nodes
 
 - **Pre-dispatch scope audit**: Review every slice's plain-text `scope` before dispatching host jobs so no two slices touch the same file or generated artifact.
 - **No shared-artifact races**: Explicitly forbid slice workers from editing global lockfiles, generated registries, or shared snapshots.
-- **Post-convergence verification (optional)**: Attach a downstream verifier outside the container (`--after "$CONTAINER"`, routed by the host harness to an independent model), or nest [`review-loop.md`](review-loop.md) on the converged deliverable.
+- **Post-convergence verification (optional)**: For a dedicated container node, attach a downstream verifier with `--after "$CONTAINER"` (routed by the host harness to an independent model); when `root` hosts the fan-out inline, spawn the verifier directly under `root` once slices converge (never `--after "$ROOT"`). Alternatively, compose [`review-loop.md`](review-loop.md) on the converged deliverable.
 
 ## 6. Circuit Breakers
 

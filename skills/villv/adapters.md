@@ -45,7 +45,7 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
 | **Codex CLI** | `spawn_agent` + `wait_agent` | `1` (flat default) | `wait_agent` completion return | Host agent close / interrupt | `root` conversation only | Keep `max-depth 1` so `root` remains sole scheduler and avoids waiting-container slot deadlock. |
 | **Antigravity** | `invoke_subagent` | `1` (or `>=2` if verified) | Automatic message back to parent | `manage_subagents` (`kill` / `kill_all`) | `root` conversation only | Subagents launch asynchronously in background and notify parent on completion or turn end. Never poll in a loop; end turn cleanly when awaiting callbacks or `open_asks`. |
 
-*Cross-harness rule*: Never pass `VLV_ACTOR` or `--as human`. Every write command (except `init`) uses `--as <actor>` explicitly, and all human answers are entered in `root` via `vlv --state <dir> answer <ask_id> ... --as <root_id>`.
+*Cross-harness rule*: Every write command (except `init`) uses `--as <actor>` explicitly, and all human answers are entered in `root` via `vlv --state <dir> answer <ask_id> ... --as <root_id>`.
 
 ## 4. Concrete Flows
 
@@ -54,7 +54,7 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
 1. `root` (`n1`) runs `vlv --state <dir> init --goal "<goal>" --max-depth 1`.
 2. `root` spawns planner `n2` (`vlv --state <dir> spawn n1 --goal "Produce execution plan" --as n1`) and dispatches a child unit calling `vlv --state <dir> --as n2 resume n2 --attempt 0`.
 3. `n2` inspects the codebase, writes its structured plan into `report.json`, and calls `vlv --state <dir> --as n2 report n2 --file report.json --attempt 1 --contract-version 1` (`status: "done"`).
-4. `root` wakes on `n2`'s completion, reads `vlv --state <dir> show n2` (`last_report_json`), spawns execution nodes `n3`, `n4`, ... under `n1` (`--after n2` if desired), checks `vlv --state <dir> next n1`, and dispatches them.
+4. `root` wakes on `n2`'s completion, reads `vlv --state <dir> show n2` (`last_report`), spawns execution nodes `n3`, `n4`, ... under `n1` (`--after n2` if desired), checks `vlv --state <dir> next n1`, and dispatches them.
 
 ### Flow B: `depth>=2` Nested Container & Deep-Ask Unblock
 
@@ -64,9 +64,9 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
    - At this point, `vlv next n2` shows `n3` in `active` with `own_open_asks: 1`, `just_unblocked: false`, `needs_attention: false`. `n2.needs_attention` remains `false` (zero false alarms).
 4. `root` checks `vlv --state <dir> tree`, surfaces `ask_1` from top-level `open_asks` to the human, and ends its turn cleanly if no other work is active.
 5. Human answers in `root`; `root` runs `vlv --state <dir> --as n1 answer ask_1 --text "..."`.
-   - `just_unblocked(n3)` flips to `true`, which propagates `needs_attention: true` up to `n2`.
+   - Once `own_blockers_empty(n3)` holds (all open asks and blockers on `n3` are cleared), `just_unblocked(n3)` flips to `true`, which propagates `needs_attention: true` up to `n2`.
 6. `root` runs `vlv --state <dir> next n1`, sees `n2` in `active` with `needs_attention: true` (and not live in host), and dispatches `resume n2 --attempt <n2.attempt>`.
-7. `n2` runs `vlv --state <dir> next n2`, sees `n3` in `active` with `just_unblocked: true`, confirms `own_open_asks(n2) == 0` and `n3` is not live in host, and dispatches `resume n3 --attempt <n3.attempt>`.
+7. `n2` runs `vlv --state <dir> next n2`, sees `n3` in `active` with `just_unblocked: true` (once all of `n3`'s open asks and blockers are cleared), confirms `own_open_asks(n2) == 0` and `n3` is not live in host, and dispatches `resume n3 --attempt <n3.attempt>`.
 8. `n3`'s `resume` increments `n3.attempt += 1`, returns the answered `ask_1`, and resets `just_unblocked(n3)` to `false`.
 
 ### Flow C: Crash Takeover (Leaf vs. Nested Container)
@@ -99,7 +99,7 @@ Load the `villv` skill.
 - State dir: `<STATE_DIR>`
 - Node ID: `<NODE_ID>`
 - Expected attempt: `<ATTEMPT>`
-- Actor flag: always pass `--as <NODE_ID>` (never `VLV_ACTOR` or `--as human`).
+- Actor flag: always pass `--as <NODE_ID>` on every write command.
 
 Start immediately with:
 `<SKILL_DIR>/bin/vlv --state <STATE_DIR> --as <NODE_ID> resume <NODE_ID> --attempt <ATTEMPT>`

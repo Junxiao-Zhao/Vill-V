@@ -18,7 +18,7 @@ description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI
   - `VLV_LAUNCHER`: Automatically exported by `<SKILL_DIR>/bin/vlv` and `<SKILL_DIR>/bin/vlv.ps1` with the launcher's canonical absolute path.
   - `VLV_STATE`: Fallback state directory when `--state` is omitted (dispatch briefs MUST still pass `--state <dir>` explicitly).
   - `VLV_BIN`: Explicit override path to the `vlv` binary (must satisfy `>=0.1.0, <0.2.0` and not be a `0.1.0-*` pre-release).
-- **Explicit actor flag (NO `VLV_ACTOR`, NO `--as human`)**: `VLV_ACTOR` does not exist. Every write command except `init` MUST pass `--as <actor>` explicitly. Human decisions and answers are recorded exclusively by `root` using `--as <root_node_id>` (never `--as human`).
+- **Explicit actor flag**: Every write command except `init` MUST pass `--as <actor>` explicitly (no actor environment variable exists). Human answers and decisions are recorded exclusively by `root` using `--as <root_node_id>`.
 
 ## 2. Pure Task State Machine & Route A Boundary
 
@@ -64,10 +64,14 @@ Select your entry command strictly by what you received:
      **NEVER call `resume` just to inspect state** (`resume` is forbidden on `root`, bumps `attempt`, and emits `warning: RECLAIMED_ACTIVE_NODE` on an active non-`root` node unless `just_unblocked || needs_attention`).
    - If `<id>` was lost during compaction, run pure read-only `vlv --state <dir> tree` (or `tree --all`) to inspect active runs (`run_id`, `root_node_id`, `workspace`) and `open_asks`, then run `vlv --state <dir> show <id>`.
    - **NEVER call `init`.**
+   - **Recovery payloads (`resume` and `show`)**:
+     - `resume <id> --attempt <expected> --as <id>` returns the new `attempt`, `contract_version`, `retry_count`, `contract`, `last_report` (with `last_report_attempt`), all own answered `asks`, applicable `notes`, and direct children report summaries.
+     - `show <id>` returns the full read-only node state: `contract`, `status`, `attempt`, `retry_count`, `contract_version`, full `last_report` (with `last_report_attempt`), `deps`, all own `asks` (untruncated), applicable `notes`, non-`cancelled` subtree Q&A summary, and recent `events`.
+     - **Distinguishing prior vs. current reports**: Compare `last_report_attempt` against your current `attempt`. When `last_report_attempt < attempt` (for example after `retry` or reclaim), `last_report` is historical context from an earlier attempt rather than a report submitted by the current turn.
 3. **Fresh `root` launch (user starts directly with no node ID)**:
-   - Run:
+   - Choose `--max-depth` from the topology contract in [adapters.md](adapters.md) §1 — default to `--max-depth 1` on flat hosts (omit or raise `--max-depth` only when the active harness satisfies both `depth >= 2` nesting preconditions):
      ```sh
-     vlv --state <dir> init --goal "<goal>" [--workspace <dir>] [--max-depth <n>] [--max-children <n>] [--max-retries <n>] [--notify <cmd>] [--new-run] [--contract <file|->]
+     vlv --state <dir> init --goal "<goal>" --max-depth 1 [--workspace <dir>] [--max-children <n>] [--max-retries <n>] [--notify <cmd>] [--new-run] [--contract <file|->]
      ```
    - Creates the run (`runs.max_depth` fixed from `--max-depth` if provided) and `root` node (`status = active`, `attempt = 1`, `contract_version = 1`).
    - Without `--new-run`, `init` rejects if **any** active run already exists in the database (`root.status NOT IN ('done', 'cancelled')`). Inspect the existing run with `tree` / `show`; pass `--new-run` ONLY when explicitly starting an additional run.
@@ -237,7 +241,7 @@ Wait rule: When calling `vlv ask` or awaiting child callbacks, keep your node `a
   vlv --state <dir> answer <ask_id> --text "<str>" [--option "<str>"] [--artifact "<str>"]... [--rationale "<str>"] --as <root_id>
   ```
   (Returns `CONFLICT`, exit `5`, if `<ask_id>` is not `open`.)
-- **Propagation**: Answering leaves node statuses unchanged and sets `just_unblocked(x) = true` on the asking node `x` (raising `needs_attention` upward to ancestors). Parents dispatch `resume <x> --attempt <x.attempt>`, which advances `x.attempt += 1`, delivers the answered ask in `resume`'s payload, and clears `just_unblocked(x)` back to `false` (while `needs_attention` continues reflecting the four direct-child predicates in §6).
+- **Propagation**: Answering leaves node statuses unchanged. Once `own_blockers_empty(x)` holds (all `open` asks on `x` are answered and all `--after` dependencies are `done`), `vlv next` reports `just_unblocked(x) = true` (raising `needs_attention` upward to ancestors). Parents dispatch per the §6 Parent Re-Dispatch Rule (`resume <x> --attempt <x.attempt>`), which advances `x.attempt += 1`, delivers the answered asks in `resume`'s payload, and resets `just_unblocked(x)` to `false` (while `needs_attention` continues reflecting the four direct-child predicates in §6). If `x` opened multiple asks in the same attempt and another ask remains `open`, `just_unblocked(x)` stays `false` until all are answered.
 
 ### Shared Knowledge Board (`note add` / `note list`)
 
@@ -273,9 +277,9 @@ vlv --state <dir> note list [--run <run_id>] [--node <node_id>] [--scope run|sub
 | | `answer` | `answer <ask_id> --text "<t>" [--option "<o>"] [--artifact "<r>"]... [--rationale "<r>"] --as <root>` |
 | | `note` | `note add <node> --content "<t>" [--scope run\|subtree] [--topic "<tag>"] [--supersedes <id>] --as <actor> [--attempt <n>]` / `note list [--run <run_id>] [--node <node_id>] [--scope run\|subtree] [--topic "<tag>"] [--include-superseded]` |
 
-### Pure JSON Envelopes (NO `wake`, NO `next_actions`)
+### Pure JSON Envelopes
 
-In default JSON mode, stdout is a single JSON object (`vlv_schema: "vlv/v0.1"`) with no `wake` or `next_actions` fields; pass `--human` only for human-readable display, never when parsing output.
+In default JSON mode, stdout is a single JSON object (`vlv_schema: "vlv/v0.1"`); pass `--human` only for human-readable display, never when parsing output.
 
 - **Success**:
   `{"vlv_schema": "vlv/v0.1", "ok": true, "command": "...", "data": {...}, "warnings": [...]}`
