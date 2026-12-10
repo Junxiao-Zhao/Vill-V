@@ -70,7 +70,7 @@ Select your entry command strictly by what you received:
    - **Recovery payloads (`resume` and `show`)**:
      - `resume <id> --attempt <expected> [--notes-limit <n>] --as <id>` (default `--notes-limit 10`) returns the new `attempt`, `contract_version`, `retry_count`, `contract`, `last_report` (with `last_report_attempt`), all own answered `asks`, applicable `notes`, `omitted_notes`, direct children report summaries, and `recent_events`.
      - `show <id> [--notes-limit <n>]` (default `--notes-limit 10`) returns the full read-only node state: `contract`, `status`, `attempt`, `retry_count`, `contract_version`, full `last_report` (with `last_report_attempt`), `deps`, all own `asks` (untruncated), applicable `notes`, `omitted_notes`, non-`cancelled` subtree Q&A summary, and recent `events`.
-     - **Truncated notes (`omitted_notes > 0`)**: Whenever `resume` or `show` reports `omitted_notes > 0`, retrieve the remaining notes via `vlv --state <dir> note list --node <id> [--topic "<tag>"]` (filter by `--topic` when known; if `note list` still reports `omitted > 0`, re-run with `--limit <total_matching>`).
+     - **Truncated notes (`omitted_notes > 0`)**: Whenever `resume` or `show` reports `omitted_notes > 0`, follow §7's `note list --node <id>` recovery procedure.
      - **Distinguishing prior vs. current reports**: Compare `last_report_attempt` against your current `attempt`. When `last_report_attempt < attempt` (for example after `retry` or reclaim), `last_report` is historical context from an earlier attempt rather than a report submitted by the current turn.
 3. **Fresh `root` launch (user starts directly with no node ID)**:
    - Choose `--max-depth` from the topology contract in [adapters.md](adapters.md) §1 — default to `--max-depth 1` on flat hosts (omit or raise `--max-depth` only when the active harness satisfies both `depth >= 2` nesting preconditions):
@@ -300,7 +300,7 @@ Every non-zero failure returns `code`, an actionable `message` (naming the block
 | `ACTIVE_RUN_EXISTS` | `3` | `init` called without `--new-run` while an active run already exists. Inspect existing runs via `tree` / `show`, or pass `--new-run` explicitly. |
 | `BUDGET_EXCEEDED` | `3` | `max_depth`, `max_children`, `max_retries`, or `runs.max_depth` reached. Stop expanding, `cancel`, or escalate to `root` / human. |
 | `GUARDRAIL_VIOLATION` | `3` | Actor/same-run admission failed, unauthorized `amend` / `note`, or unauthorized `--supersedes` (wrong author, cross-run, or mismatched `scope` / mount `node_id` — returns `GUARDRAIL_VIOLATION`, NOT `CONFLICT`). Fix actor/scope or escalate to parent/`root`. |
-| `DEPENDENCY_CYCLE` | `3` | Cycle detected in `--after` / `--add-after` / `retry` dependency graph (`details.cycle_nodes`). Remove or rewire the cyclic edge via `amend`. |
+| `DEPENDENCY_CYCLE` | `3` | Cycle detected in `--after` / `--add-after` / `retry` dependency graph (`details.cycle_nodes`). Fix the dependency flags on a rejected `spawn` / `amend`, or repair a stored edge via `amend` when a cycle blocks `retry`. |
 | `AMBIGUOUS_ACTIVE_RUN` | `3` | `vlv next` (omitting `<P>`) or `vlv note list` (omitting both `--run` and `--node`) while `>= 2` active runs exist. Pass `<root_node_id>` from `details.candidate_roots` (or `--run` / `--node`). |
 | `UNSUPPORTED_SCHEMA_VERSION` | `3` | Incompatible state DB schema version (expected SQLite `user_version = 2`). Use a fresh `--state <dir>`. |
 | `DATABASE_ERROR` | `3` | Unexpected SQLite storage failure. Check state path permissions/disk health and inspect `details`. |
