@@ -2,7 +2,7 @@
 
 `villv` keeps [SKILL.md](SKILL.md) and `patterns/*.md` independent of specific agent runtimes. Use this reference to choose a valid topology (`depth=1` vs `depth>=2`), map `vlv` scheduling to host execution tools, recover crashed units, and prune subtrees safely.
 
-All `vlv` commands below assume the platform launcher from [SKILL.md](SKILL.md) (`<SKILL_DIR>/bin/vlv` on POSIX, `<SKILL_DIR>/bin/vlv.ps1` on Windows) with explicit `--state <dir>`.
+All `vlv` commands below assume the platform launcher from [SKILL.md](SKILL.md) (`<SKILL_DIR>/bin/vlv` on POSIX, `<SKILL_DIR>/bin/vlv.ps1` via PowerShell 7.3+ (`pwsh`) on Windows) with explicit `--state <dir>`.
 
 ## 1. Topology Contract (`depth=1` Flat Planner vs `depth>=2` Nesting)
 
@@ -21,7 +21,7 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
 
 1. **Capacity yield**: Waiting intermediate containers yield host execution capacity (ending their turn cleanly while `status == active`) so descendant execution units can run without starving or deadlocking concurrency slots.
 2. **Deep-ask surfacing & relevant parent re-scan**:
-   - Newly opened deep `ask`s surface up to `root` — because unanswered deep `ask`s do **not** raise `needs_attention` on ancestor containers, `root` discovers them via `vlv --state <dir> tree` (top-level `open_asks`).
+   - Newly opened deep `ask`s surface up to `root` — because unanswered deep `ask`s do **not** raise `needs_attention` on ancestor containers, `root` discovers them via `vlv --state <dir> tree --run <run_id>` (or bare `vlv --state <dir> tree` when discovering active runs; top-level `open_asks`).
    - **AND** cross-branch completion or `root` answering a deep `ask` triggers the relevant parent scheduler(s) to re-run `vlv next` (observing `just_unblocked` / `needs_attention` propagation and dispatching `resume <container> --attempt <n>`).
 
 **Fallback rule**: If either precondition is absent or unverified on the active harness, fall back to `depth=1` (`init --max-depth 1`).
@@ -48,7 +48,9 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
 | **Codex CLI** | `spawn_agent` + `wait_agent` | `1` (flat default) | `wait_agent` completion return | Host agent close / interrupt | `root` conversation only | Keep `max-depth 1` so `root` remains sole scheduler and avoids waiting-container slot deadlock. |
 | **Antigravity** | `invoke_subagent` | `1` (or `>=2` if verified) | Automatic message back to parent | `manage_subagents` (`kill` / `kill_all`) | `root` conversation only | Subagents launch asynchronously in background and notify parent on completion or turn end. Never poll in a loop; end turn cleanly when awaiting callbacks or `open_asks`. |
 
-*Cross-harness rule*: Every write command (except `init`) uses `--as <actor>` explicitly, and all human answers are entered in `root` via `vlv --state <dir> answer <ask_id> ... --as <root_id>`.
+*Cross-harness rules*:
+- Every write command (except `init`) uses `--as <actor>` explicitly, and all human answers are entered in `root` via `vlv --state <dir> answer <ask_id> ... --as <root_id>`.
+- **Read-only Reviewer / Judge sandbox access**: Logically read-only Reviewers and Judges still execute `vlv resume` and `vlv report`, so their host sandbox MUST permit writes to `--state <dir>` even when the repository/workspace is mounted read-only.
 
 ## 4. Concrete Flows
 
@@ -65,27 +67,34 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
 2. `n2` spawns leaf `n3`, dispatches `resume n3 --attempt 0`, and ends its turn cleanly while staying `active`.
 3. `n3` hits a human decision gate and calls `vlv --state <dir> ask n3 --attempt 1 --question "..." --as n3`, keeping `n3` `active` and ending its turn cleanly (firing `init --notify <cmd>` if configured).
    - At this point, `vlv next n2` shows `n3` in `active` with `own_open_asks: 1`, `just_unblocked: false`, `needs_attention: false`. `n2.needs_attention` remains `false` (zero false alarms).
-4. `root` checks `vlv --state <dir> tree`, surfaces `ask_1` from top-level `open_asks` to the human, and ends its turn cleanly if no other work is active.
+4. `root` checks `vlv --state <dir> tree --run <run_id>`, surfaces `ask_1` from top-level `open_asks` to the human, and ends its turn cleanly if no other work is active.
 5. Human answers in `root`; `root` runs `vlv --state <dir> --as n1 answer ask_1 --text "..."`.
    - Once `own_blockers_empty(n3)` holds (all open asks and blockers on `n3` are cleared), `just_unblocked(n3)` flips to `true`, which propagates `needs_attention: true` up to `n2`.
 6. `root` runs `vlv --state <dir> next n1`, sees `n2` in `active` with `needs_attention: true` (and not live in host), and dispatches `resume n2 --attempt <n2.attempt>`.
 7. `n2` runs `vlv --state <dir> next n2`, sees `n3` in `active` with `just_unblocked: true` (once all of `n3`'s open asks and blockers are cleared), confirms `own_open_asks(n2) == 0` and `n3` is not live in host, and dispatches `resume n3 --attempt <n3.attempt>`.
 8. `n3`'s `resume` increments `n3.attempt += 1`, returns the answered `ask_1`, and resets `just_unblocked(n3)` to `false`.
 
-### Flow C: Crash Takeover (Leaf vs. Nested Container)
+### Flow C: Normal Turn-End Callback vs. Crash Takeover
 
-- **Leaf (or target in `pending | active` with zero `pending | active` descendants)**:
-  1. Confirm the host unit for `c` has terminated without a terminal `report`.
-  2. Mark `c` failed per [SKILL.md](SKILL.md) §6 using `--target-attempt <failed_attempt>` bound to the specific failed host execution (if the callback's originating attempt cannot be established, reconcile live host units and `show <c>` first so a late callback never fails a newer replacement attempt):
-     `vlv --state <dir> fail <c> [--attempt <p_att>] --target-attempt <failed_attempt> --reason "host unit exited without report" --as <parent>`
-  3. Reset `c` to `pending` (bumps `retry_count += 1` and `attempt += 1`):
-     `vlv --state <dir> retry <c> [--attempt <p_att>] --reason "re-dispatch after host crash" --as <parent>`
-  4. Read the new `attempt` from `vlv --state <dir> next <parent>` (`ready_to_start`) and dispatch a fresh unit calling `resume <c> --attempt <new_attempt>`.
-- **Crashed `active` nested container with live child work**:
-  - Do **NOT** call `fail --cascade` + `retry` when you want to preserve live or completed descendant work.
-  - Confirm in the host that the old container unit `c` is dead (stop it first if stuck).
-  - Read `c.attempt` from `vlv --state <dir> next <parent>` and dispatch a replacement unit calling CAS `vlv --state <dir> --as <c> resume <c> --attempt <c.attempt>`.
-  - The replacement unit increments `c.attempt += 1` (blocking any zombie writes from the prior unit with `CONFLICT`), inspects `vlv next <c>`, and continues managing the existing subtree.
+A parent waking without a terminal `report` MUST distinguish two mutually exclusive callback paths before touching `vlv` state:
+
+- **Normal turn-end callback (NOT a crash)**:
+  1. Reconcile task state via `vlv --state <dir> next <parent>` (checking `own_open_asks` on the child's `active` direct-child row) or `vlv --state <dir> show <c>` (checking `data.asks` for any entry with `status == "open"`).
+  2. If an open ask exists: keep the ask open, leave `c` `active`, and notify/escalate to `root` (`vlv --state <dir> tree --run <run_id>`). **Never** call `fail` on a normal turn-end waiting on an open ask (which would cancel the ask).
+  3. If `c` is a waiting container awaiting child callbacks: keep waiting and re-dispatch only per [SKILL.md](SKILL.md) §6's Parent Re-Dispatch Rule.
+- **Host-confirmed abnormal exit or timeout (Crash Takeover)** — restricted **strictly** to process crashes, error terminations, or timeouts:
+  - **Leaf (or target in `pending | active` with zero `pending | active` descendants)**:
+    1. Confirm the host unit for `c` exited abnormally or timed out without a terminal `report`.
+    2. Mark `c` failed per [SKILL.md](SKILL.md) §6 using `--target-attempt <failed_attempt>` bound to the specific failed host execution (if the callback's originating attempt cannot be established, reconcile live host units and `show <c>` first so a late callback never fails a newer replacement attempt):
+       `vlv --state <dir> fail <c> [--attempt <p_att>] --target-attempt <failed_attempt> --reason "host unit exited abnormally" --as <parent>`
+    3. Reset `c` to `pending` (bumps `retry_count += 1` and `attempt += 1`):
+       `vlv --state <dir> retry <c> [--attempt <p_att>] --reason "re-dispatch after host crash" --as <parent>`
+    4. Read the new `attempt` from `vlv --state <dir> next <parent>` (`ready_to_start`) and dispatch a fresh unit calling `resume <c> --attempt <new_attempt>`.
+  - **Crashed `active` nested container with live child work**:
+    - Do **NOT** call `fail --cascade` + `retry` when you want to preserve live or completed descendant work.
+    - Confirm in the host that the old container unit `c` exited abnormally or timed out (stop it first if stuck).
+    - Read `c.attempt` from `vlv --state <dir> next <parent>` and dispatch a replacement unit calling CAS `vlv --state <dir> --as <c> resume <c> --attempt <c.attempt>`.
+    - The replacement unit increments `c.attempt += 1` (blocking any zombie writes from the prior unit with `CONFLICT`), inspects `vlv next <c>`, and continues managing the existing subtree.
 
 ### Flow D: Safe Early Pruning (`cancel`)
 
@@ -95,24 +104,9 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
 
 ## 5. Standard Pointer & Recovery Snippets
 
-### Child Dispatch Brief (Brief-as-Pointer)
+### Dispatch Brief Forwarding
 
-```markdown
-Load the `villv` skill.
-- State dir: `<STATE_DIR>`
-- Node ID: `<NODE_ID>`
-- Expected attempt: `<ATTEMPT>`
-- Actor flag: always pass `--as <NODE_ID>` on every write command.
-
-Start immediately with:
-`<SKILL_DIR>/bin/vlv --state <STATE_DIR> --as <NODE_ID> resume <NODE_ID> --attempt <ATTEMPT>`
-(Windows: `<SKILL_DIR>/bin/vlv.ps1 --state <STATE_DIR> --as <NODE_ID> resume <NODE_ID> --attempt <ATTEMPT>`)
-
-When finished:
-- Success: `report <NODE_ID> --status done --summary "<summary>" --attempt <NEW_ATTEMPT> --contract-version <CONTRACT_VERSION> --as <NODE_ID>`
-- Failure: `report <NODE_ID> --status failed --summary "<summary>" --attempt <NEW_ATTEMPT> --as <NODE_ID>`
-- Awaiting `vlv ask` or child callbacks: keep your node `active` and end your turn cleanly (do NOT call `report --status failed`).
-```
+Do not hand-write custom dispatch templates: parents MUST forward `spawn`'s returned `data.brief` verbatim when launching a child unit. Append at most one host-level wakeup line ONLY when the host execution primitive lacks native parent callbacks (per §2).
 
 ### Compaction / Amnesia Recovery Bookmark
 
@@ -125,4 +119,5 @@ Retain this one-line bookmark across context compactions:
 Recover via pure read-only inspection (never `resume` just to inspect):
 
 - **Active worker or `root`**: `<SKILL_DIR>/bin/vlv --state <STATE_DIR> show <NODE_ID>`
-- **If `<NODE_ID>` was lost**: `<SKILL_DIR>/bin/vlv --state <STATE_DIR> tree` (to locate active `run_id` / `root_node_id` / `open_asks`), then `show <NODE_ID>`.
+- **Inspecting a known run**: `<SKILL_DIR>/bin/vlv --state <STATE_DIR> tree --run <RUN_ID>`
+- **If `<NODE_ID>` / `<RUN_ID>` was lost (cold-restart recovery)**: `<SKILL_DIR>/bin/vlv --state <STATE_DIR> tree` (to locate active `run_id` / `root_node_id` / `open_asks`), then `show <NODE_ID>`.

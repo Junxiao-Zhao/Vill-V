@@ -16,7 +16,7 @@ As a **Pure Task State Machine**, `vlv` separates **durable task state** (5 pure
         ├── adapters.md            # Harness mappings, depth=1 vs depth>=2 preconditions
         ├── bin/
         │   ├── vlv                # POSIX launcher (`sh`, executable)
-        │   └── vlv.ps1            # Windows PowerShell launcher (PS 5.1+ / 7+)
+        │   └── vlv.ps1            # Windows PowerShell launcher (PowerShell 7.3+ / pwsh)
         └── patterns/              # Composable generic orchestration templates (5 patterns)
             ├── fan-out.md
             ├── pipeline.md
@@ -35,12 +35,12 @@ As a **Pure Task State Machine**, `vlv` separates **durable task state** (5 pure
   - **`own_open_asks` gate & `root`-only human interaction**: Blocking `ask` keeps the asking node `active`, surfaces in `vlv tree` `open_asks`, restricts non-`root` writes while open, and is answered exclusively by `root` (`answer ... --as <root_id>`). Once all open asks and blockers on the node clear (`own_blockers_empty`), `vlv next` sets `just_unblocked` until `resume` advances `attempt`.
   - **`vlv next` scheduling truth**: Returns 4 orthogonal buckets (`ready_to_start`, `active`, `needs_action` [`failed` + `broken_dep`], `waiting_deps`) plus `can_report_done: bool`.
 - **Composable Patterns (`patterns/*.md`)**: Express fan-out, `--after` DAG pipelines, note-backed review loops, best-of-N competitions, and parallel exploration without modifying `vlv` itself.
-- **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 2` (rejects incompatible schema versions with `UNSUPPORTED_SCHEMA_VERSION`; use a fresh `--state <dir>`). Outputs a single JSON object (`vlv_schema: "vlv/v0.1"`, `ok`, `command`, `data` or `error`, `warnings`), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes:
+- **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode (`synchronous = NORMAL`: survives process crashes, though it does not guarantee the very last committed transaction on sudden OS/machine power loss) with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 2` (rejects incompatible schema versions with `UNSUPPORTED_SCHEMA_VERSION`; use a fresh `--state <dir>`). Outputs a single JSON object (`vlv_schema: "vlv/v0.1"`, `ok`, `command`, `data` or `error`, `warnings`), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes:
   - `0` — Success
   - `2` — Usage error (`USAGE_ERROR`, including missing mandatory `--attempt` or `--contract-version`)
-  - `3` — Rule rejection (`INVALID_STATUS`, `NOT_READY`, `GUARDRAIL_VIOLATION`, `BUDGET_EXCEEDED`, `ACTIVE_DESCENDANTS`, `UNSUPPORTED_SCHEMA_VERSION`, `AMBIGUOUS_ACTIVE_RUN`, dependency cycles)
+  - `3` — Rule or storage rejection (`NOT_READY`, `INVALID_STATUS`, `ACTIVE_DESCENDANTS`, `ACTIVE_RUN_EXISTS`, `BUDGET_EXCEEDED`, `GUARDRAIL_VIOLATION`, `DEPENDENCY_CYCLE`, `AMBIGUOUS_ACTIVE_RUN`, `UNSUPPORTED_SCHEMA_VERSION`, `DATABASE_ERROR`, `IO_ERROR`)
   - `4` — Not found (`NOT_FOUND`)
-  - `5` — Conflict (`CONFLICT`: `--attempt` / `--target-attempt` / `--contract-version` mismatch, non-`open` `ask`, superseded `note`, `--key` fingerprint collision)
+  - `5` — Conflict (`CONFLICT`: `--attempt` lease change, stale `fail --target-attempt` callback, `--contract-version` / `--expected-contract-version` mismatch, non-`open` `ask`, superseded `note`, `--key` fingerprint collision, or transient SQLite busy/locked retry via `details.sqlite_error`)
 
 ## Installation
 
@@ -50,7 +50,7 @@ As a **Pure Task State Machine**, `vlv` separates **durable task state** (5 pure
 npx skills add <owner>/villv
 ```
 
-All commands in [skills/villv/SKILL.md](skills/villv/SKILL.md) and `patterns/*.md` invoke `<SKILL_DIR>/bin/vlv` (POSIX) or `<SKILL_DIR>/bin/vlv.ps1` (Windows) with `--state <dir>`, so workflows run reliably from any working directory even when `vlv` is not on `PATH`.
+All commands in [skills/villv/SKILL.md](skills/villv/SKILL.md) and `patterns/*.md` invoke `<SKILL_DIR>/bin/vlv` (POSIX) or `<SKILL_DIR>/bin/vlv.ps1` (Windows, requiring PowerShell 7.3+ `pwsh`) with `--state <dir>`, so workflows run reliably from any working directory even when `vlv` is not on `PATH`.
 
 ### 2. Build or Point to the `vlv` Binary (`>=0.1.0, <0.2.0`)
 
@@ -82,7 +82,7 @@ export VLV_BIN=/path/to/villv/target/release/vlv
 
 ### Launcher Lookup Order & Environment Variables
 
-`bin/vlv` and `bin/vlv.ps1` validate semver `>=0.1.0, <0.2.0` (rejecting `0.1.0-*` pre-releases), suppress `--version` noise so stdout stays clean JSON, export `VLV_LAUNCHER` (canonical absolute path to the launcher), forward `vlv` JSON output cleanly, and preserve exit codes verbatim:
+`bin/vlv` and `bin/vlv.ps1` (PowerShell 7.3+ `pwsh` on Windows) validate semver `>=0.1.0, <0.2.0` (rejecting `0.1.0-*` pre-releases), suppress `--version` noise so stdout stays clean JSON, export `VLV_LAUNCHER` (canonical absolute path to the launcher), forward `vlv` JSON output cleanly, and preserve exit codes verbatim:
 
 1. **`VLV_BIN`**: Explicit binary path override. Must exist, be executable, not resolve to the launcher itself, and pass `--version` (`>=0.1.0, <0.2.0`); fails fast to stderr otherwise.
 2. **`PATH` scan**: First executable `vlv` (`vlv.exe` on Windows) on `PATH` (skipping the launcher itself) matching `>=0.1.0, <0.2.0`.
@@ -92,6 +92,7 @@ export VLV_BIN=/path/to/villv/target/release/vlv
 Runtime environment variables:
 - `VLV_STATE`: Fallback state directory when `--state` is omitted (dispatch briefs always pass `--state <dir>` explicitly).
 - `VLV_BIN`: Explicit binary path override for `vlv`.
+- `VLV_NOTIFY`: Global default notification command executed on `vlv ask` (overridden per run by `init --notify <cmd>`). Read in the asking worker's environment — pass `init --notify <cmd>` when a host strips custom env vars from child workers.
 - `VLV_LAUNCHER`: Exported automatically by the launcher to the child `vlv` process.
 
 > **Note:** Write commands require explicit `--as <actor>` (except `init`); there is no actor environment-variable fallback and no network binary downloader.

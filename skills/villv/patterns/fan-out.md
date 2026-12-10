@@ -73,7 +73,7 @@ parent / container (active)
        --content "Shared trait Bar requires Send + Sync; adapt slice implementations accordingly" \
        --as "$SELF"
      ```
-   - Each worker receives applicable notes automatically on `vlv resume` and can inspect full notes on demand via `vlv show "$SELF"` or `vlv note list`.
+   - Each worker receives applicable notes automatically on `vlv resume` and can inspect full notes on demand (including when `omitted_notes > 0`) via `vlv show "$SELF"` or `vlv note list --node "$SELF"`.
 3. **Monitor `vlv next` (4 Buckets) & Recover**:
    Reconcile live host child executions with `vlv --state "$STATE" next "$CONTAINER"`:
    - **`ready_to_start`**: `pending` slices with satisfied dependencies; dispatch a host unit executing `vlv resume <child> --attempt <attempt> --as <child>` (initially `--attempt 0`).
@@ -89,19 +89,17 @@ parent / container (active)
      vlv --state "$STATE" retry "$CHILD" --attempt "$PARENT_ATTEMPT" \
        --reason "fresh retry after timeout" --as "$PARENT"
      ```
-4. **Single-Owner Convergence (Dedicated Container vs. Inline Parent)**:
+4. **Single-Owner Convergence**:
    - Audit every `done` slice's `last_report` (`summary` and `outputs`) via `vlv --state "$STATE" show "$CHILD"` against its `scope` and `acceptance`.
    - Run shared schema/index/snapshot generators and integrated build/test checks once in the parent (never in parallel workers).
-   - Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule:
-     - **Dedicated container (or `root` concluding the entire run)**: confirm `can_report_done: true` in `vlv next "$CONTAINER"` (never infer completion from empty buckets alone), then submit `report done` (non-`root` requires `--attempt` and `--contract-version`; `root` may omit both):
-       ```sh
-       # Dedicated container (or root concluding the entire run):
-       vlv --state "$STATE" report "$CONTAINER" \
-         --status done --summary "All slices audited and integrated tests passed" \
-         --output "dist/integrated_bundle" \
-         --attempt "$CONTAINER_ATTEMPT" --contract-version "$CONTRACT_VER" --as "$CONTAINER"
-       ```
-     - **Inline coordinator (`root` or longer-lived parent with other stages/verifiers remaining)**: converge only this fan-out's own slice nodes, keep the parent `active` (do not wait on whole-parent `can_report_done` or call `report done`), and hand the integrated result to the next stage.
+   - Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule: for a dedicated container (or `root` concluding the run), verify `can_report_done: true` in `vlv next "$CONTAINER"` and submit `report done`; for an inline coordinator, converge only this fan-out's slices, keep the parent `active`, and hand the integrated result to the next stage:
+     ```sh
+     # Dedicated container (or root concluding the entire run):
+     vlv --state "$STATE" report "$CONTAINER" \
+       --status done --summary "All slices audited and integrated tests passed" \
+       --output "dist/integrated_bundle" \
+       --attempt "$CONTAINER_ATTEMPT" --contract-version "$CONTRACT_VER" --as "$CONTAINER"
+     ```
 
 ## 4. Human Ask Points
 

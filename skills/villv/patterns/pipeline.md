@@ -59,7 +59,7 @@ stage_b ──┘
        vlv --state "$STATE" amend "$STAGE_C" --attempt "$PARENT_ATTEMPT" \
          --contract stage_c_resolved.json --as "$PARENT"
        ```
-     - **Pure dependency repair (`pending | failed` only)**: Passing `--drop-after` / `--add-after` without `--contract` repairs edges atomically (drops first, then idempotent additions checked by the two-phase `(node, start | done)` hybrid cycle CTE) **without** bumping `contract_version`:
+     - **Pure dependency repair (`pending | failed` only)**: Passing `--drop-after` / `--add-after` without `--contract` repairs edges atomically (drops first, then idempotent additions checked for dependency cycles via `DEPENDENCY_CYCLE`, exit `3`) **without** bumping `contract_version`:
        ```sh
        vlv --state "$STATE" amend "$STAGE_C" --attempt "$PARENT_ATTEMPT" \
          --drop-after "$OLD_STAGE" --add-after "$NEW_STAGE" --as "$PARENT"
@@ -98,7 +98,7 @@ stage_b ──┘
 
 ## 6. Circuit Breakers
 
-- **Tool-enforced (`vlv`)**: `budget.max_depth` (bounded by `runs.max_depth`), `budget.max_children`, `budget.max_retries`, and the two-phase hybrid cycle CTE across `spawn`, `amend`, and `retry`.
+- **Tool-enforced (`vlv`)**: `budget.max_depth` (bounded by `runs.max_depth`), `budget.max_children`, `budget.max_retries`, and dependency cycle detection (`DEPENDENCY_CYCLE`, exit `3`) across `spawn`, `amend`, and `retry`.
 - **Model-enforced**:
   - Cap `vlv retry` attempts per stage by failure class before cancelling or escalating via `vlv ask`.
   - Reject unilateral DAG edits by stage workers; workers report needed topology changes in `report` `escalations` or `vlv ask` so the coordinator applies `amend` / `cancel` / `spawn`.

@@ -56,7 +56,7 @@ explore_container (active, target: up to k winners)
        --as "$SELF"
      ```
    - **Why `--scope run` matters**: `--scope subtree` is branch-local and visible ONLY to the mount node and its descendants — siblings in other branches cannot see `--scope subtree` notes.
-   - **Peer corrections & supersession**: Follow [`../SKILL.md`](../SKILL.md) for the single authoritative `note --supersedes` authorization rule. When one branch refines or corrects another branch's finding, it appends a **new `--scope run` note** referencing the earlier note ID (never calling `--supersedes` on another author's note). Downstream consumers see applicable notes on `vlv resume` (and can inspect all notes via `vlv show` or `vlv note list`) and record which observation they adopted in `report.summary`.
+   - **Peer corrections & supersession**: Follow [`../SKILL.md`](../SKILL.md) for the single authoritative `note --supersedes` authorization rule. When one branch refines or corrects another branch's finding, it appends a **new `--scope run` note** referencing the earlier note ID (never calling `--supersedes` on another author's note). Downstream consumers see applicable notes on `vlv resume` (and can inspect all notes, including when `omitted_notes > 0`, via `vlv show "$SELF"` or `vlv note list --node "$SELF"`) and record which observation they adopted in `report.summary`.
 3. **Evaluate, Stop Live Host Jobs, `vlv cancel`, & Converge (`can_report_done: true`)**:
    Monitor progress via `vlv --state "$STATE" next "$CONTAINER"` and inspect settled branches via `vlv show <branch>` as they finish rather than waiting for every slow branch:
    - If a branch opens a `vlv ask` (staying `active`), unblocked sibling branches continue executing; `vlv tree` surfaces the `open_ask` for `root` to `answer`.
@@ -68,28 +68,23 @@ explore_container (active, target: up to k winners)
         vlv --state "$STATE" cancel "$BRANCH_ID" --attempt "$CONTAINER_ATTEMPT" \
           --reason "k qualifying winners selected" --as "$CONTAINER"
         ```
-     3. **Cancel ALL dispensable `pending`, `active`, AND permanently `failed` branches**: Because `report done` requires zero `pending | active | failed` descendants, you MUST explicitly `vlv cancel` permanently `failed` dead-end branches before calling `report done` — while leaving `done` non-selected branches intact (`cancel` on a `done` node fails with `INVALID_STATUS`, exit `3`).
+     3. **Cancel ALL dispensable `pending`, `active`, AND permanently `failed` branches**: Permanently `failed` branches that will not be retried should be `vlv cancel`led **before the container yields its turn** — and **before opening any own `vlv ask`** (since non-`root` `vlv cancel` is rejected with `NOT_READY` while `own_open_asks > 0`; keep decisions requiring human input after `root` records `vlv answer`). Cancelling preserves `last_report` evidence on the node while avoiding repeated `needs_attention` wakeups and satisfying `report done`'s zero `pending | active | failed` descendant requirement. Leave `done` non-selected branches intact (`cancel` on `done` fails with `INVALID_STATUS`, exit `3`).
      4. Inspect `affected_dependents` returned by `vlv cancel` if any cross-branch nodes depended on a cancelled branch.
-   - Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule:
-     - **Dedicated container (or `root` concluding the entire run)**: verify `can_report_done: true` in `vlv --state "$STATE" next "$CONTAINER"`, then submit `vlv report "$CONTAINER"` (`status: "done"`, listing the selected winner IDs and outputs; non-`root` passes `--attempt` and `--contract-version`).
-     - **Inline coordinator (`root` or longer-lived parent with a downstream checker or next stage remaining)**: converge only this exploration's own branch nodes, keep the parent `active` (do not wait on whole-parent `can_report_done` or call `report done`), and hand the selected winners to the enclosing workflow.
+   - Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule: for a dedicated container (or `root` concluding the run), verify `can_report_done: true` in `vlv next "$CONTAINER"` and submit `vlv report "$CONTAINER"` (`status: "done"` with selected winner IDs and outputs); for an inline coordinator, keep the parent `active` and hand the selected winners to the enclosing workflow.
 4. **Mandatory Zero-Selection Negative-Result Path**:
    If **`0`** hypotheses qualify after branches settle, **do NOT lower the threshold or force-select a weak branch**. Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule:
-   - **Dedicated container (closing this node)**:
-     1. Ensure no `pending | active` descendants remain (wait for settling, or stop live host jobs and `vlv cancel` remaining `pending | active` branches; `report failed` rejects `ACTIVE_DESCENDANTS`, exit `3`).
-     2. Submit `vlv report "$CONTAINER" --file negative_report.json --attempt "$CONTAINER_ATTEMPT" --as "$CONTAINER"` with **`status: "failed"`** documenting hypotheses tested, failure causes, and dead ends:
-        ```json
-        {
-          "status": "failed",
-          "summary": "0 of 5 hypotheses passed acceptance; all dead ends logged to knowledge board.",
-          "outputs": ["notes/negative_summary.md"],
-          "escalations": ["Recommend narrowing problem scope or revising baseline assumptions"],
-          "followups": ["Run-scoped notes document environment quirks for future runs"]
-        }
-        ```
-     3. Downstream nodes wired via `--after "$CONTAINER"` remain locked automatically. `$CONTAINER`'s **`active` parent** reads `vlv show "$CONTAINER"` and calls `vlv ask` on itself (NEVER from the `failed` container, because `ask` requires `status == active`).
-   - **Inline coordinator (`root` or longer-lived parent keeping control)**:
-     - Do NOT call `report failed` on the enclosing parent; keep it `active`, call `vlv ask "$SELF" [--attempt "$ATTEMPT"] --question "..." --as "$SELF"` while still `active`, and let the enclosing workflow spawn a new wave, `amend` constraints, or conclude `failed` after `root` records `vlv answer`.
+   - **Dedicated container**: Ensure no `pending | active` descendants remain (`ACTIVE_DESCENDANTS`, exit `3`, otherwise; cancel any permanently `failed` branches you will not retry **before yielding or opening an ask** if you do not need them uncancelled as raw failure rows, keeping `last_report` evidence intact) and submit `vlv report "$CONTAINER" --file negative_report.json --attempt "$CONTAINER_ATTEMPT" --as "$CONTAINER"` with **`status: "failed"`** (keeping downstream `--after "$CONTAINER"` nodes locked):
+     ```json
+     {
+       "status": "failed",
+       "summary": "0 of 5 hypotheses passed acceptance; all dead ends logged to knowledge board.",
+       "outputs": ["notes/negative_summary.md"],
+       "escalations": ["Recommend narrowing problem scope or revising baseline assumptions"],
+       "followups": ["Run-scoped notes document environment quirks for future runs"]
+     }
+     ```
+     Because a `failed` node cannot call `vlv ask` (`INVALID_STATUS`, exit `3`), `$CONTAINER`'s **`active` parent** reads `vlv show "$CONTAINER"` and calls `vlv ask` on itself.
+   - **Inline coordinator (`root` or longer-lived parent)**: Cancel permanently `failed` branches you will not retry **before** calling `vlv ask` (non-`root` `cancel` rejects with `NOT_READY` while `own_open_asks > 0`), keep the parent `active` (no `report failed`), and call `vlv ask "$SELF" [--attempt "$ATTEMPT"] --question "..." --as "$SELF"`.
 
 ## 4. Human Ask Points
 
