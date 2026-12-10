@@ -1,7 +1,7 @@
 use std::{
+    collections::{HashMap, VecDeque},
     error::Error,
     path::{Path, PathBuf},
-    str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -9,78 +9,188 @@ use rusqlite::{
     params, types::Type, Connection, OpenFlags, OptionalExtension, Params, Row, Transaction,
     TransactionBehavior,
 };
-use serde::{de::DeserializeOwned, Serialize};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{
     error::VlvError,
-    model::{AskSummary, NodeRecord, NodeStatus, RunRecord},
+    model::{AskRecord, NodeRecord, NodeStatus, NoteRecord, NoteScope, RunRecord},
 };
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 pub const DB_FILENAME: &str = "villv.db";
 pub const BUSY_TIMEOUT_MS: u64 = 10_000;
 
-const SCHEMA_V1: &str = "
+const SCHEMA_V2: &str = "
 CREATE TABLE runs (
-    id TEXT PRIMARY KEY NOT NULL, root_node_id TEXT NOT NULL, workspace TEXT NOT NULL,
-    notify_cmd TEXT, roles_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    id TEXT PRIMARY KEY NOT NULL,
+    root_node_id TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    max_depth INTEGER NULL,
+    notify_cmd TEXT,
+    created_at TEXT NOT NULL
 );
 CREATE TABLE nodes (
-    id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id), parent_id TEXT REFERENCES nodes(id),
-    depth INTEGER NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('thread','worker')), role TEXT, actual_model TEXT,
-    status TEXT NOT NULL CHECK(status IN ('pending','running','blocked','failed','done','cancelled')),
-    gather TEXT NOT NULL, round_loop TEXT, round_index INTEGER, idempotency_key TEXT,
-    spawn_fingerprint TEXT NOT NULL, contract_json TEXT NOT NULL, contract_version INTEGER NOT NULL,
-    handle TEXT, workspace TEXT NOT NULL, claimed_at TEXT, picked INTEGER NOT NULL DEFAULT 0,
-    last_report_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-    UNIQUE(parent_id, idempotency_key)
+    id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    parent_id TEXT REFERENCES nodes(id),
+    depth INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','active','done','failed','cancelled')),
+    attempt INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    contract_version INTEGER NOT NULL DEFAULT 1,
+    contract_json TEXT NOT NULL,
+    idempotency_key TEXT,
+    spawn_fingerprint TEXT NOT NULL,
+    last_report_json TEXT,
+    last_report_attempt INTEGER,
+    claimed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
+CREATE UNIQUE INDEX nodes_parent_key ON nodes(parent_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL AND status <> 'cancelled';
+CREATE INDEX nodes_run_parent_status ON nodes(run_id, parent_id, status);
 CREATE TABLE node_deps (
-    node_id TEXT NOT NULL REFERENCES nodes(id), dep_node_id TEXT NOT NULL REFERENCES nodes(id),
-    PRIMARY KEY(node_id, dep_node_id)
+    node_id TEXT NOT NULL REFERENCES nodes(id),
+    depends_on_node_id TEXT NOT NULL REFERENCES nodes(id),
+    PRIMARY KEY(node_id, depends_on_node_id)
 );
-CREATE TABLE contract_revisions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT NOT NULL REFERENCES nodes(id),
-    version INTEGER NOT NULL, amended_by TEXT NOT NULL, actor_node_id TEXT,
-    contract_json TEXT NOT NULL, created_at TEXT NOT NULL
+CREATE INDEX node_deps_reverse ON node_deps(depends_on_node_id);
+CREATE TABLE asks (
+    id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    node_id TEXT NOT NULL REFERENCES nodes(id),
+    attempt INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('open','answered','cancelled')),
+    question TEXT NOT NULL,
+    options_json TEXT NOT NULL DEFAULT '[]',
+    context_refs_json TEXT NOT NULL DEFAULT '[]',
+    answer_text TEXT,
+    selected_option TEXT,
+    artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+    rationale TEXT,
+    created_at TEXT NOT NULL,
+    answered_at TEXT
 );
+CREATE INDEX asks_run_status ON asks(run_id, status);
+CREATE INDEX asks_node_status ON asks(node_id, status);
+CREATE INDEX asks_node_attempt_status ON asks(node_id, attempt, status);
+CREATE TABLE notes (
+    id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    node_id TEXT NOT NULL REFERENCES nodes(id),
+    author_node_id TEXT NOT NULL REFERENCES nodes(id),
+    scope TEXT NOT NULL CHECK(scope IN ('run','subtree')),
+    topic TEXT,
+    content TEXT NOT NULL,
+    supersedes_note_id TEXT REFERENCES notes(id),
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX notes_supersedes ON notes(supersedes_note_id)
+    WHERE supersedes_note_id IS NOT NULL;
+CREATE INDEX notes_run_scope_node ON notes(run_id, scope, node_id);
 CREATE TABLE events (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id),
-    node_id TEXT REFERENCES nodes(id), event_type TEXT NOT NULL, actor_node_id TEXT,
-    data_json TEXT NOT NULL, created_at TEXT NOT NULL
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    node_id TEXT REFERENCES nodes(id),
+    event_type TEXT NOT NULL,
+    actor_node_id TEXT,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 CREATE INDEX events_run_seq ON events(run_id, seq);
 CREATE INDEX events_node_seq ON events(node_id, seq);
-CREATE TABLE asks (
-    id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id), node_id TEXT NOT NULL REFERENCES nodes(id),
-    question TEXT NOT NULL, options_json TEXT NOT NULL DEFAULT '[]', context_refs_json TEXT NOT NULL DEFAULT '[]',
-    blocking INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL CHECK(status IN ('open','answered','cancelled')),
-    answer_text TEXT, selected_option TEXT, artifact_refs_json TEXT NOT NULL DEFAULT '[]', decision_id TEXT,
-    created_at TEXT NOT NULL, answered_at TEXT
+CREATE TABLE id_counters (
+    prefix TEXT PRIMARY KEY NOT NULL,
+    next_val INTEGER NOT NULL
 );
-CREATE TABLE decisions (
-    id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id), node_id TEXT NOT NULL REFERENCES nodes(id),
-    ask_id TEXT REFERENCES asks(id), summary TEXT NOT NULL,
-    scope TEXT NOT NULL CHECK(scope IN ('self','parent_contract','global')), rationale TEXT,
-    artifact_refs_json TEXT NOT NULL DEFAULT '[]', affected_owner_node_id TEXT REFERENCES nodes(id), created_at TEXT NOT NULL
-);
-CREATE TABLE notes (
-    id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id), author_node_id TEXT NOT NULL REFERENCES nodes(id),
-    scope TEXT NOT NULL, content TEXT NOT NULL, supersedes_note_id TEXT REFERENCES notes(id), created_at TEXT NOT NULL
-);
-CREATE TABLE leases (
-    id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id), resource TEXT NOT NULL,
-    capacity INTEGER NOT NULL DEFAULT 1, holder_node_id TEXT NOT NULL REFERENCES nodes(id),
-    status TEXT NOT NULL CHECK(status IN ('active','needs_verify','released')), expires_at_ms INTEGER,
-    acquired_at TEXT NOT NULL, released_at TEXT
-);
-CREATE TABLE waiters (
-    node_id TEXT NOT NULL REFERENCES nodes(id), waiter_id TEXT NOT NULL,
-    expires_at_ms INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(node_id, waiter_id)
-);
-CREATE TABLE id_counters (kind TEXT PRIMARY KEY NOT NULL, next_val INTEGER NOT NULL);
 ";
+
+fn user_version(conn: &Connection) -> rusqlite::Result<i32> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+}
+
+fn unsupported_schema(found_version: i32, reason: &str) -> VlvError {
+    VlvError::rule_rejected(
+        "UNSUPPORTED_SCHEMA_VERSION",
+        format!("{reason}; use an existing schema v{CURRENT_SCHEMA_VERSION} state directory or run vlv init in a fresh directory"),
+        json!({"found_version": found_version, "supported_version": CURRENT_SCHEMA_VERSION}),
+    )
+}
+
+fn require_v2(found: i32) -> Result<(), VlvError> {
+    if found != CURRENT_SCHEMA_VERSION {
+        return Err(unsupported_schema(
+            found,
+            &format!("database schema version is {found}"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn open_db_for_init(state_dir: &Path) -> Result<Connection, VlvError> {
+    std::fs::create_dir_all(state_dir)?;
+    let mut conn = Connection::open(state_dir.join(DB_FILENAME))?;
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    let version = user_version(&conn)?;
+    if version == 0 {
+        with_write_tx(&mut conn, |tx| {
+            let found = user_version(tx)?;
+            if found != 0 {
+                return require_v2(found);
+            }
+            let tables: u64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+                [],
+                |row| row.get(0),
+            )?;
+            if tables != 0 {
+                return Err(unsupported_schema(
+                    0,
+                    "unversioned database already contains user tables",
+                ));
+            }
+            tx.execute_batch(SCHEMA_V2)?;
+            tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+            Ok(())
+        })?;
+    } else {
+        require_v2(version)?;
+    }
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+    )?;
+    Ok(conn)
+}
+
+fn open_v2(state_dir: &Path, flags: OpenFlags) -> Result<Connection, VlvError> {
+    let path = state_dir.join(DB_FILENAME);
+    if !path.try_exists()? {
+        return Err(VlvError::not_found(
+            format!(
+                "state database {} does not exist; choose an existing --state or run vlv init",
+                path.display()
+            ),
+            json!({"path": path}),
+        ));
+    }
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    require_v2(user_version(&conn)?)?;
+    Ok(conn)
+}
+
+pub fn open_db_existing(state_dir: &Path) -> Result<Connection, VlvError> {
+    let conn = open_v2(state_dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    Ok(conn)
+}
+
+pub fn open_db_readonly(state_dir: &Path) -> Result<Connection, VlvError> {
+    open_v2(state_dir, OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
 
 pub fn now_epoch_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -112,51 +222,6 @@ pub fn now_rfc3339() -> String {
     let fraction = millis.rem_euclid(1000);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{fraction:03}Z")
 }
-
-pub fn open_db_for_init(state_dir: &Path) -> Result<Connection, VlvError> {
-    std::fs::create_dir_all(state_dir)?;
-    configure(Connection::open(state_dir.join(DB_FILENAME))?)
-}
-
-pub fn open_db_existing(state_dir: &Path) -> Result<Connection, VlvError> {
-    let path = state_dir.join(DB_FILENAME);
-    if !path.try_exists()? {
-        return Err(VlvError::not_found(format!(
-            "state database {} does not exist",
-            path.display()
-        )));
-    }
-    configure(Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )?)
-}
-
-fn configure(mut conn: Connection) -> Result<Connection, VlvError> {
-    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-    let version = supported_schema_version(&conn)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
-    )?;
-    if version < CURRENT_SCHEMA_VERSION {
-        with_write_tx(&mut conn, migrate_in_tx)?;
-    }
-    Ok(conn)
-}
-
-fn supported_schema_version(conn: &Connection) -> Result<u32, VlvError> {
-    let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > CURRENT_SCHEMA_VERSION {
-        return Err(VlvError::rule_rejected(
-            "UNSUPPORTED_SCHEMA_VERSION",
-            format!(
-                "database schema {version} is newer than supported schema {CURRENT_SCHEMA_VERSION}"
-            ),
-        ));
-    }
-    Ok(version)
-}
-
 pub fn with_write_tx<T, F>(conn: &mut Connection, f: F) -> Result<T, VlvError>
 where
     F: FnOnce(&Transaction<'_>) -> Result<T, VlvError>,
@@ -166,26 +231,6 @@ where
     tx.commit()?;
     Ok(value)
 }
-
-pub fn migrate_in_tx(tx: &Transaction<'_>) -> Result<(), VlvError> {
-    if supported_schema_version(tx)? < CURRENT_SCHEMA_VERSION {
-        tx.execute_batch(SCHEMA_V1)?;
-        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
-    }
-    Ok(())
-}
-
-pub fn next_id(tx: &Transaction<'_>, kind: &str, prefix: &str) -> Result<String, VlvError> {
-    let value: i64 = tx.query_row(
-        "INSERT INTO id_counters (kind, next_val) VALUES (?1, 2)
-         ON CONFLICT(kind) DO UPDATE SET next_val = next_val + 1
-         RETURNING next_val - 1",
-        [kind],
-        |row| row.get(0),
-    )?;
-    Ok(format!("{prefix}{value}"))
-}
-
 fn parse_column<T, E: Error + Send + Sync + 'static>(
     row: &Row<'_>,
     name: &str,
@@ -203,257 +248,6 @@ fn parse_column<T, E: Error + Send + Sync + 'static>(
 pub fn json_column<T: DeserializeOwned>(row: &Row<'_>, name: &str) -> rusqlite::Result<T> {
     parse_column(row, name, |text| serde_json::from_str(text))
 }
-
-pub fn get_run(conn: &Connection, run_id: &str) -> Result<RunRecord, VlvError> {
-    conn.query_row("SELECT * FROM runs WHERE id = ?1", [run_id], |row| {
-        Ok(RunRecord {
-            id: row.get("id")?,
-            root_node_id: row.get("root_node_id")?,
-            workspace: PathBuf::from(row.get::<_, String>("workspace")?),
-            notify_cmd: row.get("notify_cmd")?,
-            roles: json_column(row, "roles_json")?,
-            created_at: row.get("created_at")?,
-            updated_at: row.get("updated_at")?,
-        })
-    })
-    .optional()?
-    .ok_or_else(|| VlvError::not_found(format!("run {run_id} does not exist")))
-}
-
-pub fn get_node(conn: &Connection, node_id: &str) -> Result<NodeRecord, VlvError> {
-    conn.query_row(
-        "SELECT * FROM nodes WHERE id = ?1",
-        [node_id],
-        node_from_row,
-    )
-    .optional()?
-    .ok_or_else(|| VlvError::not_found(format!("node {node_id} does not exist")))
-}
-
-pub fn node_from_row(row: &Row<'_>) -> rusqlite::Result<NodeRecord> {
-    use rusqlite::types::ValueRef;
-    let last_report = match row.get_ref("last_report_json")? {
-        ValueRef::Null => None,
-        _ => Some(json_column(row, "last_report_json")?),
-    };
-    Ok(NodeRecord {
-        id: row.get("id")?,
-        run_id: row.get("run_id")?,
-        parent_id: row.get("parent_id")?,
-        depth: row.get("depth")?,
-        kind: parse_column(row, "kind", FromStr::from_str)?,
-        role: row.get("role")?,
-        actual_model: row.get("actual_model")?,
-        status: parse_column(row, "status", FromStr::from_str)?,
-        gather: parse_column(row, "gather", FromStr::from_str)?,
-        round_loop: row.get("round_loop")?,
-        round_index: row.get("round_index")?,
-        idempotency_key: row.get("idempotency_key")?,
-        spawn_fingerprint: row.get("spawn_fingerprint")?,
-        contract: json_column(row, "contract_json")?,
-        contract_version: row.get("contract_version")?,
-        handle: row.get("handle")?,
-        workspace: PathBuf::from(row.get::<_, String>("workspace")?),
-        claimed_at: row.get("claimed_at")?,
-        picked: row.get("picked")?,
-        last_report,
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
-    })
-}
-
-pub fn is_ancestor(
-    conn: &Connection,
-    potential_ancestor: &str,
-    node_id: &str,
-) -> Result<bool, VlvError> {
-    Ok(conn.query_row(
-        "WITH RECURSIVE ancestors(id) AS (
-            SELECT parent_id FROM nodes WHERE id = ?1
-            UNION ALL SELECT nodes.parent_id FROM nodes JOIN ancestors USING (id)
-         ) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?2)",
-        [node_id, potential_ancestor],
-        |row| row.get(0),
-    )?)
-}
-
-pub fn nearest_ancestor_thread(
-    conn: &Connection,
-    node_id: &str,
-) -> Result<Option<String>, VlvError> {
-    Ok(conn.query_row(
-        "WITH RECURSIVE ancestors(id, parent_id, kind, depth) AS (
-            SELECT p.id, p.parent_id, p.kind, p.depth FROM nodes n JOIN nodes p ON p.id = n.parent_id WHERE n.id = ?1
-            UNION ALL SELECT p.id, p.parent_id, p.kind, p.depth FROM ancestors a JOIN nodes p ON p.id = a.parent_id
-         ) SELECT id FROM ancestors WHERE kind = 'thread' ORDER BY depth DESC LIMIT 1",
-        [node_id], |row| row.get(0),
-    ).optional()?)
-}
-
-pub use nearest_ancestor_thread as dispatch_owner_thread;
-
-pub(crate) const SUBTREE_CTE: &str = "WITH RECURSIVE subtree(id) AS (
-    SELECT id FROM nodes WHERE id = ?1
-    UNION ALL SELECT n.id FROM nodes n JOIN subtree s ON n.parent_id = s.id
-)";
-
-pub(crate) fn query<T>(
-    db: &Connection,
-    sql: &str,
-    params: impl Params,
-    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
-) -> Result<Vec<T>, VlvError> {
-    let mut stmt = db.prepare(sql)?;
-    let rows = stmt.query_map(params, map)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-pub fn subtree_node_ids(conn: &Connection, root_id: &str) -> Result<Vec<String>, VlvError> {
-    let sql = format!("{SUBTREE_CTE} SELECT id FROM subtree ORDER BY id");
-    query(conn, &sql, [root_id], |row| row.get(0))
-}
-
-pub fn open_asks_in_subtree(conn: &Connection, root_id: &str) -> Result<Vec<AskSummary>, VlvError> {
-    let sql = format!(
-        "{SUBTREE_CTE} SELECT * FROM asks WHERE status = 'open'
-                       AND node_id IN (SELECT id FROM subtree) ORDER BY created_at, id"
-    );
-    query(conn, &sql, [root_id], ask_from_row)
-}
-
-fn mark_overdue_leases(
-    tx: &Transaction<'_>,
-    sql: &str,
-    params: impl Params,
-    now: &str,
-) -> Result<usize, VlvError> {
-    let leases: Vec<(String, String, String, String)> = query(tx, sql, params, |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-    })?;
-    let mut update = tx.prepare("UPDATE leases SET status = 'needs_verify' WHERE id = ?1")?;
-    for (id, run, resource, holder) in &leases {
-        update.execute([id])?;
-        let kind = "lease_needs_verify";
-        let data = json!({"lease_id": id, "resource": resource, "holder_node_id": holder});
-        append_event(tx, run, Some(holder), kind, None, &data, now)?;
-    }
-    Ok(leases.len())
-}
-
-pub fn expire_overdue_leases(
-    tx: &Transaction<'_>,
-    run_id: &str,
-    resource: Option<&str>,
-    now_ms: i64,
-    now: &str,
-) -> Result<usize, VlvError> {
-    let sql = "SELECT id, run_id, resource, holder_node_id FROM leases
-               WHERE run_id = ?1 AND (?2 IS NULL OR resource = ?2)
-                 AND status = 'active' AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?3 ORDER BY id";
-    mark_overdue_leases(tx, sql, params![run_id, resource, now_ms], now)
-}
-
-pub fn clean_expired_waiters(tx: &Transaction<'_>, now_ms: i64) -> Result<usize, VlvError> {
-    Ok(tx.execute("DELETE FROM waiters WHERE expires_at_ms <= ?1", [now_ms])?)
-}
-
-pub fn has_expired_waiters(conn: &Connection, now_ms: i64) -> Result<bool, VlvError> {
-    let sql = "SELECT EXISTS(SELECT 1 FROM waiters WHERE expires_at_ms <= ?1)";
-    Ok(conn.query_row(sql, [now_ms], |row| row.get(0))?)
-}
-
-pub fn has_overdue_active_leases(
-    conn: &Connection,
-    run_id: &str,
-    now_ms: i64,
-) -> Result<bool, VlvError> {
-    let sql = "SELECT EXISTS(SELECT 1 FROM leases WHERE run_id = ?1 AND status = 'active' AND expires_at_ms <= ?2)";
-    Ok(conn.query_row(sql, params![run_id, now_ms], |row| row.get(0))?)
-}
-
-pub fn set_node_status(
-    tx: &Transaction<'_>,
-    node_id: &str,
-    new_status: NodeStatus,
-    now: &str,
-) -> Result<(), VlvError> {
-    set_node_status_at(tx, node_id, new_status, now, now_epoch_ms())
-}
-
-pub fn set_node_status_at(
-    tx: &Transaction<'_>,
-    node_id: &str,
-    new_status: NodeStatus,
-    now: &str,
-    now_ms: i64,
-) -> Result<(), VlvError> {
-    tx.execute(
-        "UPDATE nodes SET status = ?1, updated_at = ?2 WHERE id = ?3",
-        params![new_status.as_str(), now, node_id],
-    )?;
-    if new_status.is_terminal() || matches!(new_status, NodeStatus::Failed | NodeStatus::Blocked) {
-        let sql = "SELECT id, run_id, resource, holder_node_id FROM leases
-                   WHERE holder_node_id = ?1 AND status = 'active'
-                     AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2 ORDER BY id";
-        mark_overdue_leases(tx, sql, params![node_id, now_ms], now)?;
-        tx.execute("UPDATE leases SET status = 'released', released_at = ?1
-                    WHERE holder_node_id = ?2 AND status = 'active' AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
-            params![now, node_id, now_ms])?;
-    }
-    Ok(())
-}
-
-#[derive(Debug, Serialize)]
-pub struct NodeBlockers {
-    pub unsatisfied_deps: Vec<(String, NodeStatus)>,
-    pub open_blocking_asks: Vec<AskSummary>,
-}
-
-impl NodeBlockers {
-    pub fn is_empty(&self) -> bool {
-        self.unsatisfied_deps.is_empty() && self.open_blocking_asks.is_empty()
-    }
-}
-
-pub fn check_node_blockers(conn: &Connection, node_id: &str) -> Result<NodeBlockers, VlvError> {
-    let deps = "SELECT n.id, n.status FROM node_deps d JOIN nodes n ON n.id = d.dep_node_id
-                WHERE d.node_id = ?1 AND n.status <> 'done' ORDER BY n.id";
-    let asks = "SELECT * FROM asks WHERE node_id = ?1 AND status = 'open' AND blocking = 1 ORDER BY created_at, id";
-    Ok(NodeBlockers {
-        unsatisfied_deps: query(conn, deps, [node_id], |row| {
-            Ok((row.get(0)?, parse_column(row, "status", FromStr::from_str)?))
-        })?,
-        open_blocking_asks: query(conn, asks, [node_id], ask_from_row)?,
-    })
-}
-
-pub fn ask_from_row(row: &Row<'_>) -> rusqlite::Result<AskSummary> {
-    Ok(AskSummary {
-        id: row.get("id")?,
-        node_id: row.get("node_id")?,
-        question: row.get("question")?,
-        options: json_column(row, "options_json")?,
-        context_refs: json_column(row, "context_refs_json")?,
-        blocking: row.get("blocking")?,
-        created_at: row.get("created_at")?,
-    })
-}
-
-pub fn list_active_children(
-    conn: &Connection,
-    parent_id: &str,
-    exclude_node_id: Option<&str>,
-) -> Result<Vec<NodeRecord>, VlvError> {
-    let sql = "SELECT * FROM nodes WHERE parent_id = ?1 AND status NOT IN ('done', 'cancelled')
-               AND (?2 IS NULL OR id <> ?2) ORDER BY id";
-    query(
-        conn,
-        sql,
-        params![parent_id, exclude_node_id],
-        node_from_row,
-    )
-}
-
 pub fn append_event(
     tx: &Transaction<'_>,
     run_id: &str,
@@ -478,79 +272,966 @@ pub fn append_event(
     )?)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+pub fn next_id(tx: &Transaction<'_>, prefix: &str) -> Result<String, VlvError> {
+    let value: i64 = tx.query_row(
+        "INSERT INTO id_counters (prefix, next_val) VALUES (?1, 2)
+         ON CONFLICT(prefix) DO UPDATE SET next_val = next_val + 1
+         RETURNING next_val - 1",
+        [prefix],
+        |row| row.get(0),
+    )?;
+    Ok(format!("{prefix}{value}"))
+}
 
-    pub(crate) fn seed_node(conn: &Connection) {
-        conn.execute_batch(SCHEMA_V1).unwrap();
+fn optional_json_column<T: DeserializeOwned>(
+    row: &Row<'_>,
+    name: &str,
+) -> rusqlite::Result<Option<T>> {
+    let index = row.as_ref().column_index(name)?;
+    row.get::<_, Option<String>>(index)?
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
+            })
+        })
+        .transpose()
+}
+
+pub(crate) fn query<T>(
+    db: &Connection,
+    sql: &str,
+    params: impl Params,
+    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, VlvError> {
+    let mut stmt = db.prepare(sql)?;
+    let rows = stmt.query_map(params, map)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn missing_id(kind: &str, id: &str) -> VlvError {
+    VlvError::not_found(
+        format!("{kind} {id} does not exist; use vlv tree or vlv show to find the correct ID"),
+        json!({"entity": kind, "id": id}),
+    )
+}
+
+fn run_from_row(row: &Row<'_>) -> rusqlite::Result<RunRecord> {
+    Ok(RunRecord {
+        id: row.get("id")?,
+        root_node_id: row.get("root_node_id")?,
+        workspace: PathBuf::from(row.get::<_, String>("workspace")?),
+        max_depth: row.get("max_depth")?,
+        notify_cmd: row.get("notify_cmd")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+pub fn get_run(conn: &Connection, id: &str) -> Result<RunRecord, VlvError> {
+    conn.query_row("SELECT * FROM runs WHERE id = ?1", [id], run_from_row)
+        .optional()?
+        .ok_or_else(|| missing_id("run", id))
+}
+
+#[derive(Serialize)]
+pub(crate) struct CandidateRoot {
+    pub run_id: String,
+    pub root_node_id: String,
+    pub workspace: PathBuf,
+    pub status: NodeStatus,
+}
+
+pub(crate) fn list_run_roots(
+    conn: &Connection,
+    include_terminal: bool,
+    run_id: Option<&str>,
+) -> Result<Vec<CandidateRoot>, VlvError> {
+    query(
+        conn,
+        "SELECT r.id, r.root_node_id, r.workspace, n.status
+         FROM runs r JOIN nodes n ON n.id = r.root_node_id
+         WHERE (?1 OR n.status NOT IN ('done','cancelled')) AND (?2 IS NULL OR r.id = ?2)
+         ORDER BY r.rowid",
+        params![include_terminal, run_id],
+        |row| {
+            Ok(CandidateRoot {
+                run_id: row.get("id")?,
+                root_node_id: row.get("root_node_id")?,
+                workspace: PathBuf::from(row.get::<_, String>("workspace")?),
+                status: parse_column(row, "status", str::parse)?,
+            })
+        },
+    )
+}
+
+pub(crate) fn node_from_row(row: &Row<'_>) -> rusqlite::Result<NodeRecord> {
+    Ok(NodeRecord {
+        id: row.get("id")?,
+        run_id: row.get("run_id")?,
+        parent_id: row.get("parent_id")?,
+        depth: row.get("depth")?,
+        status: parse_column(row, "status", str::parse)?,
+        attempt: row.get("attempt")?,
+        retry_count: row.get("retry_count")?,
+        contract_version: row.get("contract_version")?,
+        contract: json_column(row, "contract_json")?,
+        spawn_fingerprint: row.get("spawn_fingerprint")?,
+        last_report: optional_json_column(row, "last_report_json")?,
+        last_report_attempt: row.get("last_report_attempt")?,
+        claimed_at: row.get("claimed_at")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+pub fn get_node(conn: &Connection, id: &str) -> Result<NodeRecord, VlvError> {
+    conn.query_row("SELECT * FROM nodes WHERE id = ?1", [id], node_from_row)
+        .optional()?
+        .ok_or_else(|| missing_id("node", id))
+}
+
+pub(crate) fn find_keyed_child(
+    conn: &Connection,
+    parent: &str,
+    key: &str,
+) -> Result<Option<NodeRecord>, VlvError> {
+    Ok(conn.query_row(
+        "SELECT * FROM nodes WHERE parent_id = ?1 AND idempotency_key = ?2 AND status <> 'cancelled'",
+        params![parent, key],
+        node_from_row,
+    ).optional()?)
+}
+
+const ANCESTORS_CTE: &str = "WITH RECURSIVE ancestors(id, parent_id) AS (
+    SELECT id, parent_id FROM nodes WHERE id = ?1
+    UNION ALL SELECT n.id, n.parent_id FROM nodes n JOIN ancestors a ON a.parent_id = n.id
+)";
+
+pub(crate) const SUBTREE_CTE: &str = "WITH RECURSIVE subtree(id) AS (
+    SELECT id FROM nodes WHERE id = ?1
+    UNION ALL SELECT n.id FROM nodes n JOIN subtree s ON n.parent_id = s.id
+)";
+
+pub(crate) fn ancestors_including_self(
+    conn: &Connection,
+    id: &str,
+) -> Result<Vec<NodeRecord>, VlvError> {
+    query(conn,
+        &format!("{ANCESTORS_CTE} SELECT n.* FROM ancestors a JOIN nodes n ON n.id = a.id ORDER BY n.depth"),
+        [id],
+        node_from_row,
+    )
+}
+
+pub(crate) fn is_ancestor(conn: &Connection, ancestor: &str, node: &str) -> Result<bool, VlvError> {
+    Ok(conn.query_row(
+        &format!(
+            "{ANCESTORS_CTE} SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?2 AND id <> ?1)"
+        ),
+        params![node, ancestor],
+        |row| row.get(0),
+    )?)
+}
+
+#[derive(Serialize)]
+pub(crate) struct Dependency {
+    pub node_id: String,
+    pub status: NodeStatus,
+    goal: String,
+}
+
+pub(crate) fn dependencies(conn: &Connection, id: &str) -> Result<Vec<Dependency>, VlvError> {
+    query(
+        conn,
+        "SELECT n.id, n.status, json_extract(n.contract_json, '$.goal') AS goal
+         FROM node_deps d JOIN nodes n ON n.id = d.depends_on_node_id
+         WHERE d.node_id = ?1 ORDER BY n.rowid",
+        [id],
+        |row| {
+            Ok(Dependency {
+                node_id: row.get("id")?,
+                status: parse_column(row, "status", str::parse)?,
+                goal: row.get("goal")?,
+            })
+        },
+    )
+}
+
+#[derive(Serialize)]
+pub(crate) struct ChildSummary {
+    node_id: String,
+    goal: String,
+    status: NodeStatus,
+    attempt: u64,
+    contract_version: u64,
+    last_report: Option<crate::model::ReportPayload>,
+    last_report_attempt: Option<u64>,
+}
+
+pub(crate) fn direct_children(conn: &Connection, id: &str) -> Result<Vec<ChildSummary>, VlvError> {
+    query(
+        conn,
+        "SELECT id, json_extract(contract_json, '$.goal') AS goal, status, attempt,
+                contract_version, last_report_json, last_report_attempt
+         FROM nodes WHERE parent_id = ?1 ORDER BY rowid",
+        [id],
+        |row| {
+            Ok(ChildSummary {
+                node_id: row.get("id")?,
+                goal: row.get("goal")?,
+                status: parse_column(row, "status", str::parse)?,
+                attempt: row.get("attempt")?,
+                contract_version: row.get("contract_version")?,
+                last_report: optional_json_column(row, "last_report_json")?,
+                last_report_attempt: row.get("last_report_attempt")?,
+            })
+        },
+    )
+}
+
+pub(crate) fn ask_from_row(row: &Row<'_>) -> rusqlite::Result<AskRecord> {
+    Ok(AskRecord {
+        id: row.get("id")?,
+        run_id: row.get("run_id")?,
+        node_id: row.get("node_id")?,
+        attempt: row.get("attempt")?,
+        status: parse_column(row, "status", str::parse)?,
+        question: row.get("question")?,
+        options: json_column(row, "options_json")?,
+        context_refs: json_column(row, "context_refs_json")?,
+        answer_text: row.get("answer_text")?,
+        selected_option: row.get("selected_option")?,
+        artifact_refs: json_column(row, "artifact_refs_json")?,
+        rationale: row.get("rationale")?,
+        created_at: row.get("created_at")?,
+        answered_at: row.get("answered_at")?,
+    })
+}
+
+pub(crate) fn get_ask(conn: &Connection, id: &str) -> Result<AskRecord, VlvError> {
+    conn.query_row("SELECT * FROM asks WHERE id = ?1", [id], ask_from_row)
+        .optional()?
+        .ok_or_else(|| missing_id("ask", id))
+}
+
+pub(crate) fn own_asks(
+    conn: &Connection,
+    id: &str,
+    answered_only: bool,
+) -> Result<Vec<AskRecord>, VlvError> {
+    query(
+        conn,
+        "SELECT * FROM asks WHERE node_id = ?1 AND (NOT ?2 OR status = 'answered') ORDER BY rowid",
+        params![id, answered_only],
+        ask_from_row,
+    )
+}
+
+pub(crate) fn own_open_asks(conn: &Connection, id: &str) -> Result<Vec<String>, VlvError> {
+    query(
+        conn,
+        "SELECT id FROM asks WHERE node_id = ?1 AND status = 'open' ORDER BY rowid",
+        [id],
+        |row| row.get(0),
+    )
+}
+
+fn note_from_row(row: &Row<'_>) -> rusqlite::Result<NoteRecord> {
+    Ok(NoteRecord {
+        id: row.get("id")?,
+        run_id: row.get("run_id")?,
+        node_id: row.get("node_id")?,
+        author_node_id: row.get("author_node_id")?,
+        scope: parse_column(row, "scope", str::parse)?,
+        topic: row.get("topic")?,
+        content: row.get("content")?,
+        supersedes_note_id: row.get("supersedes_note_id")?,
+        created_at: row.get("created_at")?,
+        superseded: row.get("superseded")?,
+    })
+}
+
+const NOTE_SUPERSEDED_SQL: &str = "EXISTS(SELECT 1 FROM notes s WHERE s.supersedes_note_id = n.id)";
+
+pub(crate) fn get_note(conn: &Connection, id: &str) -> Result<NoteRecord, VlvError> {
+    conn.query_row(
+        &format!("SELECT n.*, {NOTE_SUPERSEDED_SQL} AS superseded FROM notes n WHERE id = ?1"),
+        [id],
+        note_from_row,
+    )
+    .optional()?
+    .ok_or_else(|| missing_id("note", id))
+}
+
+pub(crate) struct NotesPage {
+    pub notes: Vec<NoteRecord>,
+    pub omitted: usize,
+}
+
+pub(crate) fn applicable_notes_for_node(
+    conn: &Connection,
+    node: &NodeRecord,
+    scope: Option<NoteScope>,
+    topic: Option<&str>,
+    include_superseded: bool,
+    limit: usize,
+) -> Result<NotesPage, VlvError> {
+    list_notes(
+        conn,
+        Some(&node.id),
+        Some(&node.run_id),
+        scope,
+        topic,
+        include_superseded,
+        limit,
+    )
+}
+
+pub(crate) fn list_notes(
+    conn: &Connection,
+    node_id: Option<&str>,
+    run_id: Option<&str>,
+    scope: Option<NoteScope>,
+    topic: Option<&str>,
+    include_superseded: bool,
+    limit: usize,
+) -> Result<NotesPage, VlvError> {
+    let mut stmt = conn.prepare(&format!(
+        "{ANCESTORS_CTE}, candidates AS (
+            SELECT n.*, n.rowid AS position, {NOTE_SUPERSEDED_SQL} AS superseded
+            FROM notes n
+            WHERE (?2 IS NULL OR n.run_id = ?2)
+              AND (?1 IS NULL OR n.scope = 'run' OR (n.scope = 'subtree' AND n.node_id IN (SELECT id FROM ancestors)))
+              AND (?3 IS NULL OR n.scope = ?3) AND (?4 IS NULL OR n.topic = ?4)
+         )
+         SELECT * FROM candidates WHERE (?5 OR NOT superseded) ORDER BY position DESC"
+    ))?;
+    let mut rows = stmt.query(params![
+        node_id,
+        run_id,
+        scope.map(NoteScope::as_str),
+        topic,
+        include_superseded
+    ])?;
+    let mut page = NotesPage {
+        notes: Vec::new(),
+        omitted: 0,
+    };
+    while let Some(row) = rows.next()? {
+        if page.notes.len() < limit {
+            page.notes.push(note_from_row(row)?);
+        } else {
+            page.omitted += 1;
+        }
+    }
+    Ok(page)
+}
+
+#[derive(Default)]
+pub(crate) struct SubtreeCompletionFacts {
+    pub open_ask_ids: Vec<String>,
+    pub non_terminal_descendants: Vec<String>,
+    pub pending_or_active_descendants: Vec<String>,
+}
+
+pub(crate) fn subtree_completion_facts(
+    conn: &Connection,
+    id: &str,
+) -> Result<SubtreeCompletionFacts, VlvError> {
+    let rows = query(
+        conn,
+        &format!(
+            "{SUBTREE_CTE}
+         SELECT n.id, n.status FROM subtree s JOIN nodes n ON n.id = s.id
+         WHERE n.id <> ?1 AND n.status NOT IN ('done','cancelled') ORDER BY n.id"
+        ),
+        [id],
+        |row| {
+            Ok((
+                row.get::<_, String>("id")?,
+                parse_column(row, "status", str::parse::<NodeStatus>)?,
+            ))
+        },
+    )?;
+    let mut facts = SubtreeCompletionFacts {
+        open_ask_ids: query(
+            conn,
+            &format!(
+                "{SUBTREE_CTE} SELECT a.id FROM subtree s JOIN asks a ON a.node_id = s.id
+                       WHERE a.status = 'open' ORDER BY a.rowid"
+            ),
+            [id],
+            |row| row.get(0),
+        )?,
+        ..SubtreeCompletionFacts::default()
+    };
+    for (id, status) in rows {
+        if matches!(status, NodeStatus::Pending | NodeStatus::Active) {
+            facts.pending_or_active_descendants.push(id.clone());
+        }
+        facts.non_terminal_descendants.push(id);
+    }
+    Ok(facts)
+}
+
+pub(crate) fn affected_dependents_of_cancelled(
+    conn: &Connection,
+    run_id: &str,
+    newly_cancelled_ids: &[String],
+    excluded_ids: &[String],
+) -> Result<Vec<String>, VlvError> {
+    query(
+        conn,
+        "SELECT DISTINCT n.id FROM json_each(?2) changed
+         JOIN node_deps d ON d.depends_on_node_id = changed.value
+         JOIN nodes n ON n.id = d.node_id
+         WHERE n.run_id = ?1 AND n.status NOT IN ('done','cancelled')
+           AND n.id NOT IN (SELECT value FROM json_each(?2) UNION SELECT value FROM json_each(?3))
+         ORDER BY n.id",
+        params![
+            run_id,
+            json!(newly_cancelled_ids).to_string(),
+            json!(excluded_ids).to_string()
+        ],
+        |row| row.get(0),
+    )
+}
+
+const MIXED_CYCLE_EDGES_SQL: &str = "
+edges(from_id, from_phase, to_id, to_phase) AS (
+    SELECT n.id, 'done', n.id, 'start' FROM nodes n
+    WHERE n.run_id = ?1 AND (n.status IN ('pending','failed') OR n.id = ?2)
+    UNION
+    SELECT n.id, 'start', d.depends_on_node_id, 'done'
+    FROM node_deps d JOIN nodes n ON n.id = d.node_id
+    JOIN nodes dep ON dep.id = d.depends_on_node_id AND dep.run_id = n.run_id
+    WHERE n.run_id = ?1 AND n.status NOT IN ('done','cancelled')
+    UNION
+    SELECT c.id, 'start', p.id, 'start'
+    FROM nodes c JOIN nodes p ON p.id = c.parent_id AND p.run_id = c.run_id
+    WHERE c.run_id = ?1 AND p.status IN ('pending','failed') AND c.status NOT IN ('done','cancelled')
+    UNION
+    SELECT p.id, 'done', c.id, 'done'
+    FROM nodes c JOIN nodes p ON p.id = c.parent_id AND p.run_id = c.run_id
+    WHERE c.run_id = ?1 AND (c.status IN ('pending','active') OR c.id = ?2)
+)";
+
+pub(crate) fn check_mixed_cycle(
+    conn: &Connection,
+    run_id: &str,
+    target: &str,
+) -> Result<(), VlvError> {
+    let cycle: bool = conn.query_row(
+        &format!(
+            "WITH RECURSIVE {MIXED_CYCLE_EDGES_SQL},
+            reach(origin_phase, cur_id, cur_phase) AS (
+                SELECT from_phase, to_id, to_phase FROM edges WHERE from_id = ?2
+                UNION
+                SELECT r.origin_phase, e.to_id, e.to_phase FROM reach r
+                JOIN edges e ON e.from_id = r.cur_id AND e.from_phase = r.cur_phase
+            )
+            SELECT EXISTS(SELECT 1 FROM reach WHERE cur_id = ?2 AND cur_phase = origin_phase)"
+        ),
+        params![run_id, target],
+        |row| row.get(0),
+    )?;
+    if !cycle {
+        return Ok(());
+    }
+
+    let edges = query(
+        conn,
+        &format!(
+            "WITH {MIXED_CYCLE_EDGES_SQL}
+            SELECT from_id, from_phase = 'done', to_id, to_phase = 'done'
+            FROM edges ORDER BY from_id, from_phase, to_id, to_phase"
+        ),
+        params![run_id, target],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        },
+    )?;
+    let mut graph = HashMap::<PhaseVertex<'_>, Vec<PhaseVertex<'_>>>::new();
+    for (from_id, from_done, to_id, to_done) in &edges {
+        graph
+            .entry((from_id, *from_done))
+            .or_default()
+            .push((to_id, *to_done));
+    }
+
+    let mut cycle_nodes = [false, true]
+        .into_iter()
+        .filter_map(|done| shortest_cycle(&graph, (target, done)))
+        .min_by_key(Vec::len)
+        .expect("a cycle detected in SQL must exist in the same edge set");
+    cycle_nodes.dedup();
+    Err(VlvError::rule_rejected(
+        "DEPENDENCY_CYCLE",
+        format!(
+            "task and dependency waits form a cycle ({}); remove a dependency in that cycle",
+            cycle_nodes.join(" -> ")
+        ),
+        json!({"cycle_nodes": cycle_nodes}),
+    ))
+}
+
+type PhaseVertex<'a> = (&'a str, bool);
+
+fn shortest_cycle<'a>(
+    graph: &HashMap<PhaseVertex<'a>, Vec<PhaseVertex<'a>>>,
+    start: PhaseVertex<'a>,
+) -> Option<Vec<&'a str>> {
+    let mut predecessors = HashMap::from([(start, start)]);
+    let mut queue = VecDeque::from([start]);
+    while let Some(current) = queue.pop_front() {
+        for &next in graph.get(&current).into_iter().flatten() {
+            if next == start {
+                let mut path = vec![start.0];
+                let mut vertex = current;
+                while vertex != start {
+                    path.push(vertex.0);
+                    vertex = predecessors[&vertex];
+                }
+                path.push(start.0);
+                path.reverse();
+                return Some(path);
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = predecessors.entry(next) {
+                entry.insert(current);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) struct ScheduleNode {
+    pub id: String,
+    parent_id: Option<String>,
+    pub goal: String,
+    pub status: NodeStatus,
+    pub attempt: u64,
+    pub contract_version: u64,
+    pub open_ask_ids: Vec<String>,
+    pub unsatisfied_deps: Vec<String>,
+    pub has_cancelled_dep: bool,
+    pub children: Vec<String>,
+    pub subtree_open_asks: usize,
+    pub just_unblocked: bool,
+    pub needs_attention: bool,
+    has_non_terminal_descendants: bool,
+}
+
+impl ScheduleNode {
+    pub fn own_blockers_empty(&self) -> bool {
+        self.open_ask_ids.is_empty() && self.unsatisfied_deps.is_empty()
+    }
+
+    pub fn ready_to_start(&self) -> bool {
+        self.status == NodeStatus::Pending && self.own_blockers_empty()
+    }
+
+    pub fn broken_dep(&self) -> bool {
+        self.status == NodeStatus::Pending && self.has_cancelled_dep
+    }
+
+    pub fn can_report_done(&self) -> bool {
+        self.status == NodeStatus::Active
+            && self.subtree_open_asks == 0
+            && !self.has_non_terminal_descendants
+    }
+}
+
+pub(crate) fn evaluate_subtree_schedule(
+    conn: &Connection,
+    root_id: &str,
+) -> Result<HashMap<String, ScheduleNode>, VlvError> {
+    let rows = query(
+        conn,
+        &format!(
+            "{SUBTREE_CTE}
+        SELECT n.id, n.parent_id, n.status, n.attempt, n.contract_version,
+               json_extract(n.contract_json, '$.goal') AS goal,
+               (SELECT json_group_array(a.id ORDER BY a.rowid) FROM asks a
+                WHERE a.node_id = n.id AND a.status = 'open') AS open_ask_ids,
+               EXISTS(SELECT 1 FROM asks a WHERE a.node_id = n.id AND a.attempt = n.attempt
+                      AND a.status = 'answered') AS answered_this_attempt,
+               (SELECT json_group_array(d.depends_on_node_id ORDER BY d.depends_on_node_id)
+                FROM node_deps d JOIN nodes dep ON dep.id = d.depends_on_node_id
+                WHERE d.node_id = n.id AND dep.status <> 'done') AS unsatisfied_deps,
+               EXISTS(SELECT 1 FROM node_deps d JOIN nodes dep ON dep.id = d.depends_on_node_id
+                      WHERE d.node_id = n.id AND dep.status = 'cancelled') AS has_cancelled_dep
+        FROM subtree s JOIN nodes n ON n.id = s.id ORDER BY n.depth DESC, n.rowid"
+        ),
+        [root_id],
+        |r| {
+            let mut node = ScheduleNode {
+                id: r.get("id")?,
+                parent_id: r.get("parent_id")?,
+                goal: r.get("goal")?,
+                status: parse_column(r, "status", str::parse)?,
+                attempt: r.get("attempt")?,
+                contract_version: r.get("contract_version")?,
+                open_ask_ids: json_column(r, "open_ask_ids")?,
+                unsatisfied_deps: json_column(r, "unsatisfied_deps")?,
+                has_cancelled_dep: r.get("has_cancelled_dep")?,
+                children: Vec::new(),
+                subtree_open_asks: 0,
+                just_unblocked: false,
+                needs_attention: false,
+                has_non_terminal_descendants: false,
+            };
+            node.just_unblocked = node.status == NodeStatus::Active
+                && node.own_blockers_empty()
+                && r.get::<_, bool>("answered_this_attempt")?;
+            Ok(node)
+        },
+    )?;
+    let mut schedule = HashMap::<String, ScheduleNode>::new();
+    let mut children = HashMap::<String, Vec<String>>::new();
+    for mut node in rows {
+        node.children = children.remove(&node.id).unwrap_or_default();
+        let descendants = node.children.iter().map(|id| &schedule[id]);
+        node.subtree_open_asks = node.open_ask_ids.len()
+            + descendants
+                .clone()
+                .map(|child| child.subtree_open_asks)
+                .sum::<usize>();
+        node.has_non_terminal_descendants = descendants
+            .clone()
+            .any(|child| !child.status.is_terminal() || child.has_non_terminal_descendants);
+        node.needs_attention = descendants.clone().any(|child| {
+            child.ready_to_start()
+                || child.status == NodeStatus::Failed
+                || child.broken_dep()
+                || (child.status == NodeStatus::Active
+                    && (child.just_unblocked || child.needs_attention))
+        }) || (!node.children.is_empty()
+            && descendants.clone().all(|child| child.status.is_terminal()));
+        if node.id != root_id {
+            let parent_id = node
+                .parent_id
+                .as_ref()
+                .expect("a strict descendant must have a parent");
+            children
+                .entry(parent_id.clone())
+                .or_default()
+                .push(node.id.clone());
+        }
+        schedule.insert(node.id.clone(), node);
+    }
+    Ok(schedule)
+}
+
+pub(crate) fn update_node_status(
+    conn: &Connection,
+    id: &str,
+    status: NodeStatus,
+    now: &str,
+) -> Result<(), VlvError> {
+    conn.execute(
+        "UPDATE nodes SET status = ?1, updated_at = ?2 WHERE id = ?3",
+        params![status.as_str(), now, id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn cancel_open_asks(
+    conn: &Connection,
+    open_ask_ids: &[String],
+    now: &str,
+) -> Result<(), VlvError> {
+    conn.execute(
+        "UPDATE asks SET status = 'cancelled', answered_at = ?1
+         WHERE id IN (SELECT value FROM json_each(?2))",
+        params![now, json!(open_ask_ids).to_string()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn init_creates_v2_and_rejects_nonempty_unversioned_db() {
+        let dir = tempdir().unwrap();
+        let conn = open_db_for_init(dir.path()).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 2);
+        let tables = query(
+            &conn,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
+            [],
+            |row| row.get::<_, String>(0),
+        ).unwrap();
+        assert_eq!(
+            tables,
+            [
+                "asks",
+                "events",
+                "id_counters",
+                "node_deps",
+                "nodes",
+                "notes",
+                "runs"
+            ]
+        );
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal, "wal");
+        let read = open_db_readonly(dir.path()).unwrap();
+        assert!(read.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        assert!(open_db_existing(dir.path()).is_ok());
+
+        let dir = tempdir().unwrap();
+        let conn = Connection::open(dir.path().join(DB_FILENAME)).unwrap();
+        conn.execute_batch("CREATE TABLE sqliteX (id INTEGER)")
+            .unwrap();
+        drop(conn);
+        let error = open_db_for_init(dir.path()).unwrap_err();
+        assert_eq!(error.code(), "UNSUPPORTED_SCHEMA_VERSION");
+        assert_eq!(error.details().unwrap()["found_version"], 0);
+    }
+
+    #[test]
+    fn existing_database_admission_requires_version_two() {
+        let dir = tempdir().unwrap();
+        for open in [open_db_existing, open_db_readonly] {
+            assert_eq!(open(dir.path()).unwrap_err().exit_code(), 4);
+        }
+        let conn = Connection::open(dir.path().join(DB_FILENAME)).unwrap();
+        for version in [0, 1, -1, 3] {
+            conn.pragma_update(None, "user_version", version).unwrap();
+            for open in [open_db_existing, open_db_readonly] {
+                let error = open(dir.path()).unwrap_err();
+                assert_eq!(error.exit_code(), 3);
+                assert_eq!(error.code(), "UNSUPPORTED_SCHEMA_VERSION");
+                assert_eq!(
+                    error.details().unwrap(),
+                    &json!({"found_version": version, "supported_version": 2})
+                );
+            }
+            if version != 0 {
+                let error = open_db_for_init(dir.path()).unwrap_err();
+                assert_eq!(error.code(), "UNSUPPORTED_SCHEMA_VERSION");
+                assert_eq!(user_version(&conn).unwrap(), version);
+            }
+        }
+    }
+
+    fn graph() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V2).unwrap();
         conn.execute_batch(
-            "INSERT INTO runs (id, root_node_id, workspace, created_at, updated_at)
-             VALUES ('run1', 'n1', '/work', 'now', 'now');
-             INSERT INTO nodes (id, run_id, depth, kind, status, gather, spawn_fingerprint,
-                                contract_json, contract_version, workspace, created_at, updated_at)
-             VALUES ('n1', 'run1', 0, 'thread', 'running', 'all', '',
-                     '{\"goal\":\"test\",\"scope\":\"Auth components\",\"acceptance\":\"\"}',
-                     1, '/work', 'now', 'now');",
+            "INSERT INTO runs(id, root_node_id, workspace, created_at)
+             VALUES ('run1', 'r', '/work', 'now'), ('run2', 'other', '/other', 'now');",
+        )
+        .unwrap();
+        insert_node(&conn, "r", "run1", None, 0, "active");
+        insert_node(&conn, "other", "run2", None, 0, "active");
+        conn
+    }
+
+    fn insert_node(
+        conn: &Connection,
+        id: &str,
+        run: &str,
+        parent: Option<&str>,
+        depth: u32,
+        status: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO nodes(id, run_id, parent_id, depth, status, attempt,
+                               contract_json, spawn_fingerprint, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, '{\"goal\":\"test\"}', '', 'now', 'now')",
+            params![id, run, parent, depth, status],
         )
         .unwrap();
     }
 
     #[test]
-    fn locked_migration_preserves_newer_schema() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "user_version", 2).unwrap();
-        let error = with_write_tx(&mut conn, migrate_in_tx).unwrap_err();
-        assert_eq!(error.exit_code(), 3);
-        assert_eq!(error.code(), "UNSUPPORTED_SCHEMA_VERSION");
-        let version: u32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 2);
-    }
-
-    #[test]
-    fn leaving_execution_releases_active_leases() {
-        for status in [
-            NodeStatus::Cancelled,
-            NodeStatus::Failed,
-            NodeStatus::Blocked,
-        ] {
-            assert_lease_transition(status, false);
-        }
-    }
-
-    #[test]
-    fn leaving_execution_classifies_expired_leases_before_release() {
-        assert_lease_transition(NodeStatus::Done, false);
-        assert_lease_transition(NodeStatus::Done, true);
-    }
-
-    fn assert_lease_transition(status: NodeStatus, poll_first: bool) {
-        let mut conn = Connection::open_in_memory().unwrap();
-        seed_node(&conn);
+    fn mixed_cycle_preserves_phase_and_chooses_shortest_return() {
+        let conn = graph();
+        insert_node(&conn, "p", "run1", Some("r"), 1, "active");
+        insert_node(&conn, "c", "run1", Some("p"), 2, "pending");
+        insert_node(&conn, "x", "run1", Some("r"), 1, "pending");
         conn.execute_batch(
-            "INSERT INTO leases (id, run_id, resource, holder_node_id, status, acquired_at, expires_at_ms)
-             VALUES ('expired', 'run1', 'gpu', 'n1', 'active', 'before', 1),
-                    ('fresh', 'run1', 'gpu', 'n1', 'active', 'before', 2),
-                    ('no-ttl', 'run1', 'gpu', 'n1', 'active', 'before', NULL);",
-        ).unwrap();
-        if poll_first {
-            let expire = |tx: &Transaction<'_>| expire_overdue_leases(tx, "run1", None, 1, "now");
-            assert_eq!(with_write_tx(&mut conn, expire).unwrap(), 1);
-        }
-        let transition = |tx: &Transaction<'_>| set_node_status_at(tx, "n1", status, "now", 1);
-        with_write_tx(&mut conn, transition).unwrap();
-        let sql = "SELECT status, released_at FROM leases ORDER BY id";
-        let leases: Vec<(String, Option<String>)> =
-            query(&conn, sql, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        let released = ("released".into(), Some("now".into()));
-        let expired = ("needs_verify".into(), None);
-        assert_eq!(leases, [expired, released.clone(), released]);
-        let sql = "SELECT data_json FROM events WHERE node_id = 'n1' AND event_type = 'lease_needs_verify'";
-        let events: Vec<Value> = query(&conn, sql, [], |r| json_column(r, "data_json")).unwrap();
-        let event = json!({"lease_id": "expired", "resource": "gpu", "holder_node_id": "n1"});
-        assert_eq!(events, [event]);
-        assert_eq!(get_node(&conn, "n1").unwrap().status, status);
+            "INSERT INTO node_deps VALUES ('c', 'x');
+             INSERT INTO node_deps VALUES ('x', 'p');",
+        )
+        .unwrap();
+        let error = check_mixed_cycle(&conn, "run1", "c").unwrap_err();
+        assert_eq!(error.code(), "DEPENDENCY_CYCLE");
+        assert_eq!(
+            error.details().unwrap()["cycle_nodes"],
+            json!(["c", "x", "p", "c"])
+        );
+
+        conn.execute_batch("INSERT INTO node_deps VALUES ('c', 'p')")
+            .unwrap();
+        let error = check_mixed_cycle(&conn, "run1", "c").unwrap_err();
+        assert_eq!(
+            error.details().unwrap()["cycle_nodes"],
+            json!(["c", "p", "c"])
+        );
+
+        conn.execute_batch("UPDATE nodes SET status = 'cancelled' WHERE id = 'c'")
+            .unwrap();
+        check_mixed_cycle(&conn, "run1", "c").unwrap();
+    }
+
+    #[test]
+    fn mixed_cycle_checks_failed_start_and_completion_edges() {
+        let conn = graph();
+        insert_node(&conn, "p", "run1", Some("r"), 1, "failed");
+        insert_node(&conn, "c", "run1", Some("p"), 2, "failed");
+        insert_node(&conn, "x", "run1", Some("r"), 1, "pending");
+        check_mixed_cycle(&conn, "run1", "c").unwrap();
+
+        conn.execute_batch("INSERT INTO node_deps VALUES ('c', 'p')")
+            .unwrap();
+        assert_eq!(
+            check_mixed_cycle(&conn, "run1", "c").unwrap_err().code(),
+            "DEPENDENCY_CYCLE"
+        );
+        conn.execute_batch(
+            "DELETE FROM node_deps;
+             INSERT INTO node_deps VALUES ('p', 'x'), ('x', 'c');",
+        )
+        .unwrap();
+        let error = check_mixed_cycle(&conn, "run1", "p").unwrap_err();
+        assert_eq!(
+            error.details().unwrap()["cycle_nodes"],
+            json!(["p", "x", "c", "p"])
+        );
+    }
+
+    #[test]
+    fn completion_facts_distinguish_live_and_failed_descendants() {
+        let conn = graph();
+        insert_node(&conn, "a", "run1", Some("r"), 1, "active");
+        insert_node(&conn, "p", "run1", Some("a"), 2, "pending");
+        insert_node(&conn, "f", "run1", Some("a"), 2, "failed");
+        insert_node(&conn, "d", "run1", Some("a"), 2, "done");
+        conn.execute_batch(
+            "INSERT INTO asks(id, run_id, node_id, attempt, status, question, created_at) VALUES
+             ('own', 'run1', 'a', 1, 'open', '?', 'now'),
+             ('deep', 'run1', 'p', 1, 'open', '?', 'now'),
+             ('outside', 'run1', 'r', 1, 'open', '?', 'now');",
+        )
+        .unwrap();
+        let facts = subtree_completion_facts(&conn, "a").unwrap();
+        assert_eq!(facts.open_ask_ids, ["own", "deep"]);
+        assert_eq!(facts.non_terminal_descendants, ["f", "p"]);
+        assert_eq!(facts.pending_or_active_descendants, ["p"]);
+        assert!(!evaluate_subtree_schedule(&conn, "a").unwrap()["a"].can_report_done());
+    }
+
+    #[test]
+    fn scheduling_propagates_real_attention_and_clears_it_on_claim() {
+        let conn = graph();
+        insert_node(&conn, "a", "run1", Some("r"), 1, "active");
+        insert_node(&conn, "b", "run1", Some("a"), 2, "active");
+        insert_node(&conn, "c", "run1", Some("b"), 3, "active");
+        conn.execute_batch(
+            "INSERT INTO asks(id, run_id, node_id, attempt, status, question, created_at)
+             VALUES ('ask1', 'run1', 'c', 1, 'open', '?', 'now')",
+        )
+        .unwrap();
+        let schedule = evaluate_subtree_schedule(&conn, "r").unwrap();
+        assert_eq!(schedule["a"].subtree_open_asks, 1);
+        assert!(!schedule["a"].needs_attention);
+        assert!(!schedule["c"].own_blockers_empty());
+
+        conn.execute_batch("UPDATE asks SET status = 'answered'")
+            .unwrap();
+        let schedule = evaluate_subtree_schedule(&conn, "r").unwrap();
+        assert!(schedule["c"].just_unblocked);
+        assert!(schedule["a"].needs_attention);
+        assert!(schedule["c"].can_report_done());
+
+        conn.execute_batch("UPDATE nodes SET attempt = 2 WHERE id = 'c'")
+            .unwrap();
+        let schedule = evaluate_subtree_schedule(&conn, "r").unwrap();
+        assert!(!schedule["c"].just_unblocked);
+        assert!(!schedule["a"].needs_attention);
+
+        conn.execute_batch("UPDATE nodes SET status = 'done' WHERE id = 'c'")
+            .unwrap();
+        let schedule = evaluate_subtree_schedule(&conn, "r").unwrap();
+        assert!(schedule["a"].needs_attention);
+        assert!(schedule["b"].can_report_done());
+        assert!(!schedule["a"].can_report_done());
+    }
+
+    #[test]
+    fn schedule_reads_dependency_status_outside_the_subtree() {
+        let conn = graph();
+        insert_node(&conn, "a", "run1", Some("r"), 1, "active");
+        insert_node(&conn, "p", "run1", Some("a"), 2, "pending");
+        insert_node(&conn, "x", "run1", Some("r"), 1, "active");
+        conn.execute_batch("INSERT INTO node_deps VALUES ('p', 'x')")
+            .unwrap();
+        let schedule = evaluate_subtree_schedule(&conn, "a").unwrap();
+        assert_eq!(schedule["p"].unsatisfied_deps, ["x"]);
+        assert!(!schedule["p"].broken_dep());
+        assert!(!schedule["a"].needs_attention);
+
+        conn.execute_batch("UPDATE nodes SET status = 'cancelled' WHERE id = 'x'")
+            .unwrap();
+        let schedule = evaluate_subtree_schedule(&conn, "a").unwrap();
+        assert!(schedule["p"].broken_dep());
+        assert!(schedule["a"].needs_attention);
+    }
+
+    #[test]
+    fn notes_follow_run_ancestry_scope_topic_and_supersession() {
+        let conn = graph();
+        insert_node(&conn, "a", "run1", Some("r"), 1, "active");
+        insert_node(&conn, "b", "run1", Some("r"), 1, "active");
+        insert_node(&conn, "c", "run1", Some("a"), 2, "active");
+        conn.execute_batch(
+            "INSERT INTO notes(id, run_id, node_id, author_node_id, scope, topic,
+                               content, supersedes_note_id, created_at) VALUES
+             ('old', 'run1', 'b', 'r', 'run', 'design', 'old', NULL, 'now'),
+             ('new', 'run1', 'b', 'r', 'run', 'design', 'new', 'old', 'now'),
+             ('sibling', 'run1', 'b', 'r', 'subtree', 'design', 'sibling', NULL, 'now'),
+             ('parent', 'run1', 'a', 'a', 'subtree', 'design', 'parent', NULL, 'now'),
+             ('self', 'run1', 'c', 'c', 'subtree', 'other', 'self', NULL, 'now'),
+             ('outside', 'run2', 'other', 'other', 'run', 'design', 'outside', NULL, 'now');",
+        )
+        .unwrap();
+        let node = get_node(&conn, "c").unwrap();
+        let page = applicable_notes_for_node(&conn, &node, None, None, false, 2).unwrap();
+        assert_eq!(
+            page.notes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            ["self", "parent"]
+        );
+        assert_eq!(page.omitted, 1);
+        let page =
+            applicable_notes_for_node(&conn, &node, Some(NoteScope::Run), Some("design"), true, 10)
+                .unwrap();
+        assert_eq!(
+            page.notes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            ["new", "old"]
+        );
+        assert!(page.notes[1].superseded);
+        let page = applicable_notes_for_node(
+            &conn,
+            &node,
+            Some(NoteScope::Subtree),
+            Some("design"),
+            false,
+            10,
+        )
+        .unwrap();
+        assert_eq!(page.notes[0].id, "parent");
+        assert_eq!(page.notes.len(), 1);
     }
 }

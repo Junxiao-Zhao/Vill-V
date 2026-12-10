@@ -4,7 +4,6 @@ pub mod error;
 pub mod guardrail;
 pub mod model;
 pub mod ops;
-pub mod path_scope;
 pub mod protocol;
 
 pub fn main_entry() -> std::process::ExitCode {

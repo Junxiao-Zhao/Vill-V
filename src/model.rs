@@ -1,18 +1,16 @@
-use std::{collections::BTreeMap, fmt, path::PathBuf, str::FromStr};
+use std::{path::PathBuf, str::FromStr};
 
-use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use clap::{Args, ValueEnum};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::VlvError;
 
 macro_rules! text_enum {
     ($name:ident { $($variant:ident => $text:literal),+ }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
         pub enum $name { $(#[serde(rename = $text)] $variant),+ }
 
-        text_enum!(@impl $name { $($variant => $text),+ });
-    };
-    (@impl $name:ident { $($variant:ident => $text:literal),+ }) => {
         impl $name {
             pub fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $text),+ }
@@ -25,38 +23,26 @@ macro_rules! text_enum {
             fn from_str(text: &str) -> Result<Self, VlvError> {
                 match text {
                     $($text => Ok(Self::$variant),)+
-                    _ => Err(VlvError::usage(format!("invalid {}: {text}", stringify!($name)))),
+                    _ => Err(VlvError::usage(
+                        format!("invalid {} {text:?}; use one of {}", stringify!($name), [$($text),+].join(", ")),
+                        json!({"value": text, "allowed_values": [$($text),+]}),
+                    )),
                 }
             }
         }
     };
 }
 
-text_enum!(NodeKind { Thread => "thread", Worker => "worker" });
 text_enum!(NodeStatus {
-    Pending => "pending", Running => "running", Blocked => "blocked",
-    Failed => "failed", Done => "done", Cancelled => "cancelled"
+    Pending => "pending", Active => "active", Done => "done",
+    Failed => "failed", Cancelled => "cancelled"
 });
-text_enum!(AmendBy { Parent => "parent", Human => "human" });
-text_enum!(ReportStatus { Done => "done", Failed => "failed", Blocked => "blocked" });
-text_enum!(DecisionScope { SelfScope => "self", ParentContract => "parent_contract", Global => "global" });
-
-impl fmt::Display for DecisionScope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportFormat {
-    Json,
-    Markdown,
-}
-
-text_enum!(@impl ExportFormat { Json => "json", Markdown => "markdown" });
+text_enum!(ReportStatus { Done => "done", Failed => "failed" });
+text_enum!(AskStatus { Open => "open", Answered => "answered", Cancelled => "cancelled" });
+text_enum!(NoteScope { Run => "run", Subtree => "subtree" });
 
 impl NodeStatus {
-    pub fn is_terminal(&self) -> bool {
+    pub fn is_terminal(self) -> bool {
         matches!(self, Self::Done | Self::Cancelled)
     }
 }
@@ -66,143 +52,46 @@ impl From<ReportStatus> for NodeStatus {
         match status {
             ReportStatus::Done => Self::Done,
             ReportStatus::Failed => Self::Failed,
-            ReportStatus::Blocked => Self::Blocked,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum GatherPolicy {
-    #[default]
-    All,
-    Pick(u32),
-}
-
-impl GatherPolicy {
-    pub fn to_db_string(self) -> String {
-        match self {
-            Self::All => "all".into(),
-            Self::Pick(count) => format!("pick:{count}"),
-        }
-    }
-}
-
-pub fn parse_gather(text: &str) -> Result<GatherPolicy, VlvError> {
-    if text == "all" {
-        return Ok(GatherPolicy::All);
-    }
-    text.strip_prefix("pick:")
-        .and_then(|count| count.parse::<u32>().ok())
-        .filter(|&count| count > 0)
-        .map(GatherPolicy::Pick)
-        .ok_or_else(|| VlvError::usage("gather must be all or pick:<positive integer>"))
-}
-
-impl FromStr for GatherPolicy {
-    type Err = VlvError;
-
-    fn from_str(text: &str) -> Result<Self, VlvError> {
-        parse_gather(text)
-    }
-}
-
-impl Serialize for GatherPolicy {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_db_string())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ScopeSpec {
-    Text(String),
-    Structured {
-        description: String,
-        paths: Vec<String>,
-    },
-}
-
-impl ScopeSpec {
-    pub fn text(&self) -> &str {
-        match self {
-            Self::Text(text)
-            | Self::Structured {
-                description: text, ..
-            } => text,
-        }
-    }
-
-    pub fn paths(&self) -> &[String] {
-        match self {
-            Self::Text(_) => &[],
-            Self::Structured { paths, .. } => paths,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, Args)]
 pub struct BudgetSpec {
+    #[arg(long)]
     pub max_depth: Option<u32>,
+    #[arg(long)]
     pub max_children: Option<u32>,
-    #[serde(default)]
-    pub max_rounds: BTreeMap<String, u32>,
-    #[serde(flatten, deserialize_with = "deserialize_budget_extra")]
-    pub extra: BTreeMap<String, Value>,
+    #[arg(long)]
+    pub max_retries: Option<u32>,
 }
 
-fn deserialize_budget_extra<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<String, Value>, D::Error> {
-    let extra = BTreeMap::<String, Value>::deserialize(deserializer)?;
-    for (key, value) in &extra {
-        if key.starts_with("max_rounds.") {
-            u32::deserialize(value).map_err(|err| de::Error::custom(format!("{key}: {err}")))?;
-        }
-    }
-    Ok(extra)
-}
-
-impl BudgetSpec {
-    pub fn effective_max_rounds(&self, loop_name: &str) -> Option<u32> {
-        self.max_rounds.get(loop_name).copied().or_else(|| {
-            self.extra
-                .get(&format!("max_rounds.{loop_name}"))
-                .map(|value| {
-                    u32::deserialize(value)
-                        .expect("flat round limit must be an unsigned 32-bit integer")
-                })
-        })
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Contract {
-    #[serde(deserialize_with = "deserialize_goal")]
+    #[serde(deserialize_with = "deserialize_nonblank")]
     pub goal: String,
-    pub scope: ScopeSpec,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
     pub acceptance: String,
     #[serde(default)]
     pub budget: BudgetSpec,
-    pub report: Option<String>,
-    pub pattern: Option<String>,
-    pub role: Option<String>,
-    #[serde(default)]
-    pub differ_from: Vec<String>,
     #[serde(default)]
     pub inputs: Vec<Value>,
 }
 
-fn deserialize_goal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let goal = String::deserialize(deserializer)?;
-    if goal.trim().is_empty() {
-        return Err(de::Error::custom("contract goal must not be empty"));
+fn deserialize_nonblank<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    if text.trim().is_empty() {
+        return Err(de::Error::custom("write non-blank text"));
     }
-    Ok(goal)
+    Ok(text)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ReportPayload {
     pub status: ReportStatus,
+    #[serde(deserialize_with = "deserialize_nonblank")]
     pub summary: String,
     #[serde(default)]
     pub outputs: Vec<Value>,
@@ -213,234 +102,259 @@ pub struct ReportPayload {
     pub followups: Vec<Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct RunRecord {
     pub id: String,
     pub root_node_id: String,
     pub workspace: PathBuf,
+    pub max_depth: Option<u32>,
     pub notify_cmd: Option<String>,
-    pub roles: BTreeMap<String, String>,
     pub created_at: String,
-    pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct NodeRecord {
     pub id: String,
     pub run_id: String,
     pub parent_id: Option<String>,
     pub depth: u32,
-    pub kind: NodeKind,
-    pub role: Option<String>,
-    pub actual_model: Option<String>,
     pub status: NodeStatus,
-    pub gather: GatherPolicy,
-    pub round_loop: Option<String>,
-    pub round_index: Option<u32>,
-    pub idempotency_key: Option<String>,
+    pub attempt: u64,
+    pub retry_count: u32,
+    pub contract_version: u64,
+    pub contract: Contract,
     #[serde(skip)]
     pub spawn_fingerprint: String,
-    pub contract: Contract,
-    pub contract_version: u32,
-    pub handle: Option<String>,
-    pub workspace: PathBuf,
-    pub claimed_at: Option<String>,
-    pub picked: bool,
     pub last_report: Option<ReportPayload>,
+    pub last_report_attempt: Option<u64>,
+    pub claimed_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct AskSummary {
+#[derive(Debug, Serialize)]
+pub struct AskRecord {
     pub id: String,
+    pub run_id: String,
     pub node_id: String,
+    pub attempt: u64,
+    pub status: AskStatus,
     pub question: String,
     pub options: Vec<Value>,
     pub context_refs: Vec<Value>,
-    pub blocking: bool,
+    pub answer_text: Option<String>,
+    pub selected_option: Option<String>,
+    pub artifact_refs: Vec<Value>,
+    pub rationale: Option<String>,
     pub created_at: String,
+    pub answered_at: Option<String>,
 }
 
-pub fn canonical_json_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let ordered: BTreeMap<_, _> = map
-                .iter()
-                .map(|(key, value)| (key.clone(), canonical_json_value(value)))
-                .collect();
-            Value::Object(ordered.into_iter().collect())
-        }
-        Value::Array(values) => Value::Array(values.iter().map(canonical_json_value).collect()),
-        _ => value.clone(),
-    }
-}
-
-pub fn canonical_spawn_fingerprint(
-    kind: NodeKind,
-    role: Option<&str>,
-    gather: GatherPolicy,
-    round_loop: Option<&str>,
-    after_sorted: &[String],
-    contract: &Contract,
-) -> String {
-    canonical_json_value(&json!({
-        "kind": kind, "role": role, "gather": gather, "round_loop": round_loop,
-        "after": after_sorted, "contract": contract,
-    }))
-    .to_string()
-}
-
-pub struct InitArgs {
-    pub goal: String,
-    pub workspace: Option<PathBuf>,
-    pub roles: Option<PathBuf>,
-    pub notify: Option<String>,
-    pub contract: Option<PathBuf>,
-    pub new_run: bool,
-}
-
-pub struct SpawnArgs {
-    pub parent_id: String,
-    pub kind: NodeKind,
-    pub role: Option<String>,
-    pub after: Vec<String>,
-    pub gather: GatherPolicy,
-    pub round_loop: Option<String>,
-    pub contract: PathBuf,
-    pub key: Option<String>,
-}
-
-pub struct ResumeArgs {
+#[derive(Debug, Serialize)]
+pub struct NoteRecord {
+    pub id: String,
+    pub run_id: String,
     pub node_id: String,
-    pub handle: Option<String>,
-    pub model: Option<String>,
+    pub author_node_id: String,
+    pub scope: NoteScope,
+    pub topic: Option<String>,
+    pub content: String,
+    pub supersedes_note_id: Option<String>,
+    pub created_at: String,
+    pub superseded: bool,
+}
+
+pub fn canonical_spawn_fingerprint(after_sorted: &[String], contract: &Contract) -> String {
+    // serde_json's default object map sorts keys, including keys inside inputs.
+    json!({"after": after_sorted, "contract": contract}).to_string()
+}
+
+#[derive(Args)]
+pub struct InitArgs {
+    #[arg(long, required_unless_present = "contract")]
+    pub goal: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[command(flatten)]
+    pub budget: BudgetSpec,
+    #[arg(long)]
+    pub notify: Option<String>,
+    #[arg(long)]
+    pub new_run: bool,
+    #[arg(long, value_name = "FILE|-")]
+    pub contract: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct SpawnArgs {
+    pub parent: String,
+    #[arg(long, required_unless_present = "contract")]
+    pub goal: Option<String>,
+    #[arg(long)]
+    pub scope: Option<String>,
+    #[arg(long)]
+    pub acceptance: Option<String>,
+    #[command(flatten)]
+    pub budget: BudgetSpec,
+    #[arg(long, conflicts_with_all = ["goal", "scope", "acceptance", "max_depth", "max_children", "max_retries"], value_name = "FILE|-")]
+    pub contract: Option<PathBuf>,
+    #[arg(long, value_name = "NODE_ID")]
+    pub after: Vec<String>,
+    #[arg(long)]
+    pub key: Option<String>,
+    #[arg(long)]
+    pub attempt: Option<u64>,
+}
+
+#[derive(Args)]
+pub struct ResumeArgs {
+    pub node: String,
+    #[arg(long)]
+    pub attempt: Option<u64>,
+    #[arg(long, default_value_t = 10)]
     pub notes_limit: usize,
 }
 
-pub struct BindArgs {
-    pub node_id: String,
-    pub handle: String,
+#[derive(Args)]
+pub struct ShowArgs {
+    pub node: String,
+    #[arg(long, default_value_t = 10)]
+    pub notes_limit: usize,
 }
 
-pub struct LocateArgs {
-    pub workspace: Option<PathBuf>,
-    pub handle: Option<String>,
+#[derive(Args)]
+pub struct TreeArgs {
+    #[arg(long)]
+    pub run: Option<String>,
+    #[arg(long)]
+    pub node: Option<String>,
+    #[arg(long)]
     pub all: bool,
-    pub limit: usize,
 }
 
+#[derive(Args)]
 pub struct NextArgs {
-    pub node_id: Option<String>,
+    pub node: Option<String>,
+    #[arg(long)]
     pub explain: bool,
 }
 
-pub struct EventArgs {
-    pub node_id: String,
-    pub event_type: String,
-    pub data: Option<String>,
-}
-
+#[derive(Args)]
 pub struct ReportArgs {
-    pub node_id: String,
+    pub node: String,
+    #[arg(long, conflicts_with_all = ["status", "summary", "output"], value_name = "FILE|-")]
     pub file: Option<PathBuf>,
+    #[arg(long, requires = "summary", required_unless_present = "file")]
     pub status: Option<ReportStatus>,
+    #[arg(long, requires = "status")]
     pub summary: Option<String>,
+    #[arg(long, requires = "status")]
+    pub output: Vec<String>,
+    #[arg(long)]
+    pub attempt: Option<u64>,
+    #[arg(long)]
+    pub contract_version: Option<u64>,
 }
 
+#[derive(Args)]
+pub struct FailArgs {
+    pub node: String,
+    #[arg(long)]
+    pub attempt: Option<u64>,
+    #[arg(long)]
+    pub target_attempt: Option<u64>,
+    #[arg(long)]
+    pub cascade: bool,
+    #[arg(long)]
+    pub reason: Option<String>,
+}
+
+#[derive(Args)]
 pub struct RetryArgs {
-    pub node_id: String,
+    pub node: String,
+    #[arg(long)]
+    pub attempt: Option<u64>,
+    #[arg(long)]
     pub reason: Option<String>,
 }
 
-pub struct PickArgs {
-    pub container_id: String,
-    pub child_id: String,
-}
-
+#[derive(Args)]
 pub struct CancelArgs {
-    pub node_id: String,
+    pub node: String,
+    #[arg(long)]
+    pub attempt: Option<u64>,
+    #[arg(long)]
     pub reason: Option<String>,
 }
 
+#[derive(Args)]
 pub struct AmendArgs {
-    pub node_id: String,
-    pub contract: PathBuf,
-    pub by: AmendBy,
+    pub node: String,
+    #[arg(long, value_name = "FILE|-")]
+    pub contract: Option<PathBuf>,
+    #[arg(long, value_name = "NODE_ID")]
+    pub drop_after: Vec<String>,
+    #[arg(long, value_name = "NODE_ID")]
+    pub add_after: Vec<String>,
+    #[arg(long)]
+    pub attempt: Option<u64>,
 }
 
+#[derive(Args)]
 pub struct AskArgs {
-    pub node_id: String,
+    pub node: String,
+    #[arg(long)]
     pub question: String,
+    #[arg(long = "option")]
     pub options: Vec<String>,
+    #[arg(long = "context-ref")]
     pub context_refs: Vec<String>,
-    pub non_blocking: bool,
+    #[arg(long)]
+    pub attempt: Option<u64>,
 }
 
+#[derive(Args)]
 pub struct AnswerArgs {
     pub ask_id: String,
+    #[arg(long)]
     pub text: String,
+    #[arg(long)]
     pub option: Option<String>,
+    #[arg(long = "artifact")]
     pub artifacts: Vec<String>,
-    pub scope: DecisionScope,
+    #[arg(long)]
     pub rationale: Option<String>,
+    #[arg(long)]
+    pub attempt: Option<u64>,
 }
 
-pub struct DecideArgs {
-    pub node_id: String,
-    pub summary: String,
-    pub scope: DecisionScope,
-    pub rationale: Option<String>,
-    pub artifacts: Vec<String>,
-}
-
+#[derive(Args)]
 pub struct NoteAddArgs {
-    pub node_id: String,
+    pub node: String,
+    #[arg(long)]
     pub content: String,
-    pub scope: String,
+    #[arg(long, default_value = "run")]
+    pub scope: NoteScope,
+    #[arg(long)]
+    pub topic: Option<String>,
+    #[arg(long)]
     pub supersedes: Option<String>,
+    #[arg(long)]
+    pub attempt: Option<u64>,
 }
 
+#[derive(Args)]
 pub struct NoteListArgs {
-    pub run_id: Option<String>,
-    pub node_id: Option<String>,
-    pub scope: Option<String>,
+    #[arg(long)]
+    pub run: Option<String>,
+    #[arg(long)]
+    pub node: Option<String>,
+    #[arg(long)]
+    pub scope: Option<NoteScope>,
+    #[arg(long)]
+    pub topic: Option<String>,
+    #[arg(long)]
     pub include_superseded: bool,
+    #[arg(long, default_value_t = 50)]
     pub limit: usize,
-}
-
-pub struct LeaseArgs {
-    pub node_id: String,
-    pub resource: String,
-    pub capacity: Option<u32>,
-    pub ttl: Option<u64>,
-}
-
-pub struct ReleaseArgs {
-    pub node_id: String,
-    pub resource: String,
-}
-
-pub struct WaitArgs {
-    pub node_id: String,
-    pub since: i64,
-    pub timeout: u64,
-    pub limit: usize,
-}
-
-pub struct TreeArgs {
-    pub run_id: Option<String>,
-    pub node_id: Option<String>,
-}
-
-pub struct InboxArgs {
-    pub run_id: Option<String>,
-    pub node_id: Option<String>,
-    pub all: bool,
-}
-
-pub struct ExportArgs {
-    pub run_id: Option<String>,
-    pub format: ExportFormat,
-    pub out: Option<PathBuf>,
 }

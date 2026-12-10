@@ -1,180 +1,170 @@
-use std::{collections::HashSet, path::Path};
-
-use rusqlite::{params, Connection};
+use rusqlite::Transaction;
+use serde_json::json;
 
 use crate::{
-    db::{get_node, is_ancestor, nearest_ancestor_thread},
+    db::{get_node, is_ancestor, own_open_asks},
     error::VlvError,
-    model::{AmendBy, NodeKind, NodeRecord},
-    protocol::{format_resume_command, NextAction, WakeEntry},
+    model::{NodeRecord, NodeStatus, RunRecord},
 };
 
-fn ensure_actor_exists(conn: &Connection, actor: Option<&str>) -> Result<(), VlvError> {
-    if let Some(actor) = actor {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?1)",
-            [actor],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(VlvError::not_found(format!("actor {actor} does not exist")));
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WriteAction {
+    SpawnChild,
+    ResumeSelf,
+    ReportDoneSelf,
+    ReportFailedSelf,
+    FailNode,
+    RetryNode,
+    CancelNode,
+    AmendNode,
+    AskSelf,
+    Answer,
+    NoteAdd,
+}
+
+impl WriteAction {
+    fn command(self) -> &'static str {
+        match self {
+            Self::SpawnChild => "spawn",
+            Self::ResumeSelf => "resume",
+            Self::ReportDoneSelf => "report done",
+            Self::ReportFailedSelf => "report failed",
+            Self::FailNode => "fail",
+            Self::RetryNode => "retry",
+            Self::CancelNode => "cancel",
+            Self::AmendNode => "amend",
+            Self::AskSelf => "ask",
+            Self::Answer => "answer",
+            Self::NoteAdd => "note add",
         }
     }
-    Ok(())
 }
 
-fn violation(actor: &str, node_id: &str) -> VlvError {
-    VlvError::rule_rejected(
-        "GUARDRAIL_VIOLATION",
-        format!("actor {actor} cannot act on node {node_id}"),
-    )
-}
+pub fn authorize_write(
+    tx: &Transaction<'_>,
+    actor_opt: Option<&str>,
+    attempt_opt: Option<u64>,
+    target_run: &RunRecord,
+    target_node: Option<&NodeRecord>,
+    action: WriteAction,
+) -> Result<NodeRecord, VlvError> {
+    use NodeStatus::{Active, Failed, Pending};
+    use WriteAction::*;
 
-pub fn check_report(conn: &Connection, actor: Option<&str>, node_id: &str) -> Result<(), VlvError> {
-    ensure_actor_exists(conn, actor)?;
-    match actor {
-        Some(actor) if actor != node_id => Err(violation(actor, node_id)),
-        _ => Ok(()),
-    }
-}
-
-pub use check_report as check_resume;
-
-pub fn check_spawn(
-    conn: &Connection,
-    actor: Option<&str>,
-    parent: &NodeRecord,
-) -> Result<(), VlvError> {
-    ensure_actor_exists(conn, actor)?;
-    if let Some(actor) = actor {
-        if actor != parent.id
-            && !(parent.kind == NodeKind::Worker
-                && nearest_ancestor_thread(conn, &parent.id)?.as_deref() == Some(actor))
-        {
-            return Err(violation(actor, &parent.id));
-        }
-    }
-    Ok(())
-}
-
-pub fn check_cancel_or_retry(
-    conn: &Connection,
-    actor: Option<&str>,
-    node_id: &str,
-) -> Result<(), VlvError> {
-    ensure_actor_exists(conn, actor)?;
-    if let Some(actor) = actor {
-        if actor != node_id && !is_ancestor(conn, actor, node_id)? {
-            return Err(violation(actor, node_id));
-        }
-    }
-    Ok(())
-}
-
-pub use check_cancel_or_retry as check_bind_or_event;
-pub use check_cancel_or_retry as check_pick;
-
-pub fn check_answer(conn: &Connection, actor: Option<&str>, run_id: &str) -> Result<(), VlvError> {
-    let Some(actor) = actor else {
-        return Ok(());
-    };
-    let node = get_node(conn, actor).map_err(|err| match err {
-        VlvError::NotFound(_) => VlvError::not_found(format!("actor {actor} does not exist")),
-        err => err,
+    let command = action.command();
+    let target_id = target_node.map_or(target_run.root_node_id.as_str(), |node| node.id.as_str());
+    let actor_id = actor_opt.ok_or_else(|| {
+        VlvError::usage(
+            format!("{command} requires --as <actor>; supply the acting node ID"),
+            json!({"argument": "--as", "target_id": target_id}),
+        )
     })?;
-    if node.run_id != run_id || node.kind != NodeKind::Thread {
+    let actor = get_node(tx, actor_id)?;
+    if actor.run_id != target_run.id {
         return Err(VlvError::rule_rejected(
             "GUARDRAIL_VIOLATION",
-            format!("actor {actor} must be a thread in run {run_id} to answer"),
+            format!("actor {actor_id} belongs to run {}, target {target_id} belongs to run {}; use an actor from the target run", actor.run_id, target_run.id),
+            json!({"actor_id": actor_id, "target_id": target_id, "actor_run_id": actor.run_id, "target_run_id": target_run.id}),
+        ));
+    }
+
+    let is_root = actor_id == target_run.root_node_id;
+    let self_target = actor_id == target_id;
+    let required_actor = match action {
+        SpawnChild | ResumeSelf | ReportDoneSelf | ReportFailedSelf | AskSelf if !self_target => {
+            Some("the target node itself")
+        }
+        RetryNode | CancelNode if target_id == target_run.root_node_id => {
+            (!self_target).then_some("the root node itself")
+        }
+        FailNode | RetryNode | CancelNode if !is_ancestor(tx, actor_id, target_id)? => {
+            Some("a strict ancestor of the target node")
+        }
+        AmendNode
+            if !is_root
+                && target_node.and_then(|node| node.parent_id.as_deref()) != Some(actor_id) =>
+        {
+            Some("the direct parent or the root node")
+        }
+        Answer if !is_root => Some("the root node"),
+        NoteAdd if !(self_target || is_root) => Some("the target node itself or the root node"),
+        _ => None,
+    };
+    if let Some(required_actor) = required_actor {
+        return Err(VlvError::rule_rejected(
+            "GUARDRAIL_VIOLATION",
+            format!(
+                "actor {actor_id} cannot {command} for {target_id}; invoke it as {required_actor}"
+            ),
+            json!({"actor_id": actor_id, "target_id": target_id, "root_node_id": target_run.root_node_id}),
+        ));
+    }
+
+    if action == ResumeSelf && is_root {
+        return Err(VlvError::rule_rejected(
+            "INVALID_STATUS",
+            format!("root {actor_id} cannot be resumed; use vlv show to recover context or vlv retry if it failed"),
+            json!({"node_id": actor_id, "current_status": actor.status, "reason": "root_cannot_resume"}),
+        ));
+    }
+    let allowed = match action {
+        ResumeSelf => &[Pending, Active][..],
+        RetryNode | CancelNode if is_root && self_target => &[Active, Failed],
+        _ => &[Active],
+    };
+    require_status(&actor, command, allowed)?;
+
+    match attempt_opt {
+        Some(expected) if expected != actor.attempt => {
+            return Err(VlvError::conflict(
+                format!("attempt mismatch on {actor_id}: expected {expected}, current is {}; stop this turn because the claim has changed", actor.attempt),
+                json!({"node_id": actor_id, "expected_attempt": expected, "current_attempt": actor.attempt}),
+            ));
+        }
+        None if !is_root || action == ResumeSelf => {
+            return Err(VlvError::usage(
+                format!("{command} as {actor_id} requires --attempt; use the attempt from vlv show, vlv next or your latest claim"),
+                json!({"node_id": actor_id, "argument": "--attempt", "current_attempt": actor.attempt}),
+            ));
+        }
+        _ => {}
+    }
+
+    let check_asks = action == SpawnChild
+        || (!is_root
+            && !matches!(
+                action,
+                ResumeSelf | AskSelf | ReportDoneSelf | ReportFailedSelf | NoteAdd
+            ));
+    if check_asks {
+        let open_ask_ids = own_open_asks(tx, actor_id)?;
+        if !open_ask_ids.is_empty() {
+            return Err(VlvError::rule_rejected(
+                "NOT_READY",
+                format!("cannot {command} while node {actor_id} has {} open ask(s) ({}); wait for the root node to answer or end this turn", open_ask_ids.len(), open_ask_ids.join(", ")),
+                json!({"node_id": actor_id, "open_ask_ids": open_ask_ids}),
+            ));
+        }
+    }
+    Ok(actor)
+}
+
+pub(crate) fn require_status(
+    node: &NodeRecord,
+    command: &str,
+    allowed: &[NodeStatus],
+) -> Result<(), VlvError> {
+    if !allowed.contains(&node.status) {
+        let statuses = allowed
+            .iter()
+            .map(|status| status.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(VlvError::rule_rejected(
+            "INVALID_STATUS",
+            format!("cannot {command} on node {} while it is {}; choose a node in an allowed state ({statuses})", node.id, node.status.as_str()),
+            json!({"node_id": node.id, "current_status": node.status, "allowed_statuses": allowed}),
         ));
     }
     Ok(())
-}
-
-pub fn check_release(
-    conn: &Connection,
-    actor: Option<&str>,
-    node: &NodeRecord,
-    has_needs_verify: bool,
-) -> Result<(), VlvError> {
-    if !has_needs_verify {
-        return check_cancel_or_retry(conn, actor, &node.id);
-    }
-    ensure_actor_exists(conn, actor)?;
-    if let Some(actor) = actor {
-        if !(node.parent_id.is_none() && actor == node.id || is_ancestor(conn, actor, &node.id)?) {
-            return Err(violation(actor, &node.id));
-        }
-    }
-    Ok(())
-}
-
-pub fn check_amend(
-    conn: &Connection,
-    actor: Option<&str>,
-    node: &NodeRecord,
-    by: AmendBy,
-) -> Result<(), VlvError> {
-    match by {
-        AmendBy::Human => check_cancel_or_retry(conn, actor, &node.id),
-        AmendBy::Parent => {
-            ensure_actor_exists(conn, actor)?;
-            let parent_id = node.parent_id.as_deref().ok_or_else(|| {
-                VlvError::rule_rejected(
-                    "GUARDRAIL_VIOLATION",
-                    format!("root node {} has no parent to amend its contract", node.id),
-                )
-            })?;
-            if let Some(actor) = actor.filter(|actor| *actor != parent_id) {
-                return Err(violation(actor, &node.id));
-            }
-            Ok(())
-        }
-    }
-}
-
-pub fn compute_wake_list(
-    conn: &Connection,
-    targets: &[(String, String)],
-    now_ms: i64,
-) -> Result<Vec<WakeEntry>, VlvError> {
-    let mut seen = HashSet::new();
-    let mut wake = Vec::new();
-    let mut query = conn.prepare(
-        "SELECT status IN ('done', 'cancelled'), handle,
-                EXISTS(SELECT 1 FROM waiters WHERE node_id = n.id AND expires_at_ms > ?2)
-         FROM nodes n WHERE n.id = ?1",
-    )?;
-    for (node_id, reason) in targets {
-        if !seen.insert(node_id) {
-            continue;
-        }
-        let (terminal, handle, waiting): (bool, _, bool) = query
-            .query_row(params![node_id, now_ms], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-        if !terminal {
-            wake.push(WakeEntry {
-                node_id: node_id.clone(),
-                action: if waiting { "none" } else { "wake" }.into(),
-                handle,
-                reason: reason.clone(),
-            });
-        }
-    }
-    Ok(wake)
-}
-
-pub fn wake_to_next_actions(wake: &[WakeEntry], state_dir: &Path) -> Vec<NextAction> {
-    wake.iter()
-        .filter(|entry| entry.action == "wake")
-        .map(|entry| NextAction {
-            kind: "wake".into(),
-            node_id: Some(entry.node_id.clone()),
-            target_thread_id: None,
-            handle: entry.handle.clone(),
-            reason: entry.reason.clone(),
-            command: Some(format_resume_command(&entry.node_id, state_dir)),
-        })
-        .collect()
 }

@@ -2,119 +2,126 @@ pub mod collab;
 pub mod execution;
 pub mod lifecycle;
 pub mod views;
-pub mod wait;
 
-use std::{collections::BTreeMap, io::Read, path::Path};
+use std::{io::Read, path::Path};
 
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{
     db,
     error::VlvError,
-    model::{Contract, DecisionScope, NodeRecord, RunRecord},
-    path_scope::{paths_overlap, resolve_scope_path},
+    model::{NodeRecord, NodeStatus},
     protocol::{CommandOutput, WarningItem},
 };
 
+fn json_input_error(path: &Path, label: &str, error: &dyn std::error::Error) -> VlvError {
+    VlvError::usage(
+        format!(
+            "cannot read {label} from {}: {error}; supply valid JSON with the required fields",
+            path.display()
+        ),
+        json!({"path": path, "input": label}),
+    )
+}
+
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T, VlvError> {
-    let usage =
-        |err: &dyn std::error::Error| VlvError::usage(format!("{label} {}: {err}", path.display()));
     let bytes = if path == Path::new("-") {
         let mut buf = Vec::new();
         std::io::stdin()
             .read_to_end(&mut buf)
-            .map_err(|err| usage(&err))?;
+            .map_err(|err| json_input_error(path, label, &err))?;
         buf
     } else {
-        std::fs::read(path).map_err(|err| usage(&err))?
+        std::fs::read(path).map_err(|err| json_input_error(path, label, &err))?
     };
-    serde_json::from_slice(&bytes).map_err(|err| usage(&err))
+    serde_json::from_slice(&bytes).map_err(|err| json_input_error(path, label, &err))
 }
 
-pub(crate) fn output(command: &'static str, data: Value) -> CommandOutput {
+fn required_text(text: &str, argument: &str) -> Result<(), VlvError> {
+    if text.trim().is_empty() {
+        return Err(VlvError::usage(
+            format!("{argument} requires non-blank text; provide a value and try again"),
+            json!({"argument": argument}),
+        ));
+    }
+    Ok(())
+}
+
+fn output(command: &'static str, data: Value) -> CommandOutput {
     CommandOutput {
         command,
         data,
         warnings: Vec::new(),
-        next_actions: Vec::new(),
-        human_override: None,
     }
 }
 
-pub(crate) fn resolve_decision_owner(
-    node: &NodeRecord,
-    run: &RunRecord,
-    scope: DecisionScope,
-) -> Option<String> {
-    match scope {
-        DecisionScope::SelfScope => None,
-        DecisionScope::ParentContract => {
-            Some(node.parent_id.as_ref().unwrap_or(&run.root_node_id).clone())
-        }
-        DecisionScope::Global => Some(run.root_node_id.clone()),
-    }
+fn warning(code: &'static str, message: String) -> WarningItem {
+    WarningItem { code, message }
 }
 
-pub(crate) fn warning(code: &str, message: String) -> WarningItem {
-    WarningItem {
-        code: code.into(),
-        message,
-        details: None,
-    }
+fn budget_exceeded(
+    node: &str,
+    limit: &str,
+    current: u64,
+    max: u64,
+    source: &str,
+    guidance: &str,
+) -> VlvError {
+    VlvError::rule_rejected(
+        "BUDGET_EXCEEDED",
+        format!("node {node} cannot proceed: {limit} limit from {source} is {max}, current or requested value is {current}; {guidance}"),
+        json!({"node_id": node, "limit": limit, "current": current, "max": max, "limit_source_node_id": source}),
+    )
 }
 
-pub(crate) fn validate_contract_and_warnings(
+fn validate_dependency(
     conn: &Connection,
-    run_id: Option<&str>,
-    self_id: Option<&str>,
-    parent_id: Option<&str>,
-    workspace: &Path,
-    contract: &Contract,
-    roles: &BTreeMap<String, String>,
-) -> Result<Vec<WarningItem>, VlvError> {
-    let mut warnings = Vec::new();
-    let reject = |message: String| VlvError::rule_rejected("INVALID_DIFFER_FROM", message);
-    let hint = contract.role.as_ref().and_then(|role| roles.get(role));
-    for id in &contract.differ_from {
-        let run_id = run_id.ok_or_else(|| reject("init contract cannot set differ_from".into()))?;
-        let target = db::get_node(conn, id)?;
-        if self_id == Some(id.as_str()) {
-            return Err(reject(format!(
-                "differ_from cannot target the node itself ({id})"
-            )));
-        }
-        if target.run_id != run_id {
-            return Err(reject(format!(
-                "differ_from target {id} belongs to another run"
-            )));
-        }
-        let routed = target.role.as_ref().and_then(|role| roles.get(role));
-        if hint.is_some() && (hint == routed || hint == target.actual_model.as_ref()) {
-            warnings.push(warning(
-                "DIFFER_FROM",
-                format!("routing hint matches node {id}"),
+    node_id: Option<&str>,
+    run_id: &str,
+    id: &str,
+) -> Result<(), VlvError> {
+    let dep = db::get_node(conn, id)?;
+    if dep.run_id != run_id {
+        return Err(VlvError::rule_rejected(
+            "GUARDRAIL_VIOLATION",
+            format!(
+                "dependency {id} belongs to run {}; choose a dependency from run {run_id}",
+                dep.run_id
+            ),
+            json!({"node_id": node_id, "depends_on_node_id": id, "target_run_id": run_id, "dependency_run_id": dep.run_id}),
+        ));
+    }
+    if node_id == Some(id) {
+        return Err(VlvError::rule_rejected(
+            "DEPENDENCY_CYCLE",
+            format!("node {id} cannot depend on itself; remove it from --add-after"),
+            json!({"cycle_nodes": [id]}),
+        ));
+    }
+    if dep.status == NodeStatus::Cancelled {
+        return Err(VlvError::rule_rejected(
+            "INVALID_STATUS",
+            format!("dependency {id} is cancelled; choose a dependency that can complete"),
+            json!({"node_id": id, "current_status": dep.status, "allowed_statuses": ["pending", "active", "done", "failed"]}),
+        ));
+    }
+    Ok(())
+}
+
+fn check_run_scope(node: Option<&NodeRecord>, run: Option<&str>) -> Result<(), VlvError> {
+    if let (Some(node), Some(run)) = (node, run) {
+        if node.run_id != run {
+            return Err(VlvError::rule_rejected(
+                "GUARDRAIL_VIOLATION",
+                format!(
+                    "node {} belongs to run {}; choose --run {} or omit --run",
+                    node.id, node.run_id, node.run_id
+                ),
+                json!({"node_id": node.id, "node_run_id": node.run_id, "target_run_id": run}),
             ));
         }
     }
-    let paths = contract.scope.paths();
-    if let Some(parent) = parent_id.filter(|_| !paths.is_empty()) {
-        for sibling in db::list_active_children(conn, parent, self_id)? {
-            let overlaps =
-                paths.iter().any(|raw| {
-                    let path = resolve_scope_path(raw, workspace);
-                    sibling.contract.scope.paths().iter().any(|raw| {
-                        paths_overlap(&path, &resolve_scope_path(raw, &sibling.workspace))
-                    })
-                });
-            if overlaps {
-                warnings.push(warning(
-                    "PATH_OVERLAP",
-                    format!("scope overlaps active sibling {}", sibling.id),
-                ));
-            }
-        }
-    }
-    Ok(warnings)
+    Ok(())
 }
