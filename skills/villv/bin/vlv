@@ -1,6 +1,5 @@
 #!/bin/sh
 
-release_version=0.1.0
 required_range='>=0.1.0, <0.2.0'
 case $0 in
     /*) launcher=$0 ;;
@@ -8,10 +7,27 @@ case $0 in
     *)
         launcher=./$0
         if [ ! -f "$launcher" ]; then
-            launcher=$(command -v "$0")
+            launcher=$(command -v "$0" 2>/dev/null || printf '%s\n' "$0")
         fi
         ;;
 esac
+
+symlink_hops=0
+while [ -L "$launcher" ] && [ "$symlink_hops" -lt 40 ] && command -v readlink >/dev/null 2>&1; do
+    symlink_target=$(readlink "$launcher") || break
+    case $symlink_target in
+        /*) launcher=$symlink_target ;;
+        *) launcher=$(dirname "$launcher")/$symlink_target ;;
+    esac
+    symlink_hops=$((symlink_hops + 1))
+done
+
+launcher_dir=$(cd "$(dirname "$launcher")" 2>/dev/null && pwd -P) || launcher_dir=
+if [ -n "$launcher_dir" ]; then
+    launcher_abs=${launcher_dir%/}/$(basename "$launcher")
+else
+    launcher_abs=$launcher
+fi
 
 diagnostic() {
     printf 'vlv launcher: %s\n' "$1" >&2
@@ -20,9 +36,8 @@ diagnostic() {
 unavailable() {
     diagnostic "No valid vlv ($required_range) found: $1."
     printf '%s\n' \
-        'Build from source with cargo install --path . or cargo build --release.' \
-        'Set VLV_BIN=/path/to/vlv to use a local binary.' \
-        'Set VLV_RELEASE_BASE_URL or VLV_REPO=<owner>/villv to enable precompiled releases.' >&2
+        'Build or install locally with cargo install --path . or cargo build --release.' \
+        'Or set VLV_BIN=/path/to/vlv to use a local binary.' >&2
     exit 1
 }
 
@@ -32,7 +47,7 @@ validate_candidate() {
         return 1
     fi
     # cmp follows symlinks and also skips byte-identical copies of this launcher.
-    if cmp -s "$launcher" "$1"; then
+    if [ -r "$launcher_abs" ] && cmp -s "$launcher_abs" "$1" 2>/dev/null; then
         diagnostic "$1 points to the launcher"
         return 1
     fi
@@ -59,20 +74,11 @@ validate_candidate() {
     fi
 }
 
-download() {
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 10 --max-time 120 -o "$2" -- "$1"
-    else
-        wget -qO "$2" -T 120 -t 1 -- "$1"
-    fi
-}
-
-sha256() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum <"$1"
-    else
-        shasum -a 256 <"$1"
-    fi
+run_vlv() {
+    vlv_exec=$1
+    shift
+    export VLV_LAUNCHER="$launcher_abs"
+    exec "$vlv_exec" "$@"
 }
 
 if [ -n "${VLV_BIN:-}" ]; then
@@ -81,7 +87,7 @@ if [ -n "${VLV_BIN:-}" ]; then
         *) bin=./$VLV_BIN ;;
     esac
     if validate_candidate "$bin"; then
-        exec "$bin" "$@"
+        run_vlv "$bin" "$@"
     fi
     diagnostic 'VLV_BIN must point to a compatible vlv binary'
     exit 1
@@ -96,7 +102,7 @@ while :; do
         *) bin=./${directory:+$directory/}vlv ;;
     esac
     if validate_candidate "$bin" 2>/dev/null; then
-        exec "$bin" "$@"
+        run_vlv "$bin" "$@"
     fi
     case $remaining_path in
         *:*) remaining_path=${remaining_path#*:} ;;
@@ -104,58 +110,26 @@ while :; do
     esac
 done
 
-platform="$(uname -s):$(uname -m)"
-case $platform in
-    Darwin:arm64|Darwin:aarch64) target=aarch64-apple-darwin ;;
-    Darwin:x86_64|Darwin:amd64) target=x86_64-apple-darwin ;;
-    Linux:x86_64|Linux:amd64) target=x86_64-unknown-linux-musl ;;
-    Linux:aarch64|Linux:arm64) target=aarch64-unknown-linux-musl ;;
-    *) unavailable "unsupported platform $platform" ;;
-esac
-
-cache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/villv/bin/v$release_version/$target
-case $cache_dir in
-    /*) ;;
-    *) cache_dir=./$cache_dir ;;
-esac
-bin=$cache_dir/vlv
-if validate_candidate "$bin" 2>/dev/null; then
-    exec "$bin" "$@"
-fi
-
-if [ -n "${VLV_RELEASE_BASE_URL:-}" ]; then
-    base_url=$VLV_RELEASE_BASE_URL
-    while [ "${base_url%/}" != "$base_url" ]; do
-        base_url=${base_url%/}
+if [ -n "$launcher_dir" ] && repo_root=$(cd "$launcher_dir/../../.." 2>/dev/null && pwd -P); then
+    for bin in \
+        "${repo_root%/}/target/release/vlv" \
+        "${repo_root%/}/target/debug/vlv"
+    do
+        if validate_candidate "$bin" 2>/dev/null; then
+            run_vlv "$bin" "$@"
+        fi
     done
-elif [ -n "${VLV_REPO:-}" ]; then
-    base_url=https://github.com/$VLV_REPO/releases/download/v$release_version
-else
-    unavailable 'no release URL configured'
 fi
 
-mkdir -p "$cache_dir" || unavailable 'could not create cache directory'
-temp_dir=$(mktemp -d "$cache_dir/.download.XXXXXXXX") || unavailable 'could not create download directory'
-trap 'status=$?; rm -rf "$temp_dir" || status=1; exit "$status"' 0
-trap 'exit 1' HUP INT TERM
+cargo_home=${CARGO_HOME:-${HOME:+$HOME/.cargo}}
+if [ -n "$cargo_home" ]; then
+    case $cargo_home in
+        /*) bin=${cargo_home%/}/bin/vlv ;;
+        *) bin=./${cargo_home%/}/bin/vlv ;;
+    esac
+    if validate_candidate "$bin" 2>/dev/null; then
+        run_vlv "$bin" "$@"
+    fi
+fi
 
-asset=vlv-v$release_version-$target
-download "$base_url/$asset" "$temp_dir/vlv" >/dev/null &&
-    download "$base_url/$asset.sha256" "$temp_dir/$asset.sha256" >/dev/null ||
-    unavailable "download failed for $base_url/$asset or its checksum"
-
-expected=$(LC_ALL=C awk 'NF { print tolower($1); exit }' "$temp_dir/$asset.sha256")
-case $expected in
-    *[!0123456789abcdef]*) unavailable 'invalid SHA256 checksum' ;;
-esac
-[ "${#expected}" -eq 64 ] || unavailable 'invalid SHA256 checksum'
-hash=$(sha256 "$temp_dir/vlv") || unavailable 'could not compute SHA256 checksum'
-actual=$(printf '%s\n' "$hash" | LC_ALL=C awk 'NR == 1 { print tolower($1) }')
-[ "$actual" = "$expected" ] || unavailable 'SHA256 checksum mismatch'
-
-chmod 0755 "$temp_dir/vlv" || unavailable 'could not make downloaded vlv executable'
-validate_candidate "$temp_dir/vlv" || unavailable 'downloaded vlv failed validation'
-mv -f "$temp_dir/vlv" "$cache_dir" || unavailable 'could not install vlv into the cache'
-rm -rf "$temp_dir" || unavailable 'could not clean up download directory'
-trap - 0 HUP INT TERM
-exec "$bin" "$@"
+unavailable 'not found in VLV_BIN, PATH, target/{release,debug}, or CARGO_HOME/bin'

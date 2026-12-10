@@ -1,16 +1,13 @@
 #Requires -Version 5.1
 
 $ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-$releaseVersion = '0.1.0'
 $requiredRange = '>=0.1.0, <0.2.0'
 $workingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
 
 function Stop-Launcher([string]$Reason) {
     [Console]::Error.WriteLine("vlv launcher: No valid vlv ($requiredRange) found: $Reason.")
-    [Console]::Error.WriteLine('Build from source with cargo install --path . or cargo build --release.')
-    [Console]::Error.WriteLine('Set VLV_BIN to your local binary, for example $env:VLV_BIN = "C:\path\to\vlv.exe".')
-    [Console]::Error.WriteLine('Set VLV_RELEASE_BASE_URL or VLV_REPO=<owner>/villv to enable precompiled releases.')
+    [Console]::Error.WriteLine('Build or install locally with cargo install --path . or cargo build --release.')
+    [Console]::Error.WriteLine('Or set VLV_BIN to your local binary, for example $env:VLV_BIN = "C:\path\to\vlv.exe".')
     exit 1
 }
 
@@ -108,6 +105,7 @@ function Find-CompatibleBinary([string]$Path) {
 
 function Invoke-Vlv([string]$FilePath, [string[]]$Arguments) {
     $info = New-ProcessStartInfo $FilePath $Arguments
+    $info.EnvironmentVariables['VLV_LAUNCHER'] = $launcherPath
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -128,50 +126,6 @@ function Invoke-Vlv([string]$FilePath, [string[]]$Arguments) {
     exit $exitCode
 }
 
-function Install-Release([string]$BaseUrl, [string]$CacheDir, [string]$Destination, [string]$Asset) {
-    $tempDir = [IO.Path]::Combine($CacheDir, '.download.' + [guid]::NewGuid().ToString('N'))
-    [void][IO.Directory]::CreateDirectory($tempDir)
-    try {
-        $requestOptions = @{ TimeoutSec = 120 }
-        if ($PSVersionTable.PSVersion.Major -eq 5) {
-            $requestOptions.UseBasicParsing = $true
-        }
-        foreach ($name in $Asset, "$Asset.sha256") {
-            try {
-                Invoke-WebRequest @requestOptions -Uri "$BaseUrl/$name" -OutFile ([IO.Path]::Combine($tempDir, $name)) | Out-Null
-            }
-            catch {
-                throw "download failed for $BaseUrl/$name ($($_.Exception.Message))"
-            }
-        }
-
-        $downloaded = [IO.Path]::Combine($tempDir, $Asset)
-        $checksum = Get-Content -LiteralPath "$downloaded.sha256" -Raw
-        $expected = [regex]::Match([string]$checksum, '\A\s*([0-9a-fA-F]{64})(?:\s|\z)')
-        if (!$expected.Success) {
-            throw 'invalid SHA256 checksum'
-        }
-        $actual = (Get-FileHash -LiteralPath $downloaded -Algorithm SHA256).Hash
-        if ($actual -ne $expected.Groups[1].Value) {
-            throw 'SHA256 checksum mismatch'
-        }
-        if (!(Find-CompatibleBinary $downloaded)) {
-            throw "downloaded vlv failed the executable and --version check (required $requiredRange)"
-        }
-
-        # Replace an existing file atomically on both .NET Framework and newer .NET.
-        if ([IO.File]::Exists($Destination)) {
-            [IO.File]::Replace($downloaded, $Destination, [NullString]::Value)
-        }
-        else {
-            [IO.File]::Move($downloaded, $Destination)
-        }
-    }
-    finally {
-        Remove-Item -LiteralPath $tempDir -Recurse -Force
-    }
-}
-
 $launcherPath = Resolve-PhysicalPath (Get-Item -LiteralPath $PSCommandPath -Force)
 
 if ($env:VLV_BIN) {
@@ -183,57 +137,48 @@ if ($env:VLV_BIN) {
     Invoke-Vlv $bin $args
 }
 
-foreach ($entry in $env:Path -split ';') {
-    $directory = $entry.Trim('"')
-    if (!$directory) {
-        $directory = '.'
+if ($env:Path) {
+    foreach ($entry in $env:Path -split ';') {
+        $directory = $entry.Trim('"')
+        if (!$directory) {
+            $directory = '.'
+        }
+        try {
+            $candidate = [IO.Path]::Combine($directory, 'vlv.exe')
+        }
+        catch [System.ArgumentException] {
+            continue
+        }
+        $bin = Find-CompatibleBinary $candidate
+        if ($bin) {
+            Invoke-Vlv $bin $args
+        }
     }
-    try {
-        $candidate = [IO.Path]::Combine($directory, 'vlv.exe')
+}
+
+$repoRoot = [IO.Path]::GetDirectoryName($launcherPath)
+for ($i = 0; $i -lt 3; $i++) {
+    if (!$repoRoot) {
+        break
     }
-    catch [System.ArgumentException] {
-        continue
+    $repoRoot = [IO.Path]::GetDirectoryName($repoRoot)
+}
+if ($repoRoot) {
+    foreach ($profile in 'release', 'debug') {
+        $candidate = Join-Path (Join-Path (Join-Path $repoRoot 'target') $profile) 'vlv.exe'
+        $bin = Find-CompatibleBinary $candidate
+        if ($bin) {
+            Invoke-Vlv $bin $args
+        }
     }
-    $bin = Find-CompatibleBinary $candidate
+}
+
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } elseif ($HOME) { Join-Path $HOME '.cargo' } else { $null }
+if ($cargoHome) {
+    $bin = Find-CompatibleBinary (Join-Path (Join-Path $cargoHome 'bin') 'vlv.exe')
     if ($bin) {
         Invoke-Vlv $bin $args
     }
 }
 
-$architecture = $env:PROCESSOR_ARCHITEW6432
-if (!$architecture) {
-    $architecture = $env:PROCESSOR_ARCHITECTURE
-}
-if ($architecture -notin 'AMD64', 'X64') {
-    Stop-Launcher "unsupported Windows architecture ($architecture)"
-}
-$target = 'x86_64-pc-windows-msvc'
-
-$cacheRoot = $env:LOCALAPPDATA
-if (!$cacheRoot) {
-    $cacheRoot = [Environment]::GetFolderPath('LocalApplicationData')
-}
-$cacheDir = Join-Path $cacheRoot "villv\bin\v$releaseVersion\$target"
-$destination = Join-Path $cacheDir 'vlv.exe'
-$bin = Find-CompatibleBinary $destination
-if ($bin) {
-    Invoke-Vlv $bin $args
-}
-
-if ($env:VLV_RELEASE_BASE_URL) {
-    $baseUrl = $env:VLV_RELEASE_BASE_URL.TrimEnd('/')
-}
-elseif ($env:VLV_REPO) {
-    $baseUrl = "https://github.com/$env:VLV_REPO/releases/download/v$releaseVersion"
-}
-else {
-    Stop-Launcher 'no release URL configured'
-}
-
-try {
-    Install-Release $baseUrl $cacheDir $destination "vlv-v$releaseVersion-$target.exe"
-}
-catch {
-    Stop-Launcher $_.Exception.Message
-}
-Invoke-Vlv $destination $args
+Stop-Launcher 'not found in VLV_BIN, Path, target\{release,debug}, or CARGO_HOME\bin'
