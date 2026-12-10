@@ -1,6 +1,9 @@
-#Requires -Version 5.1
+#Requires -Version 7.3
 
 $ErrorActionPreference = 'Stop'
+if ($env:VLV_LAUNCHER_PROBING -eq '1') { exit 1 }
+$hasPipelineInput = $MyInvocation.ExpectingInput
+$pipelineInput = if ($hasPipelineInput) { @($input) } else { @() }
 $requiredRange = '>=0.1.0, <0.2.0'
 $workingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
 
@@ -11,45 +14,25 @@ function Stop-Launcher([string]$Reason) {
     exit 1
 }
 
-function Resolve-PhysicalPath([IO.FileSystemInfo]$Item) {
+function Resolve-PhysicalPath([IO.FileSystemInfo]$Item, [int]$Depth = 0) {
     $parent = [IO.Path]::GetDirectoryName($Item.FullName)
     if (!$parent) {
         return $Item.FullName
     }
 
     if ($Item.LinkType -in 'SymbolicLink', 'Junction') {
+        if ($Depth -ge 40) {
+            throw [IO.IOException]::new("Too many symbolic link or junction hops while resolving '$($Item.FullName)'.")
+        }
         $target = @($Item.Target)[0]
-        return Resolve-PhysicalPath (Get-Item -LiteralPath ([IO.Path]::Combine($parent, $target)) -Force)
+        if ([string]::IsNullOrEmpty($target)) {
+            throw [IO.IOException]::new("Empty link target while resolving '$($Item.FullName)'.")
+        }
+        return Resolve-PhysicalPath (Get-Item -LiteralPath ([IO.Path]::Combine($parent, $target)) -Force) ($Depth + 1)
     }
 
-    $physicalParent = Resolve-PhysicalPath (Get-Item -LiteralPath $parent -Force)
+    $physicalParent = Resolve-PhysicalPath (Get-Item -LiteralPath $parent -Force) $Depth
     return [IO.Path]::Combine($physicalParent, $Item.Name)
-}
-
-function Format-WindowsArg([string]$Argument) {
-    # CRT parsing requires doubling backslashes before an escaped or closing quote.
-    $escaped = $Argument -replace '(\\*)"', '$1$1\"' -replace '(\\+)\z', '$1$1'
-    return '"' + $escaped + '"'
-}
-
-function New-ProcessStartInfo([string]$FilePath, [string[]]$Arguments) {
-    $info = [System.Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = $FilePath
-    $info.WorkingDirectory = $workingDirectory
-    $info.UseShellExecute = $false
-
-    if ($info.PSObject.Properties['ArgumentList']) {
-        foreach ($argument in $Arguments) {
-            $info.ArgumentList.Add($argument)
-        }
-    }
-    else {
-        $escaped = foreach ($argument in $Arguments) {
-            Format-WindowsArg $argument
-        }
-        $info.Arguments = $escaped -join ' '
-    }
-    return $info
 }
 
 function Find-CompatibleBinary([string]$Path) {
@@ -64,11 +47,17 @@ function Find-CompatibleBinary([string]$Path) {
           [System.Management.Automation.ItemNotFoundException],
           [System.Management.Automation.DriveNotFoundException],
           [System.Management.Automation.ProviderNotFoundException],
+          [System.IO.IOException],
           [System.UnauthorizedAccessException] {
         return
     }
 
-    $info = New-ProcessStartInfo $file.FullName @('--version')
+    $info = [System.Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $file.FullName
+    $info.WorkingDirectory = $workingDirectory
+    $info.UseShellExecute = $false
+    $info.ArgumentList.Add('--version')
+    $info.EnvironmentVariables['VLV_LAUNCHER_PROBING'] = '1'
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
@@ -103,25 +92,28 @@ function Find-CompatibleBinary([string]$Path) {
     }
 }
 
-function Invoke-Vlv([string]$FilePath, [string[]]$Arguments) {
-    $info = New-ProcessStartInfo $FilePath $Arguments
-    $info.EnvironmentVariables['VLV_LAUNCHER'] = $launcherPath
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $info.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
-    $process = [System.Diagnostics.Process]::Start($info)
+function Invoke-Vlv([string]$FilePath, [string[]]$Arguments, [bool]$HasPipelineInput, [object[]]$PipelineInput) {
+    $PSNativeCommandArgumentPassing = 'Standard'
+    $PSNativeCommandUseErrorActionPreference = $false
+    if ($null -eq $Arguments) { $Arguments = @() }
+    $prevLauncher = [Environment]::GetEnvironmentVariable('VLV_LAUNCHER', 'Process')
     try {
-        # Drain stderr concurrently so a full pipe cannot block stdout.
-        $stderrDrain = $process.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
-        while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
-            $line
+        $env:VLV_LAUNCHER = $launcherPath
+        if ($HasPipelineInput) {
+            $PipelineInput | & $FilePath @Arguments
         }
-        $process.WaitForExit()
-        [void]$stderrDrain.GetAwaiter().GetResult()
-        $exitCode = $process.ExitCode
+        else {
+            & $FilePath @Arguments
+        }
+        $exitCode = $LASTEXITCODE
     }
     finally {
-        $process.Dispose()
+        if ($null -eq $prevLauncher) {
+            Remove-Item Env:VLV_LAUNCHER -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:VLV_LAUNCHER = $prevLauncher
+        }
     }
     exit $exitCode
 }
@@ -134,7 +126,7 @@ if ($env:VLV_BIN) {
         [Console]::Error.WriteLine("vlv launcher: VLV_BIN ($env:VLV_BIN) must point to a regular executable distinct from the launcher and pass the --version check ($requiredRange).")
         exit 1
     }
-    Invoke-Vlv $bin $args
+    Invoke-Vlv $bin $args $hasPipelineInput $pipelineInput
 }
 
 if ($env:Path) {
@@ -151,7 +143,7 @@ if ($env:Path) {
         }
         $bin = Find-CompatibleBinary $candidate
         if ($bin) {
-            Invoke-Vlv $bin $args
+            Invoke-Vlv $bin $args $hasPipelineInput $pipelineInput
         }
     }
 }
@@ -168,7 +160,7 @@ if ($repoRoot) {
         $candidate = Join-Path (Join-Path (Join-Path $repoRoot 'target') $profile) 'vlv.exe'
         $bin = Find-CompatibleBinary $candidate
         if ($bin) {
-            Invoke-Vlv $bin $args
+            Invoke-Vlv $bin $args $hasPipelineInput $pipelineInput
         }
     }
 }
@@ -177,7 +169,7 @@ $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } elseif ($HOME) { Join-Path
 if ($cargoHome) {
     $bin = Find-CompatibleBinary (Join-Path (Join-Path $cargoHome 'bin') 'vlv.exe')
     if ($bin) {
-        Invoke-Vlv $bin $args
+        Invoke-Vlv $bin $args $hasPipelineInput $pipelineInput
     }
 }
 

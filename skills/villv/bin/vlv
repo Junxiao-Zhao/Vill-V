@@ -1,4 +1,5 @@
 #!/bin/sh
+[ "${VLV_LAUNCHER_PROBING:-}" = "1" ] && exit 1
 
 required_range='>=0.1.0, <0.2.0'
 case $0 in
@@ -51,7 +52,7 @@ validate_candidate() {
         diagnostic "$1 points to the launcher"
         return 1
     fi
-    if ! version=$("$1" --version </dev/null 2>/dev/null) ||
+    if ! version=$(VLV_LAUNCHER_PROBING=1 "$1" --version </dev/null 2>/dev/null) ||
         ! printf '%s\n' "$version" | LC_ALL=C awk '
             NF {
                 if (++lines > 1) exit
@@ -94,21 +95,23 @@ if [ -n "${VLV_BIN:-}" ]; then
 fi
 
 # Split on colons without glob expansion, including empty entries for the current directory.
-remaining_path=${PATH-}
-while :; do
-    directory=${remaining_path%%:*}
-    case $directory in
-        /*) bin=$directory/vlv ;;
-        *) bin=./${directory:+$directory/}vlv ;;
-    esac
-    if validate_candidate "$bin" 2>/dev/null; then
-        run_vlv "$bin" "$@"
-    fi
-    case $remaining_path in
-        *:*) remaining_path=${remaining_path#*:} ;;
-        *) break ;;
-    esac
-done
+if [ -n "${PATH-}" ]; then
+    remaining_path=$PATH
+    while :; do
+        directory=${remaining_path%%:*}
+        case $directory in
+            /*) bin=$directory/vlv ;;
+            *) bin=./${directory:+$directory/}vlv ;;
+        esac
+        if validate_candidate "$bin" 2>/dev/null; then
+            run_vlv "$bin" "$@"
+        fi
+        case $remaining_path in
+            *:*) remaining_path=${remaining_path#*:} ;;
+            *) break ;;
+        esac
+    done
+fi
 
 if [ -n "$launcher_dir" ] && repo_root=$(cd -P "$launcher_dir/../../.." 2>/dev/null && pwd -P); then
     for bin in \
