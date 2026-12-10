@@ -158,6 +158,7 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
         .transpose()?;
     let mut data = json!({
         "parent_id": parent_id, "parent_status": parent.as_ref().map(|n| n.status),
+        "parent_open_asks": 0,
         "can_report_done": false, "ready_to_start": [], "active": [], "needs_action": [], "waiting_deps": [],
     });
     if args.explain {
@@ -166,7 +167,9 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
     if let Some(parent) = parent.filter(|parent| parent.status == NodeStatus::Active) {
         let schedule = db::evaluate_subtree_schedule(&tx, &parent.id)?;
         let parent_schedule = &schedule[&parent.id];
+        data["parent_open_asks"] = json!(parent_schedule.open_ask_ids.len());
         data["can_report_done"] = json!(parent_schedule.can_report_done());
+        let parent_can_dispatch = parent_schedule.open_ask_ids.is_empty();
 
         let mut ready_to_start = Vec::new();
         let mut active = Vec::new();
@@ -177,7 +180,11 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
             let mut entry = json!({"node_id": child.id, "status": child.status, "goal": child.goal,
                 "attempt": child.attempt, "contract_version": child.contract_version});
             match child.status {
-                NodeStatus::Pending if child.ready_to_start() => ready_to_start.push(entry),
+                NodeStatus::Pending if child.ready_to_start() => {
+                    if parent_can_dispatch {
+                        ready_to_start.push(entry);
+                    }
+                }
                 NodeStatus::Active => {
                     entry["has_children"] = json!(!child.children.is_empty());
                     entry["own_open_asks"] = json!(child.open_ask_ids.len());
@@ -218,6 +225,16 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
             };
             let mut blockers = Vec::new();
             let mut queue = VecDeque::new();
+            let mut enqueued = HashSet::new();
+            let enqueue = |queue: &mut VecDeque<(String, bool)>,
+                           enqueued: &mut HashSet<(String, bool)>,
+                           id: &str,
+                           expand_children: bool| {
+                let key = (id.to_owned(), expand_children);
+                if enqueued.insert(key.clone()) {
+                    queue.push_back(key);
+                }
+            };
             for entry in schedule
                 .values()
                 .filter(|entry| !entry.status.is_terminal())
@@ -227,7 +244,7 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
                 }
                 for dep in &entry.unsatisfied_deps {
                     if !schedule.contains_key(dep) {
-                        queue.push_back((dep.clone(), true));
+                        enqueue(&mut queue, &mut enqueued, dep, true);
                     }
                 }
             }
@@ -245,7 +262,7 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
                         blockers.push(blocker_json(entry, false));
                         for dep in &entry.unsatisfied_deps {
                             if !schedule.contains_key(dep) {
-                                queue.push_back((dep.clone(), true));
+                                enqueue(&mut queue, &mut enqueued, dep, true);
                             }
                         }
                         if entry.status == NodeStatus::Pending
@@ -258,7 +275,7 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
                                     if parent_entry.status != NodeStatus::Active
                                         || !parent_entry.open_ask_ids.is_empty()
                                     {
-                                        queue.push_back((pid.clone(), false));
+                                        enqueue(&mut queue, &mut enqueued, pid, false);
                                     }
                                 }
                             }
@@ -272,7 +289,7 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
                             if !schedule.contains_key(child)
                                 && !run_schedule[child].status.is_terminal()
                             {
-                                queue.push_back((child.clone(), true));
+                                enqueue(&mut queue, &mut enqueued, child, true);
                             }
                         }
                     }

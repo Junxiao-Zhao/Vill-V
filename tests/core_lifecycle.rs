@@ -1070,6 +1070,8 @@ fn hardening_amend_fences_fingerprints_and_unknown_fields() {
         5,
         "CONFLICT",
     );
+    assert_eq!(e["details"]["node_id"], id);
+    assert_eq!(e["details"]["expected_contract_version"], 1);
     assert_eq!(e["details"]["current_contract_version"], 2);
     let (code, result) = c.run(
         &["amend", &id, "--as", &root, "--drop-after", "absent"],
@@ -1156,6 +1158,7 @@ fn hardening_reuse_fence_guidance_and_ordered_tree() {
         "ok",
     ]);
     let (_, reused) = c.run(&spawn, None);
+    assert_eq!(reused["data"]["brief"], Value::Null);
     assert_eq!(
         reused["warnings"][0]["code"],
         "IDEMPOTENT_REUSE_NON_PENDING"

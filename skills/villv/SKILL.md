@@ -176,7 +176,7 @@ Every write command enforces these 6 axioms inside SQLite transactions:
 
 - **Omitting `<P>`**: `0` active runs → empty; `1` active run → defaults to its `root`; `>= 2` active runs → `AMBIGUOUS_ACTIVE_RUN` (exit `3`, listing `candidate_roots`).
 - **When `P.status != active`**: returns empty buckets.
-- **Top-level fields**: `parent_id`, `parent_status`, and `can_report_done: bool` (`true` iff `P.status == active`, `0` open asks across the entire subtree, and zero `pending | active | failed` descendants). **Never infer completion merely from empty scheduling buckets.**
+- **Top-level fields**: `parent_id`, `parent_status`, `parent_open_asks`, and `can_report_done: bool` (`true` iff `P.status == active`, `0` open asks across the entire subtree, and zero `pending | active | failed` descendants). **Never infer completion merely from empty scheduling buckets.**
 
 ### Pure Predicates & 4 Orthogonal Buckets
 
@@ -190,7 +190,7 @@ Every write command enforces these 6 axioms inside SQLite transactions:
 
 | Bucket | Condition & Fields |
 | :--- | :--- |
-| `ready_to_start` | `c.status == pending && own_blockers_empty(c)`; includes `attempt` (`0` initially or bumped `attempt` after `retry`) for `resume <c> --attempt <attempt>`. |
+| `ready_to_start` | `c.status == pending && own_blockers_empty(c)` while `parent_open_asks == 0`; includes `attempt` (`0` initially or bumped `attempt` after `retry`) for `resume <c> --attempt <attempt>`. |
 | `active` | All `c.status == active` direct children with `attempt`, `contract_version`, `has_children`, `own_open_asks`, `subtree_open_asks`, `resumable` (`own_blockers_empty(c)`), `just_unblocked`, `needs_attention`. |
 | `needs_action` | `failed` (`c.status == failed`) and `broken_dep` (`c.status == pending && has_cancelled_dep(c)`). |
 | `waiting_deps` | `c.status == pending && !own_blockers_empty(c) && !has_cancelled_dep(c)` (waiting on active upstream dependencies). |

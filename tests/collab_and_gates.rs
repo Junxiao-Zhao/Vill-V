@@ -747,6 +747,12 @@ fn hardening_own_ask_blocks_attention_through_ancestors() {
             ]);
         }
         let ask = c.ask(&b, "1");
+        let next_b = c.next(&b);
+        assert_eq!(next_b["parent_open_asks"], 1, "{state}");
+        assert!(
+            next_b["ready_to_start"].as_array().unwrap().is_empty(),
+            "{state}"
+        );
         assert_eq!(
             entry(&c.next(&root), "active", &a)["needs_attention"],
             false,
@@ -758,6 +764,11 @@ fn hardening_own_ask_blocks_attention_through_ancestors() {
             "{state}"
         );
         c.answer(&root, &ask);
+        let next_b = c.next(&b);
+        assert_eq!(next_b["parent_open_asks"], 0, "{state}");
+        if state == "pending" {
+            assert_eq!(entry(&next_b, "ready_to_start", &child)["node_id"], child);
+        }
         assert_eq!(entry(&c.next(&root), "active", &a)["needs_attention"], true);
         assert_eq!(entry(&c.next(&a), "active", &b)["just_unblocked"], true);
     }
@@ -854,7 +865,13 @@ fn hardening_notify_environment_and_override() {
         (json!(true), json!(true))
     );
     let (_, failed) = run(&ask, Some("exit 1"));
-    assert_eq!(failed["data"]["notify_succeeded"], false);
+    assert_eq!(
+        (
+            failed["data"]["notify_triggered"].clone(),
+            failed["data"]["notify_succeeded"].clone()
+        ),
+        (json!(true), json!(false))
+    );
     assert_eq!(failed["warnings"][0]["code"], "NOTIFY_HOOK_FAILED");
     let (_, none) = run(&ask, None);
     assert_eq!(

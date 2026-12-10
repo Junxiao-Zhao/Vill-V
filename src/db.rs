@@ -165,7 +165,7 @@ pub fn open_db_for_init(state_dir: &Path) -> Result<Connection, VlvError> {
     Ok(conn)
 }
 
-fn open_v2(state_dir: &Path, flags: OpenFlags) -> Result<Connection, VlvError> {
+fn existing_db_path(state_dir: &Path) -> Result<PathBuf, VlvError> {
     let path = state_dir.join(DB_FILENAME);
     if !path.try_exists()? {
         return Err(VlvError::not_found(
@@ -176,6 +176,11 @@ fn open_v2(state_dir: &Path, flags: OpenFlags) -> Result<Connection, VlvError> {
             json!({"path": path}),
         ));
     }
+    Ok(path)
+}
+
+fn open_v2(state_dir: &Path, flags: OpenFlags) -> Result<Connection, VlvError> {
+    let path = existing_db_path(state_dir)?;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
     require_v2(user_version(&conn)?)?;
@@ -245,16 +250,7 @@ fn open_db_readonly_with(
     state_dir: &Path,
     open: impl FnOnce(&Path) -> rusqlite::Result<(Connection, i32)>,
 ) -> Result<Connection, VlvError> {
-    let path = state_dir.join(DB_FILENAME);
-    if !path.try_exists()? {
-        return Err(VlvError::not_found(
-            format!(
-                "state database {} does not exist; choose an existing --state or run vlv init",
-                path.display()
-            ),
-            json!({"path": path}),
-        ));
-    }
+    let path = existing_db_path(state_dir)?;
     match open(&path) {
         Ok((conn, version)) => {
             require_v2(version)?;
@@ -1127,12 +1123,21 @@ mod tests {
             "file:///C:/data/a?immutable=1"
         );
         assert!(sqlite_immutable_uri_from_str("relative", false).is_none());
-        let err = Connection::open_with_flags(
-            "file:////server/share/missing?immutable=1",
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        let mem_unc = Connection::open_with_flags(
+            "file:////server/share/missing?mode=memory",
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI,
+        );
+        assert!(mem_unc.is_ok());
+        let bad_auth = Connection::open_with_flags(
+            "file://server/share/missing?mode=memory",
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI,
         )
         .unwrap_err();
-        assert!(!err.to_string().contains("invalid uri authority"));
+        assert!(bad_auth.to_string().contains("invalid uri authority"));
     }
 
     #[cfg(unix)]
