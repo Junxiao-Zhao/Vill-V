@@ -69,16 +69,18 @@ container (active)
         ```
      3. **Leave `done` non-winning candidates intact** — never call `vlv cancel` on a `done` node (`cancel` on `done` fails with `INVALID_STATUS`, exit `3`).
      4. Inspect `affected_dependents` returned in `vlv cancel`'s JSON `data` in case any external dependency pointed at a cancelled candidate.
-     5. Follow [`../SKILL.md`](../SKILL.md) §4's completion rule: verify `can_report_done: true` in `vlv --state "$STATE" next "$CONTAINER"`. For a dedicated container (or `root` concluding the entire run), submit `report done` recording the selected winner ID, score, and winning outputs; if `root` or a longer-lived parent hosts `best-of-n` inline with downstream verification/stages still to spawn, keep it `active` (record the selection in a note if helpful) instead of calling `report done`:
-        ```sh
-        # Dedicated container (or root concluding the entire run):
-        vlv --state "$STATE" report "$CONTAINER" --file winner_report.json \
-          --attempt "$CONTAINER_ATTEMPT" --contract-version "$CONTRACT_VER" --as "$CONTAINER"
-        ```
+     5. Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule:
+        - **Dedicated container (or `root` concluding the entire run)**: verify `can_report_done: true` in `vlv --state "$STATE" next "$CONTAINER"`, then submit `report done` recording the selected winner ID, score, and winning outputs:
+          ```sh
+          # Dedicated container (or root concluding the entire run):
+          vlv --state "$STATE" report "$CONTAINER" --file winner_report.json \
+            --attempt "$CONTAINER_ATTEMPT" --contract-version "$CONTRACT_VER" --as "$CONTAINER"
+          ```
+        - **Inline coordinator (`root` or longer-lived parent with other stages/verifiers remaining)**: converge only this pattern's candidate/judge children, keep the parent `active` (do not wait on whole-parent `can_report_done` or call `report done`), and hand the selected winner to the enclosing workflow.
      - If the container contract explicitly permits synthesis, a post-judge `--after "$JUDGE"` synthesizer (or parent convergence before `report done`) may port a clean secondary improvement into the winning baseline.
 4. **Zero-Qualifying Path**:
-   If **`0` candidates reach `done`** (judge skipped) OR **`0` candidates pass `acceptance`** (after judge ran), do **NOT** select a weak fallback:
-   - **Case A — Nested Container (`$CONTAINER != root`)**:
+   If **`0` candidates reach `done`** (judge skipped) OR **`0` candidates pass `acceptance`** (after judge ran), do **NOT** select a weak fallback. Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule:
+   - **Case A — Dedicated Container (closing this node)**:
      1. Settle or stop-and-cancel any remaining `pending | active` descendants first (`vlv report --status failed` rejects with `ACTIVE_DESCENDANTS`, exit `3`, if any descendant is still `pending` or `active`; `failed` descendants may remain as failure evidence or be cancelled).
      2. Submit `vlv report "$CONTAINER" --file negative_report.json --attempt "$CONTAINER_ATTEMPT" --as "$CONTAINER"` with `status: "failed"`, keeping downstream `--after "$CONTAINER"` nodes locked automatically:
         - **When `judge` ran (`>= 1` `done` candidate, `0` passed acceptance)**: cite `judge` diagnostics (e.g., `"outputs": ["judge/rubric_scores.json"]`):
@@ -101,16 +103,16 @@ container (active)
             "followups": []
           }
           ```
-     3. **Who calls `vlv ask`**: A `failed` node CANNOT call `vlv ask` (`INVALID_STATUS`, exit `3`). Instead, `$CONTAINER`'s **`active` parent** reads `vlv show "$CONTAINER"` and calls `vlv ask` on itself to present the negative findings to the human!
-   - **Case B — Direct `root` Orchestration (`$CONTAINER == root`)**:
-     - Do NOT report `root` `failed` before asking; `root` calls `vlv ask "$ROOT" --question "..." --as "$ROOT"` **while still `active`** so the human can respond via `vlv answer` to `retry`, `amend`, spawn a new wave, or conclude `failed`.
+     3. **Who calls `vlv ask`**: A `failed` node CANNOT call `vlv ask` (`INVALID_STATUS`, exit `3`). Instead, `$CONTAINER`'s **`active` parent** reads `vlv show "$CONTAINER"` and calls `vlv ask` on itself to present the negative findings to the human.
+   - **Case B — Inline Coordinator (`root` or longer-lived parent keeping control)**:
+     - Do NOT call `report failed` on the enclosing parent; keep it `active`, call `vlv ask "$SELF" [--attempt "$ATTEMPT"] --question "..." --as "$SELF"` while still `active`, and let the enclosing workflow `retry`, `amend`, spawn a new wave, or conclude `failed` after `root` records `vlv answer`.
 
 ## 4. Human Ask Points
 
-- **Tie-breaker**: If top candidates tie on acceptance criteria with competing trade-offs (e.g., latency vs. maintainability), the `active` orchestrator calls `vlv ask` and `root` persists `vlv answer` before cancelling non-winners and calling `report done`.
+- **Tie-breaker**: If top candidates tie on acceptance criteria with competing trade-offs (e.g., latency vs. maintainability), the `active` orchestrator calls `vlv ask` and `root` persists `vlv answer` before cancelling non-winners and converging.
 - **All-failed escalation**:
-  - Nested container reports `failed` first, and its **`active` parent** reads `vlv show` and calls `vlv ask`.
-  - Direct `root` orchestration calls `vlv ask` while still `active`.
+  - Dedicated container reports `failed` first, and its **`active` parent** reads `vlv show` and calls `vlv ask`.
+  - Inline coordinator (`root` or longer-lived parent) keeps itself `active` and calls `vlv ask` directly.
   - Present `judge` rubric diagnostics when `judge` ran, or candidate failure diagnostics when `judge` was skipped.
 
 ## 5. Check & Verification Nodes

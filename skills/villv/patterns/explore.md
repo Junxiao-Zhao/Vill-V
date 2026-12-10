@@ -70,10 +70,12 @@ explore_container (active, target: up to k winners)
         ```
      3. **Cancel ALL dispensable `pending`, `active`, AND permanently `failed` branches**: Because `report done` requires zero `pending | active | failed` descendants, you MUST explicitly `vlv cancel` permanently `failed` dead-end branches before calling `report done` — while leaving `done` non-selected branches intact (`cancel` on a `done` node fails with `INVALID_STATUS`, exit `3`).
      4. Inspect `affected_dependents` returned by `vlv cancel` if any cross-branch nodes depended on a cancelled branch.
-   - Verify `can_report_done: true` in `vlv --state "$STATE" next "$CONTAINER"` and follow [`../SKILL.md`](../SKILL.md) §4's completion rule: for a dedicated container (or `root` concluding the entire run), submit `vlv report "$CONTAINER"` (`status: "done"`, listing the selected winner IDs and outputs; non-`root` passes `--attempt` and `--contract-version`); if `root` or a longer-lived parent hosts `explore` inline with a downstream checker or next stage still to spawn, keep it `active` instead of calling `report done`.
+   - Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule:
+     - **Dedicated container (or `root` concluding the entire run)**: verify `can_report_done: true` in `vlv --state "$STATE" next "$CONTAINER"`, then submit `vlv report "$CONTAINER"` (`status: "done"`, listing the selected winner IDs and outputs; non-`root` passes `--attempt` and `--contract-version`).
+     - **Inline coordinator (`root` or longer-lived parent with a downstream checker or next stage remaining)**: converge only this exploration's own branch nodes, keep the parent `active` (do not wait on whole-parent `can_report_done` or call `report done`), and hand the selected winners to the enclosing workflow.
 4. **Mandatory Zero-Selection Negative-Result Path**:
-   If **`0`** hypotheses qualify after branches settle, **do NOT lower the threshold or force-select a weak branch**:
-   - **Nested container (`$CONTAINER != root`)**:
+   If **`0`** hypotheses qualify after branches settle, **do NOT lower the threshold or force-select a weak branch**. Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule:
+   - **Dedicated container (closing this node)**:
      1. Ensure no `pending | active` descendants remain (wait for settling, or stop live host jobs and `vlv cancel` remaining `pending | active` branches; `report failed` rejects `ACTIVE_DESCENDANTS`, exit `3`).
      2. Submit `vlv report "$CONTAINER" --file negative_report.json --attempt "$CONTAINER_ATTEMPT" --as "$CONTAINER"` with **`status: "failed"`** documenting hypotheses tested, failure causes, and dead ends:
         ```json
@@ -86,13 +88,13 @@ explore_container (active, target: up to k winners)
         }
         ```
      3. Downstream nodes wired via `--after "$CONTAINER"` remain locked automatically. `$CONTAINER`'s **`active` parent** reads `vlv show "$CONTAINER"` and calls `vlv ask` on itself (NEVER from the `failed` container, because `ask` requires `status == active`).
-   - **Direct `root` orchestration (`$CONTAINER == root`)**:
-     - `root` calls `vlv ask "$ROOT" --question "..." --as "$ROOT"` **while still `active`** so the human can choose via `vlv answer` whether to spawn a new wave, `amend` constraints, or report `failed`.
+   - **Inline coordinator (`root` or longer-lived parent keeping control)**:
+     - Do NOT call `report failed` on the enclosing parent; keep it `active`, call `vlv ask "$SELF" [--attempt "$ATTEMPT"] --question "..." --as "$SELF"` while still `active`, and let the enclosing workflow spawn a new wave, `amend` constraints, or conclude `failed` after `root` records `vlv answer`.
 
 ## 4. Human Ask Points
 
 - **Pre-launch / mid-exploration checkpoint**: Optionally call `vlv ask` (while `active`) to let the human filter proposed hypotheses or confirm evaluation thresholds before committing heavy compute.
-- **Zero-selection checkpoint**: On a nested container's negative-result `failed` report, the **`active` parent** reads `vlv show` and calls `vlv ask` with the negative findings; when `root` orchestrates directly, `root` calls `vlv ask` while still `active`.
+- **Zero-selection checkpoint**: On a dedicated container's negative-result `failed` report, the **`active` parent** reads `vlv show` and calls `vlv ask` with the negative findings; an inline coordinator (`root` or longer-lived parent) keeps itself `active` and calls `vlv ask` directly.
 
 ## 5. Check & Verification Nodes
 

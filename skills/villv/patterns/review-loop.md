@@ -50,11 +50,9 @@ vlv --state "$STATE" note add "$PARENT" --attempt "$PARENT_ATTEMPT" \
   --as "$PARENT"
 ```
 
-- **Tool-enforced safety bounds**: The `review-ledger` note enforces the round cap; pair it with [`../SKILL.md`](../SKILL.md) §4 budgets on `$PARENT` (`budget.max_children` limits non-`cancelled` direct children — cancelled nodes free slots — and `budget.max_retries` caps in-place transient retries).
+- **Tool-enforced safety bounds**: The coordinator enforces the round cap using the `review-ledger` note, while `vlv` enforces configured [`../SKILL.md`](../SKILL.md) §4 budgets on `$PARENT` (`budget.max_children` limits non-`cancelled` direct children — cancelled nodes free slots — and `budget.max_retries` caps in-place transient retries).
 - **Clean reviewer crash/timeout recovery**:
-  - If a reviewer crashes or times out without reporting a valid 5-section review, stop its live host job, mark it `failed` if still `active` (`vlv fail "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --target-attempt "$REV_ATTEMPT" --as "$PARENT"`), and either:
-    - Reset in place via `vlv retry "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --reason "transient reviewer crash" --as "$PARENT"` and dispatch `vlv resume "$REV_ID" --attempt <new_attempt> --as "$REV_ID"`, **OR**
-    - Cancel via `vlv cancel "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --as "$PARENT"` and spawn a fresh replacement (because Route A excludes `cancelled` nodes from the idempotency lookup, reusing the same `--key` or choosing a new one both work). Neither `retry` nor replacing a crashed `cancelled` reviewer consumes an extra review round in the `review-ledger` note.
+  - If a reviewer crashes or times out without reporting a valid 5-section review (whether pre-claim `pending` or post-claim `active`), either follow [`../adapters.md`](../adapters.md) Flow C (stop live host job, `vlv fail "$REV_ID"` with `--target-attempt` bound to the failed execution, then `vlv retry "$REV_ID"` and dispatch `vlv resume "$REV_ID" --attempt <new_attempt> --as "$REV_ID"`), **OR** cancel via `vlv cancel "$REV_ID" [--attempt "$PARENT_ATTEMPT"] --as "$PARENT"` and spawn a fresh replacement (because Route A excludes `cancelled` nodes from the idempotency lookup, reusing the same `--key` or choosing a new one both work). Neither `retry` nor replacing a crashed `cancelled` reviewer consumes an extra review round in the `review-ledger` note.
 
 ### B. Fresh Reviewer & 4-Slot Review Brief
 Every round MUST spawn a **brand-new** read-only reviewer node (never reuse or debate inside a prior reviewer session). Define the reviewer's minimal 5-field `Contract` (`goal`, plain-text `scope`, `acceptance`, `budget`, `inputs`) and pass all **4 mandatory slots** via `inputs` and the `review-ledger` note:

@@ -71,10 +71,10 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
 
 ### Flow C: Crash Takeover (Leaf vs. Nested Container)
 
-- **Leaf (or target with zero `pending | active` descendants)**:
+- **Leaf (or target in `pending | active` with zero `pending | active` descendants)**:
   1. Confirm the host unit for `c` has terminated without a terminal `report`.
-  2. Mark `c` failed using `--target-attempt` so a late callback cannot overwrite a newer attempt:
-     `vlv --state <dir> fail <c> [--attempt <p_att>] --target-attempt <c.attempt> --reason "host unit exited without report" --as <parent>`
+  2. Mark `c` failed per [SKILL.md](SKILL.md) §6 using `--target-attempt <failed_attempt>` bound to the specific failed host execution (if the callback's originating attempt cannot be established, reconcile live host units and `show <c>` first so a late callback never fails a newer replacement attempt):
+     `vlv --state <dir> fail <c> [--attempt <p_att>] --target-attempt <failed_attempt> --reason "host unit exited without report" --as <parent>`
   3. Reset `c` to `pending` (bumps `retry_count += 1` and `attempt += 1`):
      `vlv --state <dir> retry <c> [--attempt <p_att>] --reason "re-dispatch after host crash" --as <parent>`
   4. Read the new `attempt` from `vlv --state <dir> next <parent>` (`ready_to_start`) and dispatch a fresh unit calling `resume <c> --attempt <new_attempt>`.

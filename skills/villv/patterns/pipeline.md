@@ -54,7 +54,7 @@ stage_b ──┘
        "inputs": ["artifacts/build.tar.gz", "artifacts/manifest.json"]
      }
      ```
-     - **Contract amendment (`pending | active | failed`)**: Passing `--contract` increments `contract_version += 1` and logs a snapshot in `events` (an `active` stage must pass the bumped `--contract-version` when calling `report done`; `amend` cannot relax `runs.max_depth`):
+     - **Contract amendment (`pending | active | failed`)**: Passing `--contract` increments `contract_version += 1` and logs a snapshot in `events` (`amend` cannot relax `runs.max_depth`). Per [`../SKILL.md`](../SKILL.md) §4, `--contract-version` on `report done` represents the version actually fulfilled: if an `active` stage hits `CONFLICT` after an amendment, it MUST read the amended contract via `vlv show "$STAGE_C"` and verify or update its work against the revised criteria before re-reporting with the new `contract_version`:
        ```sh
        vlv --state "$STATE" amend "$STAGE_C" --attempt "$PARENT_ATTEMPT" \
          --contract stage_c_resolved.json --as "$PARENT"

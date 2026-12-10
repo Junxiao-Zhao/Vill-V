@@ -142,10 +142,12 @@ Submit via **either** form:
   ```
 
 Fence & completion rules for `report`:
-- **Non-`root` `report done`**: MUST pass `--attempt <n>` AND `--contract-version <v>` (missing → `USAGE_ERROR` exit `2`; mismatch → `CONFLICT` exit `5`). Rejected if `own_open_asks > 0` (`NOT_READY`, exit `3`) or if subtree has any open ask or `pending | active | failed` descendant (`NOT_READY` / `ACTIVE_DESCENDANTS`, exit `3`).
+- **Non-`root` `report done`**: MUST pass `--attempt <n>` AND `--contract-version <v>` (missing → `USAGE_ERROR` exit `2`; mismatch → `CONFLICT` exit `5`). Pass the `contract_version` your work actually fulfilled; if `report done` returns `CONFLICT` after an `amend`, inspect the updated contract via `show`, verify or update your work against the amended criteria, and only then re-report with the new `contract_version`. Rejected if `own_open_asks > 0` (`NOT_READY`, exit `3`) or if subtree has any open ask or `pending | active | failed` descendant (`NOT_READY` / `ACTIVE_DESCENDANTS`, exit `3`).
 - **Non-`root` `report failed`**: MUST pass `--attempt <n>` (does **not** check `--contract-version`). Permitted even when `own_open_asks > 0`; rejected if subtree has any `pending | active` descendant (`ACTIVE_DESCENDANTS`, exit `3`). Automatically cancels the node's own `open` asks.
 - **`root`**: `--attempt` is optional (validated if explicitly passed) and `--contract-version` is not required on `report done`. Same subtree open-ask and descendant rules apply.
-- **Dedicated container vs. inline coordinator completion**: A dedicated container node submits `report done` once `can_report_done: true` holds in `vlv next`. When `root` (or a longer-lived parent) hosts a pattern inline and still needs to spawn follow-on stages or downstream verifiers, keep the parent `active` (record intermediate synthesis/verdicts via `vlv note add` if needed) and call `report done` on `root` only when the entire run itself concludes.
+- **Dedicated container vs. inline coordinator lifecycle**: Whole-node gates (`can_report_done: true`, `report done`, and `report failed`) apply ONLY when closing the reporting node itself:
+  - **Dedicated container (or `root` closing the entire run)**: Verify `can_report_done: true` in `vlv next` before calling `report done`; on terminal failure, settle/cancel `pending | active` descendants before calling `report failed` (and let the active parent escalate via `vlv ask`).
+  - **Inline coordinator (`root` or any longer-lived parent hosting a pattern alongside other stages)**: Do NOT wait on whole-parent `can_report_done` (which stays `false` while sibling/downstream stages remain `pending`) and do NOT call `report done` or `report failed` on the enclosing parent. Converge only the pattern's own children, keep the enclosing parent `active`, hand the outcome (or `vlv ask` while `active` on zero qualifiers) back to the enclosing workflow, and record intermediate state via `vlv note add` if needed.
 - Both forms persist `last_report_json` and `last_report_attempt = node.attempt`.
 
 ## 5. Actor Admission, Write Fence & Open-Ask Gates
@@ -216,7 +218,7 @@ Wait rule: When calling `vlv ask` or awaiting child callbacks, keep your node `a
 - **Mark lost/crashed child `failed` (`fail`)**:
   `vlv --state <dir> fail <target> [--attempt <actor_attempt>] [--target-attempt <n>] [--cascade] [--reason "<text>"] --as <ancestor>`
   - Strict ancestor marks a `pending | active` non-`root` descendant `failed` and cancels `target`'s own `open` asks.
-  - Pass `--target-attempt <n>` so a stale callback cannot fail a newer attempt (`CONFLICT`, exit `5`).
+  - Pass `--target-attempt <failed_attempt>` using the **attempt bound to the specific failed host execution** (NOT re-read blindly from the current `vlv next` row), so a late callback from an older attempt returns `CONFLICT` (exit `5`) instead of failing a newer replacement attempt. If a callback's originating attempt cannot be established, reconcile live host units and `show <target>` before deciding whether to call `fail`.
   - If `target` has `pending | active` descendants and `--cascade` is omitted → rejects with `ACTIVE_DESCENDANTS` (exit `3`). With `--cascade`, cancels all `pending | active | failed` strict descendants, closes their `open` asks, and returns changed nodes + cross-subtree `affected_dependents`.
 - **Retry failed node (`retry`)**:
   `vlv --state <dir> retry <target> [--attempt <actor_attempt>] [--reason "<text>"] --as <actor>`
