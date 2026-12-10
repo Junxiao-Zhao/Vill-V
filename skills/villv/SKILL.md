@@ -1,240 +1,310 @@
 ---
 name: villv
-description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI for durable resumable node trees, dependency DAGs, exploration/review loops, shared notes, resource slots, and direct human-in-the-loop escalation.
+description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI (14 commands, 5 pure task states) for durable resumable node trees, dependency DAGs, CAS attempt write fences, shared notes, and root-only human escalation.
 ---
 
 # Vill-V — Hierarchical Multi-Agent Orchestration Kernel
 
-`villv` separates durable orchestration state (`vlv` CLI) from execution units (harness threads and workers). All state transitions, budgets, dependencies, notes, resource slots, and human decisions live in `vlv`; agents make judgments and drive the active harness.
+`villv` separates durable task orchestration state (`vlv` CLI, SQLite WAL) from execution units (host harness threads and workers). All task states, DAG dependencies, versioned contracts, structured reports, shared notes, blocking human asks, CAS `attempt` fences, and hard budget caps live in `vlv`; agents make decisions and drive the host harness.
 
-## 1. CLI Version & Launcher Convention
+## 1. CLI Version, Launcher & Environment
 
 - **Required `vlv` CLI version**: `>=0.1.0, <0.2.0` (`0.1.0-*` pre-releases are rejected).
-- **Mandatory invocation**: Invoke EVERY `vlv ...` command in this skill and in `patterns/*.md` through the loaded skill directory's platform launcher, passing `--state <dir>` explicitly (`VLV_STATE` is fallback only):
+- **Mandatory invocation**: Run EVERY `vlv ...` command in this skill and in `patterns/*.md` through the loaded skill directory's platform launcher, passing `--state <dir>` explicitly (`VLV_STATE` is fallback only):
   - **POSIX**: `<SKILL_DIR>/bin/vlv --state <dir> <command> ...`
   - **Windows**: `<SKILL_DIR>/bin/vlv.ps1 --state <dir> <command> ...`
-- Using the skill launcher ensures commands work from any working directory even when `vlv` is not on `PATH`. Throughout this document and `patterns/*.md`, `vlv ...` is shorthand for the platform launcher invocation above.
-- **Runtime environment variables**:
-  - `VLV_STATE`: Fallback state directory when `--state` is omitted (briefs MUST still pass `--state <dir>` explicitly).
-  - `VLV_ACTOR`: Optional fallback for `--as <self_node_id>` on write commands.
-  - `VLV_BIN`: Explicit override path to the `vlv` executable (must satisfy `>=0.1.0, <0.2.0`).
+- Throughout this document and `patterns/*.md`, `vlv ...` is shorthand for the platform launcher invocation above.
+- **Environment variables**:
+  - `VLV_LAUNCHER`: Automatically exported by `<SKILL_DIR>/bin/vlv` and `<SKILL_DIR>/bin/vlv.ps1` with the launcher's canonical absolute path.
+  - `VLV_STATE`: Fallback state directory when `--state` is omitted (dispatch briefs MUST still pass `--state <dir>` explicitly).
+  - `VLV_BIN`: Explicit override path to the `vlv` binary (must satisfy `>=0.1.0, <0.2.0` and not be a `0.1.0-*` pre-release).
+- **Explicit actor flag (NO `VLV_ACTOR`, NO `--as human`)**: `VLV_ACTOR` does not exist. Every write command except `init` MUST pass `--as <actor>` explicitly. Human decisions and answers are recorded exclusively by `root` using `--as <root_node_id>` (never `--as human`).
 
-## 2. Entry Routing & Context Recovery
+## 2. Pure Task State Machine & Route A Boundary
+
+- **Route A boundary (transparent disclosure)**:
+  - **`vlv` owns pure task state (SQLite WAL, `user_version = 2`)**: node tree, DAG edges, versioned contracts, reports, shared `notes`, blocking `asks`, per-turn CAS `attempt` fences, and budget enforcement.
+  - **Host harness owns execution-unit state**: launching workers/threads, host handles/IDs, liveness (actively executing vs. ended turn), concurrency caps, forceful termination of live units, external file isolation, and native parent callbacks on completion or failure.
+  - `vlv` stores **zero host handles**. Stale callbacks and duplicate claims are blocked in SQLite via `--attempt` CAS fences; `vlv next` reports objective task state that the parent reconciles against the host's live child list (see [adapters.md](adapters.md)).
+- **5 pure task states**:
+  - `pending`: Created, not yet claimed (guaranteed to have zero `pending | active` descendants).
+  - `active`: In progress — whether the agent is actively executing, waiting on child callbacks, or ended its turn waiting on an `open` ask.
+  - `done`: Completed (terminal).
+  - `failed`: Failed (recoverable: a strict ancestor can `retry` back to `pending`, or a `failed` `root` can self-`retry` back to `active`).
+  - `cancelled`: Discarded (terminal).
+
+```text
+pending ──(resume --attempt <expected>)──▶ active ──▶ done | cancelled   [Terminal]
+   ▲                                          │
+   │ (ancestor retry: attempt += 1)           ▼
+   └─────────────────────────────────────── failed                       [Recoverable; failed root retries to active]
+```
+
+All `ask`s are blocking gates persisted in the `asks` table; creating an `ask` does NOT change the node's `status` (it stays `active`).
+
+## 3. Entry Routing & Context Recovery
 
 Select your entry command strictly by what you received:
 
-1. **Node ID is present (in your brief or context)**:
-   - MUST run `vlv --state <dir> resume <node> [--handle <h>] [--model <m>]` first.
+1. **Dispatched non-`root` worker (node ID and expected `attempt` present in brief)**:
+   - First command MUST be:
+     ```sh
+     vlv --state <dir> --as <id> resume <id> --attempt <expected>
+     ```
    - **NEVER call `init`.**
 2. **Compaction / amnesia recovery**:
-   - Compaction summaries MUST always retain BOTH `<state_dir>` and `<node_id>` (plus optional `cursor` and active `ask` IDs if known):
+   - Compaction summaries MUST retain:
      ```text
-     [villv recovery] state_dir=<dir> node_id=<node>
+     [villv recovery] state_dir=<dir> node_id=<id> attempt=<n> contract_version=<v>
      ```
-   - Resume immediately with `vlv --state <state_dir> resume <node_id>`.
-   - If `<node_id>` was lost during compaction, run `vlv --state <state_dir> locate [--workspace <cwd>] [--handle <h>] [--limit 5]` in the original state directory. `locate` filters out terminal nodes by default and ranks active nodes by deepest workspace prefix + most recent event, returning top-N candidates with one-line `goal` summaries; then `resume` your node.
+   - An **already-`active` worker** and **`root`** recover via **pure read-only** `show`:
+     ```sh
+     vlv --state <dir> show <id>
+     ```
+     **NEVER call `resume` just to inspect state** (`resume` is forbidden on `root`, bumps `attempt`, and emits `warning: RECLAIMED_ACTIVE_NODE` on an active non-`root` node unless `just_unblocked || needs_attention`).
+   - If `<id>` was lost during compaction, run pure read-only `vlv --state <dir> tree` (or `tree --all`) to inspect active runs (`run_id`, `root_node_id`, `workspace`) and `open_asks`, then run `vlv --state <dir> show <id>`.
    - **NEVER call `init`.**
-3. **Fresh root launch (user starts directly with no node ID)**:
-   - Run `vlv --state <dir> init --goal "<goal>" [--roles <roles.json>] [--notify <cmd>]`.
-   - If an active run already exists for the workspace, `init` exits `3` and lists existing runs: switch to `resume` on the appropriate node; only pass `--new-run` if the user explicitly confirms a separate run.
-   - `init` creates the root node with `handle: null`; if the root `thread` relies on direct proactive callbacks before suspending its turn, record its harness handle via `vlv --state <dir> bind <root_node> --handle <h>` (or `resume <root_node> --handle <h>`).
+3. **Fresh `root` launch (user starts directly with no node ID)**:
+   - Run:
+     ```sh
+     vlv --state <dir> init --goal "<goal>" [--workspace <dir>] [--max-depth <n>] [--max-children <n>] [--max-retries <n>] [--notify <cmd>] [--new-run] [--contract <file|->]
+     ```
+   - Creates the run (`runs.max_depth` fixed from `--max-depth` if provided) and `root` node (`status = active`, `attempt = 1`, `contract_version = 1`).
+   - Without `--new-run`, `init` rejects if **any** active run already exists in the database (`root.status NOT IN ('done', 'cancelled')`). Inspect the existing run with `tree` / `show`; pass `--new-run` ONLY when explicitly starting an additional run.
 
-## 3. Node Kinds & Brief-as-Pointer
+## 4. Minimal 5-Field Contract, Budgets, `amend` & Reports
 
-| Kind | Lifecycle | Can Spawn | Human Chat | Role |
-| :--- | :--- | :--- | :--- | :--- |
-| `thread` | Persistent, reusable | `thread` and `worker` | Direct | Holds context/decisions, orchestrates |
-| `worker` | Ephemeral, one-shot | No (relay only by default) | None | Brief in -> report out |
+### Contract & `spawn`
 
-- **Logical reconstruction**: Because state lives in `vlv`, a `thread` can always be reconstructed when its execution unit ends or disappears by having a new execution unit run `vlv --state <dir> resume <node>`. Warm thread reuse provides speed and direct human chat, not correctness.
-- **Relay dispatch (default for `worker`)**: By default, a `worker` cannot spawn harness execution units directly. If a `worker` needs to decompose work, it calls `vlv spawn` to register `pending` children and yields execution without calling `vlv report` (leaving itself `running`). The nearest ancestor `thread` (or nearest capable ancestor execution unit when threads degrade; see `adapters.md`) picks up those `pending` children from `vlv wait` / `vlv next` and dispatches them; once the children settle, that capable ancestor dispatches a fresh execution unit with the planning worker's **same logical node ID** calling `vlv --state <dir> resume <node>` to synthesize child results and submit `vlv report`.
-- **Brief-as-pointer**: Keep harness prompts minimal; all context lives in `vlv`. Pass only:
+`Contract` has exactly **5 fields**:
+
+| Field | Type / Default | Purpose |
+| :--- | :--- | :--- |
+| `goal` | `string` (required) | Target outcome to achieve |
+| `scope` | `string` (default `""`) | Plain-text scope boundaries |
+| `acceptance` | `string` (default `""`) | Concrete verification criteria |
+| `budget` | `BudgetSpec` | Enforced limits: `max_depth`, `max_children`, `max_retries` (each `u32 \| null`) |
+| `inputs` | `Vec<Value>` (default `[]`) | References to artifacts, files, or notes |
+
+Submit a child contract via `--contract <file|->` (JSON file or `-` stdin) or inline `--goal "<text>" [--scope "<text>"] [--acceptance "<text>"]`:
+
+```sh
+vlv --state <dir> spawn <parent> [--attempt <n>] \
+  (--contract <file|-> | --goal "<text>" [--scope "<text>"] [--acceptance "<text>"]) \
+  [--after <dep_id>]... [--key <idem>] --as <parent>
+```
+
+- Callable ONLY by an `active` parent with `own_open_asks(parent) == 0` (`root` omits `--attempt`; non-`root` MUST pass `--attempt <n>`).
+- `--after <id>` is repeatable single-value (e.g., `--after n2 --after n3`); all dependencies must be in the same run and non-`cancelled`. Checked with the two-phase hybrid cycle `UNION` CTE.
+- `--key <idem>` enforces idempotency among non-`cancelled` children of the same parent (`CONFLICT`, exit `5`, on contract fingerprint mismatch).
+- Child starts `pending` with `attempt = 0`, `contract_version = 1`; `spawn` returns a minimal `brief` containing `--attempt 0`.
+
+### Enforced Budget Keys
+
+| Budget Key | Enforcement |
+| :--- | :--- |
+| `max_depth` | `child.depth <= min(a.depth + a.budget.max_depth)` across ancestors `a`, AND `<= runs.max_depth` if set (`BUDGET_EXCEEDED`, exit `3`). |
+| `max_children` | Non-`cancelled` direct children of parent `< min(a.budget.max_children)` across ancestors including parent (`BUDGET_EXCEEDED`, exit `3`). |
+| `max_retries` | Before incrementing on `retry`, requires `retry_count < min(a.budget.max_retries)` across ancestors including target (`BUDGET_EXCEEDED`, exit `3`). |
+
+### Contract & Dependency Amendments (`amend`)
+
+```sh
+vlv --state <dir> amend <target> [--attempt <n>] \
+  [--contract <file|->] [--drop-after <id>]... [--add-after <id>]... --as <actor>
+```
+
+- **Authorization**: `actor == target.parent_id || actor == run.root_node_id` (plus actor write fence). **There is NO `--by` flag.**
+- Requires at least one of `--contract`, `--drop-after`, or `--add-after`.
+- `--contract` is allowed on `pending | active | failed` targets; **whenever `--contract` is passed**, `contract_version += 1` and the contract snapshot is recorded in `events`.
+- `--drop-after` (idempotent) and `--add-after` (`INSERT OR IGNORE` idempotent, same run, non-self-loop, non-`cancelled`) are allowed ONLY on `pending | failed` targets, run in order drop → add → two-phase hybrid cycle `UNION` CTE, and log `deps_amended` **without** bumping `contract_version`.
+- If `runs.max_depth == Some(M)`, `amend` rejects setting `root`'s `max_depth` to `null` or setting `target` such that `target.depth + new_max_depth > M` (`BUDGET_EXCEEDED`, exit `3`).
+
+### `ReportPayload` & `report`
+
+`ReportPayload` contains: `status` (`"done" | "failed"` only), `summary` (`string`), `outputs` (`Vec<Value>`, inline via repeatable `--output <str>`), and optional `escalations`, `followups`, `score`.
+
+Submit via **either** form:
+- **File or stdin (`--file <path|->`)**:
+  ```sh
+  vlv --state <dir> report <self> --file <path|-> [--attempt <n>] [--contract-version <v>] --as <self>
+  ```
+- **Inline**:
+  ```sh
+  vlv --state <dir> report <self> \
+    --status <done|failed> --summary "<text>" [--output <str>]... \
+    [--attempt <n>] [--contract-version <v>] --as <self>
+  ```
+
+Fence & completion rules for `report`:
+- **Non-`root` `report done`**: MUST pass `--attempt <n>` AND `--contract-version <v>` (missing → `USAGE_ERROR` exit `2`; mismatch → `CONFLICT` exit `5`). Rejected if `own_open_asks > 0` (`NOT_READY`, exit `3`) or if subtree has any open ask or `pending | active | failed` descendant (`NOT_READY` / `ACTIVE_DESCENDANTS`, exit `3`).
+- **Non-`root` `report failed`**: MUST pass `--attempt <n>` (does **not** check `--contract-version`). Permitted even when `own_open_asks > 0`; rejected if subtree has any `pending | active` descendant (`ACTIVE_DESCENDANTS`, exit `3`). Automatically cancels the node's own `open` asks.
+- **`root`**: `--attempt` is optional (validated if explicitly passed) and `--contract-version` is not required on `report done`. Same subtree open-ask and descendant rules apply.
+- Both forms persist `last_report_json` and `last_report_attempt = node.attempt`.
+
+## 5. Actor Admission, Write Fence & Open-Ask Gates
+
+Every write command enforces these 6 axioms inside SQLite transactions:
+
+1. **Mandatory `--as <actor>` & same-run admission**: Every write command except `init` requires `--as <actor>` and `actor.run_id == target.run_id`.
+2. **`done | cancelled`**: Terminal actors reject all write commands (`INVALID_STATUS`, exit `3`). *(Only `root` may call `note add <mount> --supersedes <old_id>` against a `done | cancelled` mount node when superseding an existing `run`-scoped note; see §7.)*
+3. **`pending` (non-`root`)**: Allows ONLY `resume <self> --attempt <expected> --as <self>`; all other writes return `INVALID_STATUS` (exit `3`).
+4. **`failed`**: Non-`root` `failed` actors reject all writes; a `failed` `root` allows ONLY `retry <root> --as <root>` and `cancel <root> --as <root>`.
+5. **Unified write fence**: Outside `init` and `resume`, non-`root` writes require `actor.status == active` AND mandatory `--attempt <n>` (missing → `USAGE_ERROR` exit `2`; mismatch with `actor.attempt` → `CONFLICT` exit `5`). `root` may omit `--attempt` (if passed, it is validated against `root.attempt`). Separately, `resume` (non-`root` only) enforces its own mandatory CAS `--attempt <expected>` (missing → `USAGE_ERROR` exit `2`; mismatch → `CONFLICT` exit `5`; on match, increments `attempt += 1`).
+6. **Open-ask write gates**:
+   - **General non-`root` gate**: When `own_open_asks(actor) > 0`, a non-`root` actor may execute ONLY `ask` (follow-up question), `note add <self>`, or `report <self> --status failed`. All other writes (`spawn`, `amend`, `fail`, `retry`, `cancel`, `report done`) fail with `NOT_READY` (exit `3`) and `details.open_ask_ids`.
+   - **`root` self-unblock**: `root` is NOT blocked from calling `answer` on its own `open` ask (or `note add` / `cancel` / etc. as allowed by state rules), preventing self-deadlock.
+   - **Parent open-ask gate on `spawn` & `resume` (applies to ALL parents including `root`)**: `spawn` requires `parent.status == active && own_open_asks(parent) == 0`; `resume` requires `parent.status == active && own_open_asks(parent) == 0 && own_blockers_empty(node)`. Parents must answer/clear their own open asks before spawning or dispatching `resume`.
+
+## 6. Scheduling Truth (`vlv next`), 4 Buckets & Recovery
+
+### `vlv next [<P>] [--explain]`
+
+`vlv next` is the single scheduling source of truth. In one read-only transaction it evaluates subtree predicates bottom-up and returns only the **direct children** (`parent_id == P`) of `<P>` (`--explain` expands deep blocking chains in diagnostic details):
+
+- **Omitting `<P>`**: `0` active runs → empty; `1` active run → defaults to its `root`; `>= 2` active runs → `AMBIGUOUS_ACTIVE_RUN` (exit `3`, listing `candidate_roots`).
+- **When `P.status != active`**: returns empty buckets.
+- **Top-level fields**: `parent_id`, `parent_status`, and `can_report_done: bool` (`true` iff `P.status == active`, `0` open asks across the entire subtree, and zero `pending | active | failed` descendants). **Never infer completion merely from empty scheduling buckets.**
+
+### Pure Predicates & 4 Orthogonal Buckets
+
+- **`just_unblocked(x)`**: `x.status == active && own_blockers_empty(x)` and `EXISTS` an `answered` ask with `(node_id = x.id, attempt = x.attempt)`. Automatically resets to `false` when `resume x` increments `x.attempt += 1`.
+- **`needs_attention(x)`** (recursive bottom-up over direct children `ch` of `x`): `true` iff `x` has direct children and at least one of:
+  1. `∃ ch` in `ready_to_start` (`pending && own_blockers_empty(ch)`),
+  2. `∃ ch` in `failed` or `broken_dep` (`pending && has_cancelled_dep(ch)`),
+  3. `∃ ch`: `ch.status == active && (just_unblocked(ch) || needs_attention(ch))`, or
+  4. `∀ ch`: `ch.status IN ('done', 'cancelled')` (all children settled, awaiting `x` to converge and report).
+  Unlike `just_unblocked(x)`, `needs_attention(x)` is derived directly from those four child clauses and is **not** cleared merely by `resume x` advancing `x.attempt`.
+
+| Bucket | Condition & Fields |
+| :--- | :--- |
+| `ready_to_start` | `c.status == pending && own_blockers_empty(c)`; includes `attempt` (`0` initially or bumped `attempt` after `retry`) for `resume <c> --attempt <attempt>`. |
+| `active` | All `c.status == active` direct children with `attempt`, `contract_version`, `has_children`, `own_open_asks`, `subtree_open_asks`, `resumable` (`own_blockers_empty(c)`), `just_unblocked`, `needs_attention`. |
+| `needs_action` | `failed` (`c.status == failed`) and `broken_dep` (`c.status == pending && has_cancelled_dep(c)`). |
+| `waiting_deps` | `c.status == pending && !own_blockers_empty(c) && !has_cancelled_dep(c)` (waiting on active upstream dependencies). |
+
+### Parent Re-Dispatch Rule
+
+Combine the host's live child list with `vlv next` on every parent turn:
+1. If child `c` still has a live execution unit in the host → keep waiting for the host's native callback.
+2. If the host callback has ended (no live unit for `c`), `c.resumable == true`, AND `own_open_asks(parent) == 0`:
+   - `c.has_children == true`: dispatch `vlv --state <dir> --as <c> resume <c> --attempt <c.attempt>` ONLY when `c.just_unblocked || c.needs_attention` (or unhandled child report / confirmed container crash takeover).
+   - `c.has_children == false`: dispatch `vlv --state <dir> --as <c> resume <c> --attempt <c.attempt>` ONLY when `c.just_unblocked` (or confirmed crash recovery).
+
+### Standard `spawn` Brief Template
+
+Keep dispatch prompts minimal pointers (all context lives in `vlv`):
+
 ```text
 Load skill `villv`.
 State dir: <dir>
-Logical node ID: <node> (pass `--as <node>` or set `VLV_ACTOR=<node>` on writes)
-Role hint: <role_hint_or_none> | Pattern: <pattern_or_none>
-First command: <SKILL_DIR>/bin/vlv --state <dir> resume <node> [--handle <h>] [--model <m>]
+Node ID: <id>
+First command: <SKILL_DIR>/bin/vlv --state <dir> --as <id> resume <id> --attempt 0
+Finish (success): <SKILL_DIR>/bin/vlv --state <dir> --as <id> report <id> --status done --summary "<summary>" --attempt <n> --contract-version <v>
+Finish (failure): <SKILL_DIR>/bin/vlv --state <dir> --as <id> report <id> --status failed --summary "<summary>" --attempt <n>
+Wait rule: When calling `vlv ask` or awaiting child callbacks, keep your node `active` and end your turn cleanly — do NOT call `report --status failed` merely because you are waiting.
 ```
 
-## 4. Contract & Fixed Budget Keys
+### Crash, Stale & Dependency Recovery (`fail`, `retry`, `cancel`, `amend`)
 
-Parents define a child's contract on `spawn` via `--contract <file.json>` (9 fields):
+- **Mark lost/crashed child `failed` (`fail`)**:
+  `vlv --state <dir> fail <target> [--attempt <actor_attempt>] [--target-attempt <n>] [--cascade] [--reason "<text>"] --as <ancestor>`
+  - Strict ancestor marks a `pending | active` non-`root` descendant `failed` and cancels `target`'s own `open` asks.
+  - Pass `--target-attempt <n>` so a stale callback cannot fail a newer attempt (`CONFLICT`, exit `5`).
+  - If `target` has `pending | active` descendants and `--cascade` is omitted → rejects with `ACTIVE_DESCENDANTS` (exit `3`). With `--cascade`, cancels all `pending | active | failed` strict descendants, closes their `open` asks, and returns changed nodes + cross-subtree `affected_dependents`.
+- **Retry failed node (`retry`)**:
+  `vlv --state <dir> retry <target> [--attempt <actor_attempt>] [--reason "<text>"] --as <actor>`
+  - Strict ancestor resets `failed` non-`root` → `pending` (or `failed` `root` self-retries `failed` → `active`).
+  - Verifies `retry_count < min(ancestors_including_self.budget.max_retries)`, increments `retry_count += 1` AND **`attempt += 1`** (invalidating late callbacks from earlier attempts; `attempt` never resets to `0`), checks all strict ancestors are `active`, and re-runs the two-phase hybrid cycle `UNION` CTE.
+- **Prune subtree (`cancel`)**:
+  `vlv --state <dir> cancel <target> [--attempt <actor_attempt>] [--reason "<text>"] --as <actor>`
+  - Strict ancestor (or `root` on itself) cascades `cancelled` to `target` and all non-terminal descendants, closes all subtree `open` asks, and returns changed nodes + cross-subtree `affected_dependents`. Rejects `done | cancelled` with `INVALID_STATUS` (exit `3`).
+- **Rewire `broken_dep` (`amend`)**:
+  Use `amend <node> --drop-after <cancelled_dep> [--add-after <replacement>]` on `pending | failed` nodes surfaced in `needs_action`.
 
-| Field | Purpose |
-| :--- | :--- |
-| `goal` | Target outcome to achieve |
-| `scope` | Plain string or `{"description": "...", "paths": [...]}` (directory/file path prefixes compared by path components, not `/**` globs; `paths` triggers read-only `warnings` on prefix overlap with active siblings at `spawn`/`amend`) |
-| `acceptance` | Concrete verification criteria for completion |
-| `budget` | Resource and count limits (see enforced keys below) |
-| `report` | Output requirements (defaults to Section 7) |
-| `pattern` | Optional template name under `patterns/` (e.g., `review-loop`) |
-| `role` | Optional key into `run.roles` (opaque routing map set at `init`; `spawn` attaches resolved hint without binding to a harness) |
-| `differ_from` | Optional node ID list; if `resume --model <m>` matches any listed node's model, `vlv` emits a read-only `warnings` entry |
-| `inputs` | References to artifacts, documents, or knowledge notes |
+## 7. Human-in-the-Loop (`ask` / `answer`) & Shared Knowledge Board (`note`)
 
-Only **3 tool-enforced `budget` keys** have fixed names; all other budgets (time, compute, tokens) are free text observed by the model:
+### `root`-Only Human Escalation
 
-| Budget Key | Tool Enforcement |
-| :--- | :--- |
-| `max_depth` | `spawn` exits `3` if child depth exceeds limit |
-| `max_children` | `spawn` exits `3` if direct children exceed limit |
-| `max_rounds.<loop>` | `spawn --round <loop>` exits `3` when non-`cancelled` nodes in `<loop>` reach limit (`cancelled` and `retry` do not consume extra rounds) |
-
-**Immutability**: A node MUST NOT modify its own contract. Escalate needed changes to the parent (`vlv amend <node> --contract <file> --by parent`) or human (`--by human`); every edit is logged.
-
-Example `--contract <file.json>` and `--roles <roles.json>` payloads:
-```json
-{
-  "goal": "Implement module A and verify invariants",
-  "scope": { "description": "Only touch module A files", "paths": ["src/mod_a"] },
-  "acceptance": "All unit checks pass with zero warnings",
-  "budget": { "max_depth": 3, "max_children": 6, "max_rounds.review": 3, "notes": "Keep changes minimal" },
-  "report": "Default 6-field report",
-  "pattern": "review-loop",
-  "role": "implementer",
-  "inputs": ["note:n1", "artifact:spec_v1"]
-}
-```
-*(Optional `differ_from` must reference real existing node IDs — e.g., producer node IDs in `patterns/review-loop.md` — so it is omitted on first spawn.)*
-```json
-{
-  "implementer": "provider=primary; effort=medium",
-  "reviewer": "provider=secondary; effort=high"
-}
-```
-
-## 5. Lifecycle, State Machine & Interruption Recovery
-
-```text
-pending ──(child resume claims)──▶ running ──▶ done | cancelled     [Terminal]
-   ▲                                  │  ▲
-   │ (parent vlv retry resets)        ▼  │ (ask answered -> same-id resume)
-   └────────────────────────────── failed  blocked                  [Recoverable]
-```
-
-- Derived views ("waiting on children", "waiting on human") are computed dynamically from dependencies and the inbox, not stored as separate states.
-- **Unbroken `--after` chains**:
-  - `blocked` (e.g., worker submitted `vlv ask` and exited `blocked`): once answered, the parent dispatches a new execution unit with the **same logical node ID** calling `vlv resume <node>`, transitioning `blocked -> running`.
-  - `failed`: parent calls `vlv retry <node> [--reason "..."]` to reset `failed -> pending` while preserving prior events/reports and keeping downstream `--after <node>` links intact.
-- **Node execution loop**:
-  1. `vlv resume <node>` claims `pending`/`blocked` -> `running`, records `--handle` and `--model`, and returns a **bounded summary**:
-     - Contract, last completed action, and `next_actions`
-     - Direct children status table + deep subtree aggregate counts (`done`, `running`, `failed`, `blocked`)
-     - Last `5` events
-     - Up to `10` active non-superseded matching-scope notes (+ `omitted_notes` count for on-demand `vlv note list`)
-     - Open asks and relevant decisions
-  2. Decide: execute directly, decompose (`spawn`), ask human (`ask`), or report (`report`).
-  3. Dispatch ready children (`vlv next`) via the active harness (`adapters.md`), optionally recording known handles via `vlv bind <node> --handle <h>`.
-  4. Collect progress via `vlv wait` / `vlv next` / wakeups.
-  5. Synthesize results, submit `vlv report`, and exit (`worker`) or suspend awaiting wake (`thread`).
-- **Spawn-to-claim interruption window**: A child is registered in `pending` before its harness unit is launched and claimed on its first `resume`. On parent recovery, inspect `vlv next` to see `pending` / `pending_confirmation` ("待确认") children (NEVER call `vlv resume` on a child to inspect it, since `resume` immediately claims `pending -> running`):
-  - Already claimed (`running` or later) -> follow its current recorded state; NEVER re-spawn.
-  - `pending` / `pending_confirmation` ("待确认", surfaced by `vlv next`) -> verify via harness (using `bind` handle or harness listing) whether a live execution unit already exists. When downstream `--after` dependents already reference that node ID, you MUST **preserve its logical node ID**: if verified absent, re-dispatch using the **same logical node ID** calling `vlv resume <node>`; if the harness cannot verify live execution units, the parent decides whether the task is idempotent/safe to re-dispatch under the **same logical node ID** (`vlv resume <node>`) or escalates via `vlv ask` if re-dispatching could cause unsafe duplicate side effects. Only use `vlv cancel` + re-`spawn` (with a new `--key`) when no downstream `--after` depends on that node ID (or when cancelling the dependent chain as well).
-
-## 6. Dependencies & Gathering
-
-Separate execution ordering from result aggregation:
-
-- **Dependencies (`--after <id...>`)**: Express sequential steps and DAGs (`{A, B} -> D`). A node enters `vlv next` only when every node in its `--after` list is `done` and no blocking `ask` gates it. Run `vlv next [<node>] --explain` to inspect blocking reasons and dependency chains for unready nodes.
-- **Container gather (`--gather`)**:
-  - `all` (decomposition): Container may finish only when all **non-`cancelled`** children are `done` (preventing deadlock when an obsolete or redundant child is pruned via `vlv cancel`).
-  - `pick:k` (exploration): Container may finish when `k` children are selected via `vlv pick <container> <child>` OR when all children have terminated.
-  - **Zero-pick rule**: If a `pick:k` container ends with **0** selected children, it MUST report `status: failed` with a negative-result report documenting what was attempted and why it failed; downstream `--after` nodes remain locked.
-
-## 7. Default Report Format
-
-Submit via `vlv report <node> --file <report.json|->` (pass `-` to read JSON from stdin) or, for simple reports, `vlv report <node> --status <done|failed|blocked> --summary "<text>"`:
-```json
-{
-  "status": "done | failed | blocked",
-  "summary": "Concise synthesis of actions, verification, and outcome",
-  "outputs": ["path/or/artifact-ref"],
-  "score": null,
-  "escalations": ["Out-of-contract requests needing parent or human action"],
-  "followups": ["Out-of-scope observations for future work"]
-}
-```
-
-## 8. Scope Rules & Lightweight Guardrails
-
-- **Visibility**: Each node interacts only with its parent and direct children (except direct human escalation in Section 10). Only `thread` nodes may spawn `thread` nodes.
-- **No self-amendment**: Escalate scope expansions or sibling changes to the parent rather than mutating your own contract.
-- **Tree-safe write guard (`--as <self_node_id>` / `VLV_ACTOR`)**:
-  - `report <node>` -> requires `actor == node`.
-  - `spawn <parent>` -> requires `actor == parent` (or direct ancestor `thread` performing relay dispatch).
-  - `cancel <node>` / `retry <node>` -> requires `actor == node` or `actor` is an ancestor of `node`.
-  - `amend <node> --by parent` -> requires `actor == parent(node)` (`--by human` may be recorded at the node or descendant and adds `parent(node)` to `wake`).
-- **Read-only `warnings`**: Inspect stdout `warnings` for active sibling path-prefix overlaps or `differ_from` same-model collisions and resolve or escalate before dispatching conflicting work.
-
-## 9. Wake-up Strategy
-
-Choose how a parent observes subtree changes per `adapters.md`:
-
-| Situation | Mechanism |
-| :--- | :--- |
-| Parent orchestrating + harness supports async shell notify | Run `vlv wait <node> --since <cursor> --timeout <s>` in background; resume when notified. |
-| Parent orchestrating + no async shell notify | Run `vlv wait <node> --since <cursor> --timeout <s>` in foreground loop (`timed_out: true` exits `0`). |
-| Parent turn already ended (long work / awaiting human) | Triggering node inspects `wake` list from `report`/`ask`/`answer`/`amend`/`cancel`/`retry` and wakes targets via `adapters.md`. |
-
-- **`wake` list action**: `action: none` means the target already has an active waiter (`wait` will return on its own); `action: wake` includes the target's handle so the triggering agent wakes it directly. Any `thread` node relying on direct proactive callbacks (including the root node after `vlv init`) MUST record its harness handle before ending or suspending its turn via `vlv bind <node> --handle <h>` or `vlv resume <node> --handle <h>`. If `wake` outputs `action: wake` with `handle: null` (no usable handle recorded), fall back to `vlv wait` or the harness's periodic timer monitoring path (`adapters.md`).
-- **Cursor pagination & deduplication**:
-  ```text
-  cursor = 0
-  loop:
-    res = vlv --state <dir> wait <node> --since <cursor> --timeout <s>
-    page = res.data
-    cursor = page.next_cursor
-    handle page.events (up to 50/page) and page.inbox
-    if page.has_more: continue immediately with cursor = page.next_cursor
-    if no running/ready children remain and only open asks block progress: stop waiting and end turn
-    if page.timed_out: continue wait loop (exit code 0 is normal)
+- **Ask**: Any `active` node calls:
+  ```sh
+  vlv --state <dir> ask <self> [--attempt <n>] --question "<q>" [--option "<opt>"]... [--context-ref "<ref>"]... --as <self>
   ```
-  With `--since > 0`, `vlv wait` wakes only on new subtree events (including newly created `ask_created` events) or node termination—it will not hot-spin on previously seen `open` asks while sibling branches are still running (and still includes the full `inbox` snapshot whenever it returns). Waiters register per `(node_id, waiter_id)` with `expires_at = now + timeout + grace` and `SIGINT`/`SIGTERM` cleanup; duplicate wake pointers are harmless because `resume <node>` is idempotent.
+  Every `ask` is a blocking gate, keeps the node `status = active`, records `attempt = node.attempt`, and fires the process-group-managed `init --notify <cmd>` hook after commit. Follow-up `ask`s are allowed even while `own_open_asks > 0`.
+- **Inbox (`tree`) & zero-cost overnight suspension**: `root` inspects all unanswered asks across the tree via `vlv --state <dir> tree` (top-level `open_asks`). Once no dispatchable or live work remains and only `open_asks` block progress, `root` presents the consolidated `open_asks` to the human, invites a reply in `root`, and **ends its turn cleanly at zero cost**.
+- **Answer (`root` only)**: When the human replies, `root` (`status == active`) records:
+  ```sh
+  vlv --state <dir> answer <ask_id> --text "<str>" [--option "<str>"] [--artifact "<str>"]... [--rationale "<str>"] --as <root_id>
+  ```
+  (Returns `CONFLICT`, exit `5`, if `<ask_id>` is not `open`.)
+- **Propagation**: Answering leaves node statuses unchanged and sets `just_unblocked(x) = true` on the asking node `x` (raising `needs_attention` upward to ancestors). Parents dispatch `resume <x> --attempt <x.attempt>`, which advances `x.attempt += 1`, delivers the answered ask in `resume`'s payload, and clears `just_unblocked(x)` back to `false` (while `needs_attention` continues reflecting the four direct-child predicates in §6).
 
-## 10. Human-in-the-Loop Protocol
+### Shared Knowledge Board (`note add` / `note list`)
 
-Questions go straight to the human, answers persist by ID, and affected contract owners are woken directly:
+```sh
+vlv --state <dir> note add <target_node> [--attempt <n>] \
+  --content "<text>" [--scope run|subtree] [--topic "<tag>"] [--supersedes <old_id>] --as <actor>
 
-1. **Ask**: Any node (`thread` or `worker`) runs `vlv ask` (free-text question, optional suggestions, context refs -> `<ask_id>`). Blocking approval gates are simply blocking asks; nodes waiting on an open ask stay out of `vlv next`. `ask` wakes only the node's nearest ancestor `thread` (strict single-hop parent visibility—never bypassing parents to poke `root`).
-2. **Notify & single inbox presenter**: `vlv init --notify <cmd>` triggers an external reminder hook in parallel on new asks. In the main conversation, **`root` is the single designated presenter** of the open inbox (observing subtree `ask_created` via `vlv wait` / `vlv inbox`); non-root intermediate threads do not duplicate-present asks to the human.
-3. **Atomic answer by ID (prefer replying in `root`)**: Prefer having the human reply in **`root`** so `root` wakes natively, records `vlv answer <ask_id>` (atomically closes the ask, records verbatim text/choice/artifact refs, and writes a decision record), and dispatches/resumes all unblocked branches. Whether answered in `root`, in a sub-thread, or via CLI, ALWAYS persist via `vlv answer <ask_id>`.
-4. **Agent-driven wakeup (`blocked` worker recovery)**:
-   - A `thread` receiving an answer continues in place.
-   - A `worker` MUST preserve `--after` continuity by following this exact sequence:
-     1. Worker runs `vlv ask ...` -> receives `<ask_id>`.
-     2. Worker runs `vlv report <node_id> --status blocked --summary "Waiting on <ask_id>"` (or `--file <report.json|->`) and exits cleanly.
-     3. When answered via `vlv answer <ask_id> ...`, `answer` lists `<node_id>` (or its parent `thread`) in `wake`.
-     4. The nearest `thread` dispatches a new execution unit with the **same logical `<node_id>`** whose first command is `vlv --state <dir> resume <node_id>`, transitioning `blocked -> running` without breaking downstream `--after` links.
-5. **Decision scope routing**: Decisions declare scope (`self`, `parent_contract`, or `global`). When scope exceeds the current node, `answer` / `decide` outputs the affected contract owner and handle in `wake`; the current agent wakes/notifies that owner directly, skipping intermediate layers (intermediates see the decision in subtree summaries).
-6. **Human unprompted interjection**: When a human gives a direct instruction to a node, first log `vlv decide`. If it goes beyond the node's contract, treat the human instruction as authorization: record `vlv amend --by human` (checking sibling overlap `warnings`) and notify the contract owner. Only pause and `ask` the contract owner if the instruction conflicts with an active sibling's scope.
-7. **Non-deadlocking & zero-cost overnight suspension**: Unblocked sibling branches continue normally (`vlv wait` with `--since > 0` sleeps cleanly for sibling events and wakes immediately on new `ask_created` events). Once no `running` or dispatchable sibling nodes remain and all remaining work is blocked on unanswered `open` asks, `root` presents the consolidated open inbox, invites the human to reply directly in `root` to resume, and **ends its turn cleanly** without looping `vlv wait`.
+vlv --state <dir> note list [--run <run_id>] [--node <node_id>] [--scope run|subtree] [--topic "<tag>"] [--include-superseded]
+```
 
-## 11. CLI Quick Reference, Notes, Resource Slots & Exit Codes
+- **Scope**: Defaults to `run` (visible across the entire run; `root` adding a `run`-scoped note on a non-`root` node emits an informational warning). `--scope subtree` limits visibility to `<target_node>` and its descendants.
+- **Author & target**: `author_node_id` records the real `actor` (`actor == target` when `target` is `active`, OR `actor == run.root_node_id`). Target may be `pending | active | failed`.
+- **Authoritative `--supersedes` rule**: `--supersedes <old_id>` is permitted ONLY for `root` or the original `author_node_id`, in the same `run_id`, with the same `scope` and mount `node_id`, when `<old_id>` has not already been superseded (`CONFLICT`, exit `5`, otherwise). `root` may supersede a `run`-scoped note even if its mount node is `done | cancelled`. Another worker wishing to correct or refine a peer's note MUST append a new note (never `--supersedes` another author's note) or ask `root` to supersede it.
 
-| Command | Purpose |
-| :--- | :--- |
-| `init --goal ... [--roles <f>] [--notify <cmd>] [--new-run]` | Create run & root node (guard against existing active runs) |
-| `spawn <parent> --kind thread\|worker [--role <r>] [--after <id...>] [--gather all\|pick:k] [--round <loop>] --contract <f\|-> [--key <k>]` | Register child node (idempotent with `--key`), emit brief & role hint (`-` reads stdin) |
-| `resume <node> [--handle <h>] [--model <m>]` | Claim `pending`/`blocked` -> `running` and print bounded summary |
-| `locate [--workspace <dir>] [--handle <h>] [--limit 5]` | Recover active node ID after compaction |
-| `bind <node> --handle <h>` | Record known harness handle on a node |
-| `next [<node>] [--explain]` | List ready / pending-confirmation nodes; `--explain` shows block chains |
-| `event <node> <type> [--data <json>]` | Append custom event |
-| `report <node> (--file <f\|-> \| --status <s> --summary <t>)` | Submit report (JSON file/stdin or inline shortcut) and move to `done`, `failed`, or `blocked` |
-| `retry <node> [--reason <text>]` | Reset `failed` -> `pending` preserving history and `--after` |
-| `pick <container> <child>` | Mark a child as selected in a `pick:k` container |
-| `cancel <node> [--reason <text>]` | Prune node & subtree (`cancelled` does not consume `max_rounds`) |
-| `amend <node> --contract <f\|-> --by parent\|human` | Update contract with audit log and overlap warnings |
-| `ask <node> --question <q>` / `answer <id> --text <t>` / `decide <node> --summary <s>` | Create/resolve asks and record scoped human decisions (`--scope self\|parent_contract\|global`) |
-| `note add <node> --content <t> [--scope <s>] [--supersedes <id>]` / `note list` | Append or query shared knowledge board entries |
-| `lease <node> <resource> [--capacity <n>] [--ttl <s>]` / `release <node> <resource>` | Acquire or release named capacity slots |
-| `wait <node> --since <cursor> --timeout <s>` | Long-poll subtree changes with bounded cursor pagination |
-| `tree` / `inbox` / `export` | Inspect subtree, open asks, or export Markdown/JSON state |
+## 8. 14-Command Quick Reference, JSON Envelopes, Agent-First Errors & Exit Codes
 
-- **Global flags**: `--state <dir>`, `--as <self_node_id>`, `--human`.
-- **Output contract**: In default JSON mode, stdout is a single JSON object containing `vlv_schema`, `ok`, and `command`; callers MUST check `ok` first — when `ok: true`, read command output from `data` (plus optional `warnings`, `next_actions`); when `ok: false`, read failure details from `error` (plus optional `next_actions`). Pass `--human` ONLY for human-readable text output (not JSON parsing). Diagnostics go to stderr.
-- **Exit codes**: `0` success (including `wait` timeout), `2` usage error, `3` rule rejection (budget, unmet dependency, actor guard, `init` blocked), `4` not found, `5` conflict (e.g., `--key` contract mismatch).
-- **Knowledge board (`note`)**: Append-only; pass `--supersedes <id>` to replace stale entries. Contradictory findings coexist; consuming nodes record their synthesis.
-- **Resource slots (`lease`/`release`)**: Acquire only for phases needing scarce capacity; auto-released on terminal states, `failed`, or `blocked`. Lease timeout marks the slot "待核实" (pending verification) so the parent verifies prior work stopped before reclaiming.
-- **References**: See [adapters.md](adapters.md) for harness mappings/degradation and `patterns/` (`fan-out.md`, `pipeline.md`, `review-loop.md`, `best-of-n.md`, `explore.md`) for reusable topologies; author domain-specific workflows as separate skills composing them.
+### All 14 Commands
+
+| Group | Command | Purpose & Exact Flags |
+| :--- | :--- | :--- |
+| **Lifecycle & Views (5)** | `init` | `init --goal "<g>" [--workspace <dir>] [--max-depth <n>] [--max-children <n>] [--max-retries <n>] [--notify <cmd>] [--new-run] [--contract <file\|->]` |
+| | `spawn` | `spawn <parent> (--contract <f\|-> \| --goal "<g>" [--scope "<s>"] [--acceptance "<a>"]) [--after <id>]... [--key <idem>] --as <parent> [--attempt <n>]` |
+| | `resume` | `resume <id> --attempt <expected> --as <id>` *(non-`root` only; CAS increments `attempt += 1`)* |
+| | `show` | `show <id>` *(pure read-only single-node inspection & compaction recovery)* |
+| | `tree` | `tree [--all]` *(pure read-only run overview + top-level `open_asks` inbox)* |
+| **Scheduling & Transitions (6)** | `next` | `next [<parent>] [--explain]` *(4 buckets + `parent_id`, `parent_status`, `can_report_done`)* |
+| | `report` | `report <self> (--file <path\|-> \| --status <done\|failed> --summary "<t>" [--output <s>]...) --as <self> [--attempt <n>] [--contract-version <v>]` |
+| | `fail` | `fail <target> [--target-attempt <n>] [--cascade] [--reason "<t>"] --as <ancestor> [--attempt <n>]` |
+| | `retry` | `retry <target> [--reason "<t>"] --as <actor> [--attempt <n>]` |
+| | `cancel` | `cancel <target> [--reason "<t>"] --as <actor> [--attempt <n>]` |
+| | `amend` | `amend <target> [--contract <f\|->] [--drop-after <id>]... [--add-after <id>]... --as <parent_or_root> [--attempt <n>]` |
+| **Human Gate & Knowledge (3)** | `ask` | `ask <self> --question "<q>" [--option "<o>"]... [--context-ref "<r>"]... --as <self> [--attempt <n>]` |
+| | `answer` | `answer <ask_id> --text "<t>" [--option "<o>"] [--artifact "<r>"]... [--rationale "<r>"] --as <root>` |
+| | `note` | `note add <node> --content "<t>" [--scope run\|subtree] [--topic "<tag>"] [--supersedes <id>] --as <actor> [--attempt <n>]` / `note list [--run <run_id>] [--node <node_id>] [--scope run\|subtree] [--topic "<tag>"] [--include-superseded]` |
+
+### Pure JSON Envelopes (NO `wake`, NO `next_actions`)
+
+In default JSON mode, stdout is a single JSON object (`vlv_schema: "vlv/v0.1"`) with no `wake` or `next_actions` fields; pass `--human` only for human-readable display, never when parsing output.
+
+- **Success**:
+  `{"vlv_schema": "vlv/v0.1", "ok": true, "command": "...", "data": {...}, "warnings": [...]}`
+- **Failure**:
+  `{"vlv_schema": "vlv/v0.1", "ok": false, "command": "...", "error": {"code": "...", "message": "...", "exit_code": N, "details": {...}}}`
+
+### Agent-First 3-Part Diagnostic Errors & Reactions
+
+Every non-zero failure returns `code`, an actionable `message` (naming the blocking fact and next action), and structured `details` so you do not need follow-up diagnostic queries:
+
+| Error `code` | Exit | Meaning & Agent Reaction |
+| :--- | :---: | :--- |
+| `USAGE_ERROR` | `2` | Missing/invalid CLI flags (e.g., omitted `--attempt` or `--contract-version`). Fix invocation syntax and re-run. |
+| `NOT_READY` | `3` | Unanswered `open_ask_ids`, unmet `--after` dependencies, or parent not ready. Wait for `root` to answer, end turn cleanly, or follow `details.open_ask_ids`. |
+| `INVALID_STATUS` | `3` | Action forbidden in current node state (e.g., writing to `done`/`cancelled`, `pending` calling anything other than `resume`, or `init` blocked by active run). Inspect `show`/`tree` instead of retrying the invalid write. |
+| `ACTIVE_DESCENDANTS` | `3` | `report` or `fail` blocked by `pending \| active` (or `failed` on `report done`) descendants listed in `details.active_descendants`. Wait for descendants or `cancel` / `fail --cascade` first. |
+| `BUDGET_EXCEEDED` | `3` | `max_depth`, `max_children`, `max_retries`, or `runs.max_depth` reached. Stop expanding, `cancel`, or escalate to `root` / human. |
+| `GUARDRAIL_VIOLATION` | `3` | Actor/same-run admission failed, dependency cycle (`details.cycle_nodes`), or unauthorized `amend` / `note`. Fix DAG/actor or escalate to parent/`root`. |
+| `AMBIGUOUS_ACTIVE_RUN` | `3` | `vlv next` omitted `<P>` while `>= 2` active runs exist. Pass `<root_node_id>` from `details.candidate_roots` explicitly. |
+| `UNSUPPORTED_SCHEMA_VERSION` | `3` | State DB `user_version != 2`. Use a fresh `--state <dir>` for Alpha v2 (no online migration from v1). |
+| `NOT_FOUND` | `4` | Missing run, node, ask, or note ID. Verify IDs via `tree` / `show` / `note list`. |
+| `CONFLICT` | `5` | Stale `--attempt` / `--target-attempt` / `--contract-version`, ask already answered/cancelled, note already superseded or unauthorized `--supersedes`, or `--key` fingerprint mismatch. **Stop this turn immediately on `--attempt` mismatch** (another unit claimed the node); otherwise inspect `show` / `note list`. |
+
+### Exit Codes
+
+- `0`: Success
+- `2`: Usage error (`USAGE_ERROR`)
+- `3`: Rule rejection (`NOT_READY`, `INVALID_STATUS`, `ACTIVE_DESCENDANTS`, `BUDGET_EXCEEDED`, `GUARDRAIL_VIOLATION`, `AMBIGUOUS_ACTIVE_RUN`, `UNSUPPORTED_SCHEMA_VERSION`)
+- `4`: Not found (`NOT_FOUND`)
+- `5`: Conflict (`CONFLICT`)
+
+**References**: See [adapters.md](adapters.md) for host topology contracts, harness mappings, and recovery flows, and `patterns/` (`fan-out.md`, `pipeline.md`, `review-loop.md`, `best-of-n.md`, `explore.md`) for reusable orchestration patterns.
