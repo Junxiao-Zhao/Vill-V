@@ -1,0 +1,888 @@
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+};
+use tempfile::TempDir;
+
+struct Cli {
+    dir: TempDir,
+}
+impl Cli {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+    fn db(&self) -> Connection {
+        Connection::open(self.dir.path().join("villv.db")).unwrap()
+    }
+    fn run(&self, args: &[&str], input: Option<&str>) -> (i32, Value) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vlv"));
+        cmd.arg("--state")
+            .arg(self.dir.path())
+            .args(args)
+            .env_remove("VLV_STATE")
+            .env("VLV_ACTOR", "ignored")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if input.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(input) = input {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let value: Value =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{args:?}: {e}: {text}"));
+        assert_eq!(value["vlv_schema"], "vlv/v0.1");
+        assert!(value.get("next_actions").is_none() && value.get("wake").is_none());
+        let code = out.status.code().unwrap();
+        if code == 0 {
+            assert_eq!(value["ok"], true);
+            assert_eq!(value["warnings"], json!([]));
+        } else {
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["error"]["exit_code"], code);
+            assert!(value["error"]["message"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()));
+            assert!(value["error"]["details"].is_object());
+        }
+        (code, value)
+    }
+    fn ok(&self, args: &[&str]) -> Value {
+        let (code, v) = self.run(args, None);
+        assert_eq!(code, 0, "{args:?}: {v}");
+        v["data"].clone()
+    }
+    fn err(&self, args: &[&str], exit: i32, code: &str) -> Value {
+        let (actual, v) = self.run(args, None);
+        assert_eq!(actual, exit, "{args:?}: {v}");
+        assert_eq!(v["error"]["code"], code);
+        v["error"].clone()
+    }
+    fn init(&self) -> String {
+        self.ok(&["init", "--goal", "root"])["root_node_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    fn spawn(&self, parent: &str, actor: &str, extra: &[&str]) -> String {
+        let mut args = vec!["spawn", parent, "--as", actor, "--goal", "child"];
+        args.extend_from_slice(extra);
+        self.ok(&args)["node_id"].as_str().unwrap().to_owned()
+    }
+    fn resume(&self, id: &str, attempt: &str) {
+        self.ok(&["resume", id, "--as", id, "--attempt", attempt]);
+    }
+}
+
+#[test]
+fn schema_admission_and_cli_surface() {
+    let c = Cli::new();
+    c.init();
+    let db = c.db();
+    let v: i32 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2);
+    let mut stmt=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name").unwrap();
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "asks",
+            "events",
+            "id_counters",
+            "node_deps",
+            "nodes",
+            "notes",
+            "runs"
+        ]
+    );
+    for command in [
+        "wait", "lease", "release", "event", "locate", "bind", "decide", "pick", "inbox", "export",
+    ] {
+        c.err(&[command], 2, "USAGE_ERROR");
+    }
+    let root = c.ok(&["tree"])["runs"][0]["root_node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.err(&["spawn", &root, "--goal", "x"], 2, "USAGE_ERROR");
+    for version in [1, 3, -1, 0] {
+        let d = Cli::new();
+        let db = d.db();
+        db.pragma_update(None, "user_version", version).unwrap();
+        if version == 0 {
+            db.execute_batch("CREATE TABLE sqliteX(id INTEGER)")
+                .unwrap();
+        }
+        drop(db);
+        let e = d.err(&["init", "--goal", "x"], 3, "UNSUPPORTED_SCHEMA_VERSION");
+        assert_eq!(e["details"]["found_version"], version);
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_vlv"))
+        .arg("--state")
+        .arg(c.dir.path())
+        .args(["--human", "show", &root])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.trim().is_empty());
+    assert!(!text.contains("next_actions") && !text.contains("wake"));
+}
+
+#[test]
+fn init_spawn_contracts_and_idempotency() {
+    let c = Cli::new();
+    let workspace = c.dir.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let (exit, v) = c.run(
+        &[
+            "init",
+            "--contract",
+            "-",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--max-depth",
+            "4",
+            "--max-children",
+            "5",
+            "--max-retries",
+            "2",
+            "--notify",
+            "true",
+        ],
+        Some(r#"{"goal":"root"}"#),
+    );
+    assert_eq!(exit, 0, "{v}");
+    let root = v["data"]["root_node_id"].as_str().unwrap();
+    let db = c.db();
+    let (depth, notify): (i64, String) = db
+        .query_row("SELECT max_depth, notify_cmd FROM runs", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((depth, notify), (4, "true".to_owned()));
+    assert_eq!(v["data"]["node"]["status"], "active");
+    assert_eq!(v["data"]["node"]["attempt"], 1);
+    assert!(v["data"]["node"]["claimed_at"].is_string());
+    let event: String = db
+        .query_row(
+            "SELECT data_json FROM events WHERE event_type='run_initialized'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let event: Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(event["contract_version"], 1);
+    assert_eq!(event["contract"]["goal"], "root");
+    drop(db);
+    let e = c.err(
+        &[
+            "init",
+            "--goal",
+            "another",
+            "--workspace",
+            c.dir.path().to_str().unwrap(),
+        ],
+        3,
+        "ACTIVE_RUN_EXISTS",
+    );
+    assert!(e["details"]["candidate_roots"].is_array());
+    c.ok(&["init", "--goal", "another", "--new-run"]);
+    let a = c.spawn(root, root, &[]);
+    let b = c.spawn(root, root, &[]);
+    let d = c.ok(&[
+        "spawn",
+        root,
+        "--as",
+        root,
+        "--goal",
+        "work",
+        "--scope",
+        "scope",
+        "--acceptance",
+        "yes",
+        "--after",
+        &a,
+        "--after",
+        &b,
+        "--key",
+        "k",
+    ]);
+    let id = d["node_id"].as_str().unwrap();
+    let brief = d["brief"].as_str().unwrap();
+    for part in [
+        format!("vlv resume {id} --attempt 0"),
+        "--status done".into(),
+        "--status failed".into(),
+        "turn".into(),
+    ] {
+        assert!(brief.contains(&part), "{brief}");
+    }
+    assert_eq!(
+        c.ok(&[
+            "spawn",
+            root,
+            "--as",
+            root,
+            "--goal",
+            "work",
+            "--scope",
+            "scope",
+            "--acceptance",
+            "yes",
+            "--after",
+            &a,
+            "--after",
+            &b,
+            "--key",
+            "k"
+        ])["idempotent_reused"],
+        true
+    );
+    let e = c.err(
+        &[
+            "spawn",
+            root,
+            "--as",
+            root,
+            "--goal",
+            "different",
+            "--key",
+            "k",
+        ],
+        5,
+        "CONFLICT",
+    );
+    assert_eq!(e["details"]["existing_node_id"], id);
+    c.err(
+        &[
+            "spawn",
+            root,
+            "--as",
+            root,
+            "--goal",
+            "x",
+            "--after",
+            &format!("{a},{b}"),
+        ],
+        4,
+        "NOT_FOUND",
+    );
+    let db = c.db();
+    let raw: String = db
+        .query_row(
+            "SELECT data_json FROM events WHERE node_id=? AND event_type='node_spawned'",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let event: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(event["contract_version"], 1);
+    assert_eq!(event["contract"]["goal"], "work");
+    drop(db);
+    c.ok(&["cancel", id, "--as", root]);
+    let fresh = c.ok(&["spawn", root, "--as", root, "--goal", "work", "--key", "k"]);
+    assert_ne!(fresh["node_id"], id);
+}
+
+#[test]
+fn report_retry_and_tree_history() {
+    let c = Cli::new();
+    let root = c.init();
+    let child = c.spawn(&root, &root, &[]);
+    c.resume(&child, "0");
+    c.err(
+        &[
+            "report",
+            &child,
+            "--as",
+            &child,
+            "--attempt",
+            "1",
+            "--status",
+            "done",
+            "--summary",
+            "ok",
+        ],
+        2,
+        "USAGE_ERROR",
+    );
+    let e = c.err(
+        &[
+            "report",
+            &child,
+            "--as",
+            &child,
+            "--attempt",
+            "1",
+            "--contract-version",
+            "9",
+            "--status",
+            "done",
+            "--summary",
+            "ok",
+        ],
+        5,
+        "CONFLICT",
+    );
+    assert_eq!(e["details"]["expected_contract_version"], 9);
+    assert_eq!(e["details"]["current_contract_version"], 1);
+    assert!(e["message"].as_str().unwrap().contains("show"));
+    c.ok(&[
+        "ask",
+        &child,
+        "--as",
+        &child,
+        "--attempt",
+        "1",
+        "--question",
+        "help",
+    ]);
+    c.ok(&[
+        "report",
+        &child,
+        "--as",
+        &child,
+        "--attempt",
+        "1",
+        "--contract-version",
+        "9",
+        "--status",
+        "failed",
+        "--summary",
+        "oops",
+        "--output",
+        "a",
+        "--output",
+        "b",
+    ]);
+    let show = c.ok(&["show", &child]);
+    assert_eq!(show["node"]["status"], "failed");
+    assert_eq!(show["node"]["last_report_attempt"], 1);
+    assert_eq!(show["node"]["last_report"]["outputs"], json!(["a", "b"]));
+    assert_eq!(show["asks"][0]["status"], "cancelled");
+    let retry = c.ok(&["retry", &child, "--as", &root]);
+    assert_eq!(retry["attempt"], 2);
+    assert_eq!(retry["retry_count"], 1);
+    c.resume(&child, "2");
+    let (code, v) = c.run(
+        &[
+            "report",
+            &child,
+            "--as",
+            &child,
+            "--attempt",
+            "3",
+            "--contract-version",
+            "1",
+            "--file",
+            "-",
+        ],
+        Some(r#"{"status":"done","summary":"finished"}"#),
+    );
+    assert_eq!(code, 0, "{v}");
+    c.err(&["cancel", &child, "--as", &root], 3, "INVALID_STATUS");
+    let file = c.dir.path().join("report.json");
+    std::fs::write(&file, r#"{"status":"done","summary":"root complete"}"#).unwrap();
+    c.ok(&[
+        "report",
+        &root,
+        "--as",
+        &root,
+        "--file",
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(c.ok(&["tree"])["runs"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        c.ok(&["tree", "--all"])["runs"].as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn mixed_cycles_amend_and_retry_rollback() {
+    let c = Cli::new();
+    let r = c.init();
+    let p = c.spawn(&r, &r, &[]);
+    c.resume(&p, "0");
+    let e = c.err(
+        &[
+            "spawn",
+            &p,
+            "--as",
+            &p,
+            "--attempt",
+            "1",
+            "--goal",
+            "cycle",
+            "--after",
+            &p,
+        ],
+        3,
+        "DEPENDENCY_CYCLE",
+    );
+    assert!(e["details"]["cycle_nodes"].as_array().unwrap().len() >= 2);
+    let child = c.spawn(&p, &p, &["--attempt", "1"]);
+    let x = c.spawn(&r, &r, &["--after", &child]);
+    c.ok(&["fail", &child, "--as", &p, "--attempt", "1"]);
+    c.ok(&["fail", &p, "--as", &r]);
+    let e = c.err(
+        &["amend", &child, "--as", &r, "--add-after", &p],
+        3,
+        "DEPENDENCY_CYCLE",
+    );
+    assert!(e["details"]["cycle_nodes"].is_array());
+    let e = c.err(
+        &["amend", &p, "--as", &r, "--add-after", &x],
+        3,
+        "DEPENDENCY_CYCLE",
+    );
+    assert!(e["details"]["cycle_nodes"].is_array());
+    let db = c.db();
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM node_deps WHERE node_id=?1 AND depends_on_node_id=?2",
+            params![p, x],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    db.execute("INSERT INTO node_deps VALUES (?1,?2)", params![p, x])
+        .unwrap();
+    drop(db);
+    c.err(&["retry", &p, "--as", &r], 3, "DEPENDENCY_CYCLE");
+    let show = c.ok(&["show", &p]);
+    assert_eq!(show["node"]["status"], "failed");
+    assert_eq!(show["node"]["retry_count"], 0);
+    assert_eq!(show["node"]["attempt"], 1);
+    let db = c.db();
+    db.execute("UPDATE nodes SET status='cancelled' WHERE id=?1", [&x])
+        .unwrap();
+    drop(db);
+    c.ok(&["retry", &p, "--as", &r]);
+}
+
+#[test]
+fn amend_contract_and_dependency_changes_preserve_versions_and_ceiling() {
+    let c = Cli::new();
+    let root = c.ok(&["init", "--goal", "root", "--max-depth", "2"])["root_node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let a = c.spawn(&root, &root, &[]);
+    let b = c.spawn(&root, &root, &[]);
+    c.err(&["amend", &a, "--as", &root], 2, "USAGE_ERROR");
+    c.ok(&[
+        "amend",
+        &a,
+        "--as",
+        &root,
+        "--add-after",
+        &b,
+        "--add-after",
+        &b,
+    ]);
+    c.ok(&[
+        "amend",
+        &a,
+        "--as",
+        &root,
+        "--drop-after",
+        &b,
+        "--drop-after",
+        &b,
+    ]);
+    let show = c.ok(&["show", &a]);
+    assert_eq!(show["node"]["contract_version"], 1);
+    assert!(show["deps"].as_array().unwrap().is_empty());
+    assert_eq!(show["recent_events"][0]["event_type"], "deps_amended");
+    let file = c.dir.path().join("contract.json");
+    std::fs::write(&file, r#"{"goal":"revised","budget":{"max_depth":1}}"#).unwrap();
+    c.ok(&[
+        "amend",
+        &a,
+        "--as",
+        &root,
+        "--contract",
+        file.to_str().unwrap(),
+    ]);
+    let show = c.ok(&["show", &a]);
+    assert_eq!(show["node"]["contract_version"], 2);
+    assert_eq!(show["recent_events"][0]["event_type"], "contract_amended");
+    assert_eq!(
+        show["recent_events"][0]["data"]["contract"]["goal"],
+        "revised"
+    );
+    std::fs::write(&file, r#"{"goal":"unbounded"}"#).unwrap();
+    c.err(
+        &[
+            "amend",
+            &root,
+            "--as",
+            &root,
+            "--contract",
+            file.to_str().unwrap(),
+        ],
+        3,
+        "BUDGET_EXCEEDED",
+    );
+    std::fs::write(&file, r#"{"goal":"too deep","budget":{"max_depth":2}}"#).unwrap();
+    c.err(
+        &[
+            "amend",
+            &a,
+            "--as",
+            &root,
+            "--contract",
+            file.to_str().unwrap(),
+        ],
+        3,
+        "BUDGET_EXCEEDED",
+    );
+    c.resume(&a, "0");
+    c.err(
+        &["amend", &a, "--as", &root, "--add-after", &b],
+        3,
+        "INVALID_STATUS",
+    );
+}
+
+#[test]
+fn fail_and_cancel_report_cross_subtree_dependents() {
+    let c = Cli::new();
+    let r = c.init();
+    let p = c.spawn(&r, &r, &[]);
+    c.resume(&p, "0");
+    let child = c.spawn(&p, &p, &["--attempt", "1"]);
+    c.resume(&child, "0");
+    c.ok(&[
+        "ask",
+        &child,
+        "--as",
+        &child,
+        "--attempt",
+        "1",
+        "--question",
+        "help",
+    ]);
+    let dependent = c.spawn(&r, &r, &["--after", &child]);
+    let parent_dep = c.spawn(&r, &r, &["--after", &p]);
+    let result = c.ok(&["fail", &p, "--as", &r, "--cascade"]);
+    assert!(result["cancelled_descendants"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(child)));
+    assert!(result["affected_dependents"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(dependent)));
+    assert!(!result["affected_dependents"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(parent_dep)));
+    assert_eq!(c.ok(&["show", &child])["asks"][0]["status"], "cancelled");
+    let result = c.ok(&["cancel", &p, "--as", &r]);
+    assert!(result["cancelled_nodes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(p)));
+    assert!(result["affected_dependents"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(parent_dep)));
+    c.err(&["cancel", &p, "--as", &r], 3, "INVALID_STATUS");
+}
+
+#[test]
+fn inherited_budgets_and_root_rescue() {
+    let c = Cli::new();
+    let r = c.ok(&[
+        "init",
+        "--goal",
+        "root",
+        "--max-depth",
+        "2",
+        "--max-children",
+        "1",
+        "--max-retries",
+        "1",
+    ])["root_node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p = c.spawn(&r, &r, &["--max-depth", "1"]);
+    c.err(
+        &["spawn", &r, "--as", &r, "--goal", "extra"],
+        3,
+        "BUDGET_EXCEEDED",
+    );
+    c.resume(&p, "0");
+    let child = c.spawn(&p, &p, &["--attempt", "1"]);
+    c.err(
+        &["spawn", &p, "--as", &p, "--attempt", "1", "--goal", "extra"],
+        3,
+        "BUDGET_EXCEEDED",
+    );
+    c.resume(&child, "0");
+    c.err(
+        &[
+            "spawn",
+            &child,
+            "--as",
+            &child,
+            "--attempt",
+            "1",
+            "--goal",
+            "deep",
+        ],
+        3,
+        "BUDGET_EXCEEDED",
+    );
+    c.ok(&[
+        "report",
+        &child,
+        "--as",
+        &child,
+        "--attempt",
+        "1",
+        "--status",
+        "failed",
+        "--summary",
+        "bad",
+    ]);
+    c.ok(&["retry", &child, "--as", &p, "--attempt", "1"]);
+    c.resume(&child, "2");
+    c.ok(&[
+        "report",
+        &child,
+        "--as",
+        &child,
+        "--attempt",
+        "3",
+        "--status",
+        "failed",
+        "--summary",
+        "bad",
+    ]);
+    let e = c.err(
+        &["retry", &child, "--as", &p, "--attempt", "1"],
+        3,
+        "BUDGET_EXCEEDED",
+    );
+    assert_eq!(e["details"]["limit_source_node_id"], r);
+    c.ok(&["cancel", &p, "--as", &r]);
+    c.ok(&[
+        "report",
+        &r,
+        "--as",
+        &r,
+        "--status",
+        "failed",
+        "--summary",
+        "bad",
+    ]);
+    let out = c.ok(&["retry", &r, "--as", &r]);
+    assert_eq!(out["status"], "active");
+    assert_eq!(out["attempt"], 2);
+}
+
+#[test]
+fn show_recovery_context_and_tree_inbox() {
+    let c = Cli::new();
+    let r = c.init();
+    let p = c.spawn(&r, &r, &[]);
+    c.resume(&p, "0");
+    let dep = c.spawn(&r, &r, &[]);
+    let child = c.spawn(&p, &p, &["--attempt", "1", "--after", &dep]);
+    c.ok(&["note", "add", &r, "--as", &r, "--content", "shared"]);
+    for i in 0..12 {
+        c.ok(&[
+            "ask",
+            &p,
+            "--as",
+            &p,
+            "--attempt",
+            "1",
+            "--question",
+            &format!("question {i}"),
+        ]);
+    }
+    let show = c.ok(&["show", &p]);
+    for key in [
+        "status",
+        "attempt",
+        "retry_count",
+        "contract_version",
+        "contract",
+        "last_report",
+        "last_report_attempt",
+    ] {
+        assert!(show["node"].get(key).is_some(), "{key}");
+    }
+    assert_eq!(show["asks"].as_array().unwrap().len(), 12);
+    assert_eq!(show["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(show["direct_children"][0]["node_id"], child);
+    assert!(show["recent_events"].is_array());
+    assert!(show["subtree_asks_summary"]["open"].is_array());
+    let child_show = c.ok(&["show", &child]);
+    assert_eq!(child_show["deps"][0]["node_id"], dep);
+    let tree = c.ok(&["tree"]);
+    assert_eq!(tree["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(tree["open_asks"].as_array().unwrap().len(), 12);
+    c.ok(&["cancel", &p, "--as", &r]);
+    let tree = c.ok(&["tree"]);
+    assert!(tree["open_asks"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn three_node_cycle_and_spawn_contract_files() {
+    let c = Cli::new();
+    let r = c.init();
+    let file = c.dir.path().join("contract.json");
+    std::fs::write(&file, r#"{"goal":"from file"}"#).unwrap();
+    let a = c.ok(&[
+        "spawn",
+        &r,
+        "--as",
+        &r,
+        "--contract",
+        file.to_str().unwrap(),
+    ])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, v) = c.run(
+        &["spawn", &r, "--as", &r, "--contract", "-"],
+        Some(r#"{"goal":"from stdin"}"#),
+    );
+    assert_eq!(code, 0, "{v}");
+    let b = v["data"]["node_id"].as_str().unwrap();
+    let d = c.spawn(&r, &r, &[]);
+    c.ok(&["amend", &a, "--as", &r, "--add-after", b]);
+    c.ok(&["amend", b, "--as", &r, "--add-after", &d]);
+    let e = c.err(
+        &["amend", &d, "--as", &r, "--add-after", &a],
+        3,
+        "DEPENDENCY_CYCLE",
+    );
+    assert!(e["details"]["cycle_nodes"].as_array().unwrap().len() >= 3);
+    c.ok(&["fail", &a, "--as", &r]);
+    c.err(
+        &[
+            "spawn",
+            &a,
+            "--as",
+            &a,
+            "--attempt",
+            "0",
+            "--goal",
+            "from file",
+            "--key",
+            "unused",
+        ],
+        3,
+        "INVALID_STATUS",
+    );
+}
+
+#[test]
+fn keyed_spawn_checks_actor_status_and_attempt_before_reuse() {
+    let c = Cli::new();
+    let r = c.init();
+    let p = c.spawn(&r, &r, &[]);
+    c.resume(&p, "0");
+    c.spawn(&p, &p, &["--attempt", "1", "--key", "key"]);
+    c.err(
+        &[
+            "spawn",
+            &p,
+            "--as",
+            &p,
+            "--attempt",
+            "0",
+            "--goal",
+            "child",
+            "--key",
+            "key",
+        ],
+        5,
+        "CONFLICT",
+    );
+    c.ok(&["fail", &p, "--as", &r, "--cascade"]);
+    c.err(
+        &[
+            "spawn",
+            &p,
+            "--as",
+            &p,
+            "--attempt",
+            "1",
+            "--goal",
+            "child",
+            "--key",
+            "key",
+        ],
+        3,
+        "INVALID_STATUS",
+    );
+}
+
+#[test]
+fn show_subtree_summary_excludes_cancelled_descendants() {
+    let c = Cli::new();
+    let r = c.init();
+    let a = c.spawn(&r, &r, &[]);
+    let b = c.spawn(&r, &r, &[]);
+    c.resume(&a, "0");
+    c.resume(&b, "0");
+    let ask_a = c.ok(&["ask", &a, "--as", &a, "--attempt", "1", "--question", "a"])["ask_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.ok(&["ask", &b, "--as", &b, "--attempt", "1", "--question", "b"]);
+    c.ok(&["cancel", &b, "--as", &r]);
+    let show = c.ok(&["show", &r]);
+    let open = show["subtree_asks_summary"]["open"].as_array().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0]["id"], ask_a);
+    c.ok(&["answer", &ask_a, "--as", &r, "--text", "yes"]);
+    let show = c.ok(&["show", &r]);
+    assert_eq!(show["subtree_asks_summary"]["answered"][0]["id"], ask_a);
+}
+
+#[test]
+fn retry_requires_active_ancestors_and_tree_hides_cancelled_roots() {
+    let c = Cli::new();
+    let r = c.init();
+    let p = c.spawn(&r, &r, &[]);
+    c.resume(&p, "0");
+    let child = c.spawn(&p, &p, &["--attempt", "1"]);
+    c.ok(&["fail", &child, "--as", &p, "--attempt", "1"]);
+    c.ok(&["fail", &p, "--as", &r]);
+    let e = c.err(&["retry", &child, "--as", &r], 3, "NOT_READY");
+    assert_eq!(e["details"]["ancestor_id"], p);
+    c.ok(&["cancel", &r, "--as", &r]);
+    assert!(c.ok(&["tree"])["runs"].as_array().unwrap().is_empty());
+    assert_eq!(
+        c.ok(&["tree", "--all"])["runs"].as_array().unwrap().len(),
+        1
+    );
+}
