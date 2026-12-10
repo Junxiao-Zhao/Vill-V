@@ -24,8 +24,9 @@ description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI
 
 - **Route A boundary (transparent disclosure)**:
   - **`vlv` owns pure task state (SQLite WAL, `user_version = 2`)**: node tree, DAG edges, versioned contracts, reports, shared `notes`, blocking `asks`, per-turn CAS `attempt` fences, and budget enforcement.
-  - **Host harness owns execution-unit state**: launching workers/threads, host handles/IDs, liveness (actively executing vs. ended turn), concurrency caps, forceful termination of live units, external file isolation, and native parent callbacks on completion or failure.
+  - **Host harness owns execution-unit state**: launching workers/threads, host handles/IDs, liveness (actively executing vs. ended turn), concurrency caps, forceful termination of live units, external file isolation, and parent callbacks/wakeup on completion or failure.
   - `vlv` stores **zero host handles**. Stale callbacks and duplicate claims are blocked in SQLite via `--attempt` CAS fences; `vlv next` reports objective task state that the parent reconciles against the host's live child list (see [adapters.md](adapters.md)).
+  - **Execution-unit equivalence & wakeup rule**: To `vlv`, every node is an identical logical task whether run by a subagent worker, an independent top-level thread, or a standalone CLI session, and they may be mixed freely in the same tree. Whether a dispatch brief needs an explicit wakeup convention depends solely on the host primitive: units with native parent callbacks need none, whereas units without native callbacks require a brief-agreed host wakeup convention and optional low-frequency fallback (see [adapters.md](adapters.md) §2).
 - **5 pure task states**:
   - `pending`: Created, not yet claimed (guaranteed to have zero `pending | active` descendants).
   - `active`: In progress — whether the agent is actively executing, waiting on child callbacks, or ended its turn waiting on an `open` ask.

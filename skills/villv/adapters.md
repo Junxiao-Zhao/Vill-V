@@ -30,17 +30,20 @@ Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the ac
 
 `vlv` stores **zero host handles** and has no visibility into host processes, token streams, or external file edits:
 
-- **Host harness owns**: launching execution units, tracking live unit handles/IDs, enforcing concurrency limits, forcefully stopping/killing live units, isolating workspaces/worktrees, and delivering native parent callbacks on completion or abnormal exit.
+- **Host harness owns**: launching execution units, tracking live unit handles/IDs, enforcing concurrency limits, forcefully stopping/killing live units, isolating workspaces/worktrees, and delivering parent callbacks/wakeup on completion or abnormal exit.
 - **`vlv` owns**: SQLite WAL task state (`user_version = 2`), DAG edges, `--attempt` CAS fences (blocking stale callbacks and concurrent duplicate claims), `--contract-version` fences, and `vlv next` objective scheduling facts.
+- **Execution-unit equivalence & wakeup selection**: `vlv` treats all execution units identically (subagent workers, independent top-level threads, or standalone CLI/tmux sessions) and allows mixing them freely in the same tree with zero `vlv`-side special casing. Decide whether to specify a wakeup convention strictly by whether the host execution primitive delivers native parent callbacks:
+  - **With native parent callback** (e.g., managed subagent/worker primitives): zero extra wakeup convention — wait for the host's native callback on turn end, completion, or failure.
+  - **Without native parent callback** (e.g., independent top-level threads or standalone CLI sessions): agree on a host-level wakeup convention in the dispatch brief (such as a proactive child-to-parent notification on completion/blocker, paired with an optional low-frequency scheduled fallback check) while keeping all `vlv` commands identical.
 - **Parent reconciliation rule**: Before dispatching any child in `vlv next`, the parent MUST:
-  1. Reconcile the host's live child list with `vlv --state <dir> next <parent>` (if a child is still live in the host, wait for its native callback rather than re-dispatching).
+  1. Reconcile the host's live child list with `vlv --state <dir> next <parent>` (if a child is still live in the host, wait for its callback/wakeup rather than re-dispatching).
   2. Verify `own_open_asks(parent) == 0` before dispatching `resume <child> --attempt <c.attempt>` (the DB also enforces `own_open_asks(parent) == 0` on `spawn` and `resume`).
 
 ## 3. Harness Capability Matrix & Mappings
 
 | Harness | Spawn Child Unit | Default `max-depth` | Native Completion Callback | Stop / Kill Live Unit | Human Channel (`root` only) | Operational Notes |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
-| **T3 Code** | `delegate_task` (`mode: "async"`) | `1` (or `>=2` if verified) | Automatic wakeup on child finish/error | `task_cancel` | `root` conversation only | Call `orchestrator_capabilities` once per thread before first `delegate_task`. Follow async notifications; do not poll `task_status`. Use `isolation: "worktree"` for separate checkouts. |
+| **T3 Code** | `delegate_task` (`mode: "async"`) | `1` (or `>=2` if verified) | Automatic wakeup on child finish/error | `task_cancel` | `root` conversation only | Call `orchestrator_capabilities` once per thread before first `delegate_task`. Follow async notifications; do not poll `task_status`. Use `isolation: "worktree"` for separate checkouts. If launching an independent top-level thread (`t3_thread_launch`) without native callbacks, agree on proactive `t3_thread_send` callbacks plus an optional low-frequency `schedule_task` fallback. |
 | **Claude Code** | `Agent` (`run_in_background: true` / fg) | `1` (flat default) | Background completion notification / fg return | Host task stop / interrupt | `root` conversation only | Subagents lack direct human chat; `Agent` workers execute leaf tasks or planning reports under `depth=1`. Use `SendMessage` (`to`) only if reusing an existing live agent. |
 | **Codex CLI** | `spawn_agent` + `wait_agent` | `1` (flat default) | `wait_agent` completion return | Host agent close / interrupt | `root` conversation only | Keep `max-depth 1` so `root` remains sole scheduler and avoids waiting-container slot deadlock. |
 | **Antigravity** | `invoke_subagent` | `1` (or `>=2` if verified) | Automatic message back to parent | `manage_subagents` (`kill` / `kill_all`) | `root` conversation only | Subagents launch asynchronously in background and notify parent on completion or turn end. Never poll in a loop; end turn cleanly when awaiting callbacks or `open_asks`. |
