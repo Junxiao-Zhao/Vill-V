@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::Path,
 };
 
@@ -22,13 +22,7 @@ pub fn cmd_show(state_dir: &Path, args: ShowArgs) -> Result<CommandOutput, VlvEr
     let deps = db::dependencies(&tx, &node.id)?;
     let notes = db::applicable_notes_for_node(&tx, &node, None, None, false, args.notes_limit)?;
     let direct_children = db::direct_children(&tx, &node.id)?;
-    let recent_events: Vec<Value> = db::query(&tx,
-        "SELECT json_object('seq', seq, 'run_id', run_id, 'node_id', node_id, 'event_type', event_type,
-                  'actor_node_id', actor_node_id, 'data', json(data_json), 'created_at', created_at) AS entry
-         FROM events WHERE node_id = ?1 ORDER BY seq DESC LIMIT 5",
-        [&node.id],
-        |row| db::json_column(row, "entry"),
-    )?;
+    let recent_events = db::recent_events(&tx, &node.id, 5)?;
     let subtree_asks = db::query(
         &tx,
         &format!(
@@ -85,7 +79,7 @@ pub fn cmd_tree(state_dir: &Path, args: TreeArgs) -> Result<CommandOutput, VlvEr
     let run_ids: Vec<_> = runs.iter().map(|root| &root.run_id).collect();
     let selection = format!(
         "{SUBTREE_CTE}, selected AS (
-        SELECT n.* FROM nodes n WHERE (?1 IS NULL OR n.id IN (SELECT id FROM subtree))
+        SELECT n.*, n.rowid AS node_rowid FROM nodes n WHERE (?1 IS NULL OR n.id IN (SELECT id FROM subtree))
           AND n.run_id IN (SELECT value FROM json_each(?2))
     )"
     );
@@ -99,7 +93,7 @@ pub fn cmd_tree(state_dir: &Path, args: TreeArgs) -> Result<CommandOutput, VlvEr
             'deps', (SELECT json_group_array(d.depends_on_node_id ORDER BY d.depends_on_node_id)
                      FROM node_deps d WHERE d.node_id = n.id),
             'open_asks_count', (SELECT COUNT(*) FROM asks a WHERE a.node_id = n.id AND a.status = 'open')
-         ) AS entry FROM selected n ORDER BY n.depth DESC, n.id"),
+         ) AS entry FROM selected n ORDER BY n.depth DESC, n.node_rowid"),
         params![args.node, scope],
         |row| Ok((
             row.get::<_, String>("id")?, row.get::<_, Option<String>>("parent_id")?,
@@ -166,6 +160,9 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
         "parent_id": parent_id, "parent_status": parent.as_ref().map(|n| n.status),
         "can_report_done": false, "ready_to_start": [], "active": [], "needs_action": [], "waiting_deps": [],
     });
+    if args.explain {
+        data["explain"] = json!({"blockers": []});
+    }
     if let Some(parent) = parent.filter(|parent| parent.status == NodeStatus::Active) {
         let schedule = db::evaluate_subtree_schedule(&tx, &parent.id)?;
         let parent_schedule = &schedule[&parent.id];
@@ -212,18 +209,71 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
         data["waiting_deps"] = json!(waiting_deps);
 
         if args.explain {
-            let mut blockers: Vec<_> = schedule
-                .values()
-                .filter(|entry| {
-                    !entry.status.is_terminal()
-                        && (!entry.own_blockers_empty() || entry.status == NodeStatus::Failed)
-                })
+            let mut blockers: Vec<_> = schedule.values()
+                .filter(|entry| !entry.status.is_terminal() && (!entry.own_blockers_empty() || entry.status == NodeStatus::Failed))
+                .map(|entry| json!({"node_id": entry.id, "status": entry.status, "open_ask_ids": entry.open_ask_ids,
+                    "unsatisfied_deps": entry.unsatisfied_deps, "has_cancelled_dep": entry.has_cancelled_dep, "in_subtree": true}))
                 .collect();
-            blockers.sort_by_key(|entry| &entry.id);
-            let blockers: Vec<_> = blockers.into_iter().map(|entry| json!({
-                "node_id": entry.id, "status": entry.status, "open_ask_ids": entry.open_ask_ids,
-                "unsatisfied_deps": entry.unsatisfied_deps, "has_cancelled_dep": entry.has_cancelled_dep,
-            })).collect();
+            let mut queue = VecDeque::new();
+            for entry in schedule
+                .values()
+                .filter(|entry| !entry.status.is_terminal())
+            {
+                for dep in &entry.unsatisfied_deps {
+                    if !schedule.contains_key(dep) {
+                        queue.push_back((dep.clone(), true));
+                    }
+                }
+            }
+            if !queue.is_empty() {
+                let run = db::get_run(&tx, &parent.run_id)?;
+                let run_schedule = db::evaluate_subtree_schedule(&tx, &run.root_node_id)?;
+                let mut seen = HashSet::new();
+                let mut expanded_children = HashSet::new();
+                while let Some((id, expand_children)) = queue.pop_front() {
+                    let entry = &run_schedule[&id];
+                    if entry.status.is_terminal() {
+                        continue;
+                    }
+                    if seen.insert(id.clone()) {
+                        blockers.push(json!({"node_id": entry.id, "status": entry.status, "open_ask_ids": entry.open_ask_ids,
+                            "unsatisfied_deps": entry.unsatisfied_deps, "has_cancelled_dep": entry.has_cancelled_dep, "in_subtree": false}));
+                        for dep in &entry.unsatisfied_deps {
+                            if !schedule.contains_key(dep) {
+                                queue.push_back((dep.clone(), true));
+                            }
+                        }
+                        if entry.status == NodeStatus::Pending
+                            || (entry.status == NodeStatus::Active
+                                && (entry.just_unblocked || entry.needs_attention))
+                        {
+                            if let Some(pid) = &entry.parent_id {
+                                if !schedule.contains_key(pid) {
+                                    let parent_entry = &run_schedule[pid];
+                                    if parent_entry.status != NodeStatus::Active
+                                        || !parent_entry.open_ask_ids.is_empty()
+                                    {
+                                        queue.push_back((pid.clone(), false));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if expand_children
+                        && entry.status == NodeStatus::Active
+                        && expanded_children.insert(id)
+                    {
+                        for child in &entry.children {
+                            if !schedule.contains_key(child)
+                                && !run_schedule[child].status.is_terminal()
+                            {
+                                queue.push_back((child.clone(), true));
+                            }
+                        }
+                    }
+                }
+            }
+            blockers.sort_by(|a, b| a["node_id"].as_str().cmp(&b["node_id"].as_str()));
             data["explain"] = json!({"blockers": blockers});
         }
     }

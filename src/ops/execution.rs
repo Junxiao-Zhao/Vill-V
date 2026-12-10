@@ -3,14 +3,14 @@ use std::path::Path;
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
 
-use super::{budget_exceeded, output, read_json, required_text, validate_dependency};
+use super::{budget_exceeded, output, read_json, required_text, validate_dependency, warning};
 use crate::{
     db,
     error::VlvError,
     guardrail::{authorize_write, require_status, WriteAction},
     model::{
-        AmendArgs, CancelArgs, Contract, FailArgs, NodeRecord, NodeStatus, ReportArgs,
-        ReportPayload, ReportStatus, RetryArgs,
+        canonical_spawn_fingerprint, AmendArgs, CancelArgs, Contract, FailArgs, NodeRecord,
+        NodeStatus, ReportArgs, ReportPayload, ReportStatus, RetryArgs,
     },
     protocol::CommandOutput,
 };
@@ -59,7 +59,7 @@ fn check_contract_version(node: &NodeRecord, expected: Option<u64>) -> Result<()
     } else if node.parent_id.is_some() {
         return Err(VlvError::usage(
             format!("report done on {} requires --contract-version; use the version of the contract you fulfilled", node.id),
-            json!({"node_id": node.id, "argument": "--contract-version", "current_contract_version": node.contract_version}),
+            json!({"node_id": node.id, "argument": "--contract-version"}),
         ));
     }
     Ok(())
@@ -399,6 +399,18 @@ pub fn cmd_amend(
             )?;
         }
 
+        if let Some(expected) = args.expected_contract_version {
+            if expected != node.contract_version {
+                return Err(VlvError::conflict(
+                    format!(
+                        "contract version mismatch on {}: expected {expected}, current is {}",
+                        node.id, node.contract_version
+                    ),
+                    json!({"node_id": node.id, "expected_contract_version": expected, "current_contract_version": node.contract_version}),
+                ));
+            }
+        }
+
         if let (Some(contract), Some(max)) = (&contract, run.max_depth) {
             if let Some(requested) = contract.budget.max_depth {
                 let depth = u64::from(node.depth) + u64::from(requested);
@@ -415,11 +427,18 @@ pub fn cmd_amend(
                 ));
             }
         }
+        let mut warnings = Vec::new();
         for dep in &args.drop_after {
-            tx.execute(
+            let removed = tx.execute(
                 "DELETE FROM node_deps WHERE node_id = ?1 AND depends_on_node_id = ?2",
                 params![node.id, dep],
             )?;
+            if removed == 0 {
+                warnings.push(warning(
+                    "DEPENDENCY_NOT_FOUND",
+                    format!("dependency {dep} is not attached to {}", node.id),
+                ));
+            }
         }
         for dep in &args.add_after {
             validate_dependency(tx, Some(&node.id), &run.id, dep)?;
@@ -432,19 +451,38 @@ pub fn cmd_amend(
             db::check_mixed_cycle(tx, &run.id, &node.id)?;
         }
 
+        let new_contract_json = contract.as_ref().map(|c| json!(c).to_string());
+        let fingerprint = if node.parent_id.is_some() {
+            let stored;
+            let contract_json = match new_contract_json.as_deref() {
+                Some(text) => text,
+                None => {
+                    stored = tx.query_row(
+                        "SELECT contract_json FROM nodes WHERE id = ?1",
+                        [&node.id],
+                        |row| row.get::<_, String>(0),
+                    )?;
+                    &stored
+                }
+            };
+            let deps: Vec<String> = db::query(tx, "SELECT depends_on_node_id FROM node_deps WHERE node_id = ?1 ORDER BY depends_on_node_id", [&node.id], |row| row.get(0))?;
+            canonical_spawn_fingerprint(&deps, contract_json)
+        } else {
+            node.spawn_fingerprint.clone()
+        };
         let now = db::now_rfc3339();
-        let (version, event_type) = if let Some(contract) = &contract {
+        let (version, event_type) = if let Some(contract_json) = &new_contract_json {
             let version: u64 = tx.query_row(
-                "UPDATE nodes SET contract_json = ?1, contract_version = contract_version + 1,
-                                  updated_at = ?2 WHERE id = ?3 RETURNING contract_version",
-                params![json!(contract).to_string(), now, node.id],
+                "UPDATE nodes SET contract_json = ?1, spawn_fingerprint = ?2, contract_version = contract_version + 1,
+                                  updated_at = ?3 WHERE id = ?4 RETURNING contract_version",
+                params![contract_json, fingerprint, now, node.id],
                 |row| row.get(0),
             )?;
             (version, "contract_amended")
         } else {
             tx.execute(
-                "UPDATE nodes SET updated_at = ?1 WHERE id = ?2",
-                params![now, node.id],
+                "UPDATE nodes SET spawn_fingerprint = ?1, updated_at = ?2 WHERE id = ?3",
+                params![fingerprint, now, node.id],
             )?;
             (node.contract_version, "deps_amended")
         };
@@ -461,10 +499,11 @@ pub fn cmd_amend(
             &event,
             &now,
         )?;
-        Ok(output(
+        let mut result = output(
             "amend",
-            json!({"node_id": node.id, "status": node.status, "contract_version": version,
-            "event_seq": event_seq}),
-        ))
+            json!({"node_id": node.id, "status": node.status, "contract_version": version, "event_seq": event_seq}),
+        );
+        result.warnings = warnings;
+        Ok(result)
     })
 }

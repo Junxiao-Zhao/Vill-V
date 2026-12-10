@@ -12,6 +12,7 @@ impl Cli {
         c.arg("--state")
             .arg(self.0.path())
             .args(args)
+            .env_remove("VLV_NOTIFY")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         c

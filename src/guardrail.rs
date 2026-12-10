@@ -130,10 +130,16 @@ pub fn authorize_write(
                 json!({"node_id": actor_id, "expected_attempt": expected, "current_attempt": actor.attempt}),
             ));
         }
-        None if !is_root || action == ResumeSelf => {
+        None if action == ResumeSelf => {
             return Err(VlvError::usage(
-                format!("{command} as {actor_id} requires --attempt; use the attempt from vlv show, vlv next or your latest claim"),
-                json!({"node_id": actor_id, "argument": "--attempt", "current_attempt": actor.attempt}),
+                format!("{command} as {actor_id} requires --attempt; use the expected attempt from the dispatch brief or vlv next"),
+                json!({"node_id": actor_id, "argument": "--attempt"}),
+            ));
+        }
+        None if !is_root => {
+            return Err(VlvError::usage(
+                format!("{command} as {actor_id} requires --attempt returned by your own successful vlv resume; do not copy it from vlv show or vlv next"),
+                json!({"node_id": actor_id, "argument": "--attempt"}),
             ));
         }
         _ => {}

@@ -23,6 +23,7 @@ impl Cli {
         cmd.arg("--state")
             .arg(self.dir.path())
             .args(args)
+            .env_remove("VLV_NOTIFY")
             .env_remove("VLV_STATE")
             .env_remove("VLV_LAUNCHER")
             .env("VLV_ACTOR", "ignored")
@@ -49,7 +50,7 @@ impl Cli {
         let code = out.status.code().unwrap();
         if code == 0 {
             assert_eq!(value["ok"], true);
-            assert_eq!(value["warnings"], json!([]));
+            assert!(value["warnings"].is_array());
         } else {
             assert_eq!(value["ok"], false);
             assert_eq!(value["error"]["exit_code"], code);
@@ -63,6 +64,7 @@ impl Cli {
     fn ok(&self, args: &[&str]) -> Value {
         let (code, v) = self.run(args, None);
         assert_eq!(code, 0, "{args:?}: {v}");
+        assert_eq!(v["warnings"], json!([]));
         v["data"].clone()
     }
     fn err(&self, args: &[&str], exit: i32, code: &str) -> Value {
@@ -899,7 +901,8 @@ fn brief_honors_vlv_launcher_and_root_fail_and_cancelled_ask_diagnostics() {
             .arg(c.dir.path())
             .args(["spawn", &r, "--as", &r, "--goal", goal])
             .env_remove("VLV_STATE")
-            .env_remove("VLV_LAUNCHER");
+            .env_remove("VLV_LAUNCHER")
+            .env_remove("VLV_NOTIFY");
         if let Some(value) = launcher {
             cmd.env("VLV_LAUNCHER", value);
         }
@@ -969,4 +972,253 @@ fn brief_honors_vlv_launcher_and_root_fail_and_cancelled_ask_diagnostics() {
         .unwrap();
     assert_eq!(ask["status"], "cancelled");
     assert!(ask["answered_at"].is_null());
+}
+
+#[test]
+fn hardening_amend_fences_fingerprints_and_unknown_fields() {
+    let c = Cli::new();
+    let root = c.init();
+    let dep = c.spawn(&root, &root, &[]);
+    let file = c.dir.path().join("contract.json");
+    std::fs::write(
+        &file,
+        r#"{"goal":"precise","inputs":[924.034438411129235]}"#,
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let spawn = [
+        "spawn",
+        &root,
+        "--as",
+        &root,
+        "--contract",
+        path,
+        "--key",
+        "precise",
+    ];
+    let id = c.ok(&spawn)["node_id"].as_str().unwrap().to_owned();
+    assert_eq!(c.ok(&spawn)["node_id"], id);
+    c.ok(&[
+        "amend",
+        &id,
+        "--as",
+        &root,
+        "--add-after",
+        &dep,
+        "--expected-contract-version",
+        "1",
+    ]);
+    let replay = [
+        "spawn",
+        &root,
+        "--as",
+        &root,
+        "--contract",
+        path,
+        "--key",
+        "precise",
+        "--after",
+        &dep,
+    ];
+    assert_eq!(c.ok(&replay)["node_id"], id);
+    c.err(&spawn, 5, "CONFLICT");
+    std::fs::write(&file, r#"{"goal":"changed"}"#).unwrap();
+    c.ok(&[
+        "amend",
+        &id,
+        "--as",
+        &root,
+        "--contract",
+        path,
+        "--expected-contract-version",
+        "1",
+    ]);
+    assert_eq!(c.ok(&replay)["node_id"], id);
+    let old_file = c.dir.path().join("old.json");
+    std::fs::write(
+        &old_file,
+        r#"{"goal":"precise","inputs":[924.034438411129235]}"#,
+    )
+    .unwrap();
+    c.err(
+        &[
+            "spawn",
+            &root,
+            "--as",
+            &root,
+            "--contract",
+            old_file.to_str().unwrap(),
+            "--key",
+            "precise",
+            "--after",
+            &dep,
+        ],
+        5,
+        "CONFLICT",
+    );
+    let e = c.err(
+        &[
+            "amend",
+            &id,
+            "--as",
+            &root,
+            "--drop-after",
+            &dep,
+            "--expected-contract-version",
+            "1",
+        ],
+        5,
+        "CONFLICT",
+    );
+    assert_eq!(e["details"]["current_contract_version"], 2);
+    let (code, result) = c.run(
+        &["amend", &id, "--as", &root, "--drop-after", "absent"],
+        None,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(result["warnings"][0]["code"], "DEPENDENCY_NOT_FOUND");
+    for body in [
+        r#"{"goal":"x","budgets":{}}"#,
+        r#"{"goal":"x","budget":{"max_chidren":1}}"#,
+    ] {
+        std::fs::write(&file, body).unwrap();
+        c.err(
+            &["spawn", &root, "--as", &root, "--contract", path],
+            2,
+            "USAGE_ERROR",
+        );
+    }
+    std::fs::write(&file, r#"{"status":"failed","summary":"x","output":[]}"#).unwrap();
+    c.err(
+        &["report", &root, "--as", &root, "--file", path],
+        2,
+        "USAGE_ERROR",
+    );
+}
+
+#[test]
+fn hardening_reuse_fence_guidance_and_ordered_tree() {
+    let c = Cli::new();
+    let root = c.init();
+    let spawn = [
+        "spawn", &root, "--as", &root, "--goal", "keyed", "--key", "k",
+    ];
+    let id = c.ok(&spawn)["node_id"].as_str().unwrap().to_owned();
+    let missing = c.err(&["resume", &id, "--as", &id], 2, "USAGE_ERROR");
+    assert!(missing["message"]
+        .as_str()
+        .unwrap()
+        .contains("dispatch brief"));
+    assert!(missing["details"].get("current_attempt").is_none());
+    c.resume(&id, "0");
+    let (_, reused) = c.run(&spawn, None);
+    assert_eq!(reused["data"]["brief"], Value::Null);
+    assert_eq!(
+        reused["warnings"][0]["code"],
+        "IDEMPOTENT_REUSE_NON_PENDING"
+    );
+    let missing = c.err(
+        &["ask", &id, "--as", &id, "--question", "x"],
+        2,
+        "USAGE_ERROR",
+    );
+    assert!(missing["message"].as_str().unwrap().contains("do not copy"));
+    assert!(missing["details"].get("current_attempt").is_none());
+    let missing = c.err(
+        &[
+            "report",
+            &id,
+            "--as",
+            &id,
+            "--attempt",
+            "1",
+            "--status",
+            "done",
+            "--summary",
+            "ok",
+        ],
+        2,
+        "USAGE_ERROR",
+    );
+    assert!(missing["details"].get("current_contract_version").is_none());
+    c.ok(&[
+        "report",
+        &id,
+        "--as",
+        &id,
+        "--attempt",
+        "1",
+        "--contract-version",
+        "1",
+        "--status",
+        "done",
+        "--summary",
+        "ok",
+    ]);
+    let (_, reused) = c.run(&spawn, None);
+    assert_eq!(
+        reused["warnings"][0]["code"],
+        "IDEMPOTENT_REUSE_NON_PENDING"
+    );
+    for _ in 0..9 {
+        c.spawn(&root, &root, &[]);
+    }
+    let tree = c.ok(&["tree"]);
+    let children = tree["tree"][0]["children"].as_array().unwrap();
+    assert_eq!(children[0]["id"], "n2");
+    assert_eq!(children[8]["id"], "n10");
+    let out = Command::new(env!("CARGO_BIN_EXE_vlv"))
+        .args(["--state", c.dir.path().to_str().unwrap(), "note"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"]["code"],
+        "USAGE_ERROR"
+    );
+}
+
+#[test]
+fn hardening_failed_child_contributes_cycle_and_resume_history() {
+    let c = Cli::new();
+    let root = c.init();
+    let p = c.spawn(&root, &root, &[]);
+    c.resume(&p, "0");
+    let child = c.spawn(&p, &p, &["--attempt", "1"]);
+    c.resume(&child, "0");
+    c.ok(&["fail", &child, "--as", &root, "--reason", "broken"]);
+    let x = c.spawn(&root, &root, &[]);
+    c.ok(&[
+        "amend",
+        &child,
+        "--as",
+        &p,
+        "--attempt",
+        "1",
+        "--add-after",
+        &x,
+    ]);
+    c.err(
+        &["amend", &x, "--as", &root, "--add-after", &p],
+        3,
+        "DEPENDENCY_CYCLE",
+    );
+    c.ok(&[
+        "amend",
+        &child,
+        "--as",
+        &p,
+        "--attempt",
+        "1",
+        "--drop-after",
+        &x,
+    ]);
+    c.ok(&["retry", &child, "--as", &p, "--attempt", "1"]);
+    let resumed = c.ok(&["resume", &child, "--as", &child, "--attempt", "2"]);
+    assert!(resumed["recent_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["data"]["reason"] == "broken"));
 }

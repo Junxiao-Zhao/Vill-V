@@ -12,6 +12,7 @@ impl Cli {
             .arg("--state")
             .arg(self.0.path())
             .args(args)
+            .env_remove("VLV_NOTIFY")
             .output()
             .unwrap();
         parse(out)
@@ -716,4 +717,254 @@ fn timed_out_notify_kills_background_descendant() {
         !status.success(),
         "background process {pid} survived timeout"
     );
+}
+
+#[test]
+fn hardening_own_ask_blocks_attention_through_ancestors() {
+    for state in ["pending", "done", "failed"] {
+        let c = Cli::new();
+        let root = c.root(&[]);
+        let a = c.spawn(&root, &[]);
+        c.claim(&a, "0");
+        let b = c.spawn(&a, &["--attempt", "1"]);
+        c.claim(&b, "0");
+        let child = c.spawn(&b, &["--attempt", "1"]);
+        if state != "pending" {
+            c.claim(&child, "0");
+            c.ok(&[
+                "report",
+                &child,
+                "--as",
+                &child,
+                "--attempt",
+                "1",
+                "--status",
+                state,
+                "--summary",
+                "result",
+                "--contract-version",
+                "1",
+            ]);
+        }
+        let ask = c.ask(&b, "1");
+        assert_eq!(
+            entry(&c.next(&root), "active", &a)["needs_attention"],
+            false,
+            "{state}"
+        );
+        assert_eq!(
+            entry(&c.next(&a), "active", &b)["needs_attention"],
+            false,
+            "{state}"
+        );
+        c.answer(&root, &ask);
+        assert_eq!(entry(&c.next(&root), "active", &a)["needs_attention"], true);
+        assert_eq!(entry(&c.next(&a), "active", &b)["just_unblocked"], true);
+    }
+}
+
+#[test]
+fn hardening_note_list_active_run_scope() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let child = c.spawn(&root, &[]);
+    c.ok(&[
+        "note",
+        "add",
+        &child,
+        "--as",
+        &root,
+        "--scope",
+        "subtree",
+        "--content",
+        "private",
+    ]);
+    c.ok(&["note", "add", &root, "--as", &root, "--content", "public"]);
+    let list = c.ok(&["note", "list"]);
+    assert_eq!(list["data"]["total_matching"], 1);
+    assert_eq!(list["data"]["notes"][0]["content"], "public");
+    error(
+        &c.run(&["note", "list", "--scope", "subtree"]),
+        2,
+        "USAGE_ERROR",
+    );
+    let second = c.root(&["--new-run"]);
+    error(&c.run(&["note", "list"]), 3, "AMBIGUOUS_ACTIVE_RUN");
+    c.ok(&["cancel", &root, "--as", &root]);
+    assert_eq!(c.ok(&["note", "list"])["data"]["notes"], json!([]));
+    c.ok(&["cancel", &second, "--as", &second]);
+    let empty = c.ok(&["note", "list"]);
+    assert_eq!(empty["data"]["total_matching"], 0);
+    assert_eq!(empty["data"]["notes"], json!([]));
+    assert_eq!(
+        c.ok(&["next", "--explain"])["data"]["explain"]["blockers"],
+        json!([])
+    );
+}
+
+#[test]
+fn hardening_cross_subtree_explain_includes_gating_parent_without_siblings() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let container = c.spawn(&root, &[]);
+    c.claim(&container, "0");
+    let b = c.spawn(&root, &[]);
+    c.claim(&b, "0");
+    let x = c.spawn(&b, &["--attempt", "1"]);
+    let sibling = c.spawn(&b, &["--attempt", "1"]);
+    let child = c.spawn(&container, &["--attempt", "1", "--after", &x]);
+    let ask = c.ask(&b, "1");
+    let data = c.ok(&["next", &container, "--explain"]);
+    let blockers = data["data"]["explain"]["blockers"].as_array().unwrap();
+    let find = |id: &str| blockers.iter().find(|entry| entry["node_id"] == id);
+    assert_eq!(find(&child).unwrap()["in_subtree"], true);
+    assert_eq!(find(&x).unwrap()["in_subtree"], false);
+    assert_eq!(find(&b).unwrap()["open_ask_ids"], json!([ask]));
+    assert!(find(&sibling).is_none());
+    let pending = c.spawn(&root, &[]);
+    assert_eq!(
+        c.ok(&["next", &pending, "--explain"])["data"]["explain"]["blockers"],
+        json!([])
+    );
+}
+
+#[test]
+fn hardening_notify_environment_and_override() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let run = |args: &[&str], notify: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vlv"));
+        command
+            .arg("--state")
+            .arg(c.0.path())
+            .args(args)
+            .env_remove("VLV_NOTIFY");
+        if let Some(value) = notify {
+            command.env("VLV_NOTIFY", value);
+        }
+        parse(command.output().unwrap())
+    };
+    let ask = ["ask", &root, "--as", &root, "--question", "q"];
+    let (_, ok) = run(&ask, Some("exit 0"));
+    assert_eq!(
+        (
+            ok["data"]["notify_triggered"].clone(),
+            ok["data"]["notify_succeeded"].clone()
+        ),
+        (json!(true), json!(true))
+    );
+    let (_, failed) = run(&ask, Some("exit 1"));
+    assert_eq!(failed["data"]["notify_succeeded"], false);
+    assert_eq!(failed["warnings"][0]["code"], "NOTIFY_HOOK_FAILED");
+    let (_, none) = run(&ask, None);
+    assert_eq!(
+        (
+            none["data"]["notify_triggered"].clone(),
+            none["data"]["notify_succeeded"].clone()
+        ),
+        (json!(false), json!(false))
+    );
+    let other = c.root(&["--new-run", "--notify", "exit 0"]);
+    let (_, override_result) = run(
+        &["ask", &other, "--as", &other, "--question", "q"],
+        Some("exit 1"),
+    );
+    assert_eq!(override_result["data"]["notify_succeeded"], true);
+}
+
+#[test]
+fn hardening_explain_follows_external_chains_and_active_parent_gates() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let container = c.spawn(&root, &[]);
+    c.claim(&container, "0");
+    let b = c.spawn(&root, &[]);
+    c.claim(&b, "0");
+    let x = c.spawn(&b, &["--attempt", "1"]);
+    c.claim(&x, "0");
+    let y = c.spawn(&x, &["--attempt", "1"]);
+    let sibling = c.spawn(&b, &["--attempt", "1"]);
+    let child = c.spawn(&container, &["--attempt", "1", "--after", &x]);
+    let ask_b = c.ask(&b, "1");
+    let ask_x = c.ask(&x, "1");
+    c.answer(&root, &ask_x);
+    error(
+        &c.run(&["resume", &x, "--as", &x, "--attempt", "1"]),
+        3,
+        "NOT_READY",
+    );
+    let data = c.ok(&["next", &container, "--explain"]);
+    let blockers = data["data"]["explain"]["blockers"].as_array().unwrap();
+    let find = |id: &str| blockers.iter().find(|entry| entry["node_id"] == id);
+    assert_eq!(find(&child).unwrap()["in_subtree"], true);
+    assert_eq!(find(&x).unwrap()["in_subtree"], false);
+    assert_eq!(find(&y).unwrap()["status"], "pending");
+    assert_eq!(find(&b).unwrap()["open_ask_ids"], json!([ask_b]));
+    assert!(find(&sibling).is_none());
+}
+
+#[test]
+fn hardening_explain_follows_external_failed_and_asked_dependencies() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let container = c.spawn(&root, &[]);
+    c.claim(&container, "0");
+    let y = c.spawn(&root, &[]);
+    c.claim(&y, "0");
+    let ask = c.ask(&y, "1");
+    let x = c.spawn(&root, &["--after", &y]);
+    c.spawn(&container, &["--attempt", "1", "--after", &x]);
+    let data = c.ok(&["next", &container, "--explain"]);
+    let blockers = data["data"]["explain"]["blockers"].as_array().unwrap();
+    assert_eq!(
+        blockers.iter().find(|e| e["node_id"] == y).unwrap()["open_ask_ids"],
+        json!([ask])
+    );
+    assert_eq!(
+        blockers.iter().find(|e| e["node_id"] == x).unwrap()["status"],
+        "pending"
+    );
+    c.answer(&root, &ask);
+    c.ok(&["fail", &y, "--as", &root]);
+    let data = c.ok(&["next", &container, "--explain"]);
+    assert_eq!(
+        data["data"]["explain"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["node_id"] == y)
+            .unwrap()["status"],
+        "failed"
+    );
+}
+
+#[test]
+fn hardening_explain_active_leaf_blocked_by_parent_ask() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let container = c.spawn(&root, &[]);
+    c.claim(&container, "0");
+    let b = c.spawn(&root, &[]);
+    c.claim(&b, "0");
+    let x = c.spawn(&b, &["--attempt", "1"]);
+    c.claim(&x, "0");
+    let sibling = c.spawn(&b, &["--attempt", "1"]);
+    c.spawn(&container, &["--attempt", "1", "--after", &x]);
+    let parent_ask = c.ask(&b, "1");
+    let leaf_ask = c.ask(&x, "1");
+    c.answer(&root, &leaf_ask);
+    error(
+        &c.run(&["resume", &x, "--as", &x, "--attempt", "1"]),
+        3,
+        "NOT_READY",
+    );
+    let result = c.ok(&["next", &container, "--explain"]);
+    let blockers = result["data"]["explain"]["blockers"].as_array().unwrap();
+    assert!(blockers
+        .iter()
+        .any(|e| e["node_id"] == x && e["in_subtree"] == false));
+    assert!(blockers
+        .iter()
+        .any(|e| e["node_id"] == b && e["open_ask_ids"] == json!([parent_ask])));
+    assert!(!blockers.iter().any(|e| e["node_id"] == sibling));
 }

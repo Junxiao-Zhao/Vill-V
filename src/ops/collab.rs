@@ -65,14 +65,24 @@ pub fn cmd_ask(
         Ok((result, run, ask_id))
     })?;
 
-    if let Some(cmd) = &run.notify_cmd {
-        if let Err(err) = notify(cmd, state_dir, &ask_id, &run.id, &args) {
-            result.warnings.push(warning(
+    let command = run.notify_cmd.or_else(|| {
+        std::env::var("VLV_NOTIFY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    });
+    let mut succeeded = false;
+    if let Some(cmd) = &command {
+        match notify(cmd, state_dir, &ask_id, &run.id, &args) {
+            Ok(()) => succeeded = true,
+            Err(err) => result.warnings.push(warning(
                 "NOTIFY_HOOK_FAILED",
                 format!("ask {ask_id} is open; notification hook failed: {err}"),
-            ));
+            )),
         }
     }
+    result.data["notify_triggered"] = json!(command.is_some());
+    result.data["notify_succeeded"] = json!(succeeded);
     Ok(result)
 }
 
@@ -337,6 +347,12 @@ pub fn cmd_note_add(
 }
 
 pub fn cmd_note_list(state_dir: &Path, args: NoteListArgs) -> Result<CommandOutput, VlvError> {
+    if args.scope == Some(NoteScope::Subtree) && args.node.is_none() {
+        return Err(VlvError::usage(
+            "--scope subtree requires --node <node_id>",
+            json!({"argument": "--node"}),
+        ));
+    }
     let mut conn = db::open_db_readonly(state_dir)?;
     let tx = conn.transaction()?;
     let node = args
@@ -360,15 +376,37 @@ pub fn cmd_note_list(state_dir: &Path, args: NoteListArgs) -> Result<CommandOutp
             args.limit,
         )?
     } else {
-        db::list_notes(
-            &tx,
-            None,
-            run,
-            args.scope,
-            topic,
-            args.include_superseded,
-            args.limit,
-        )?
+        let run_id = if let Some(id) = run {
+            Some(id.to_owned())
+        } else {
+            let roots = db::list_run_roots(&tx, false, None)?;
+            match roots.as_slice() {
+                [] => None,
+                [root] => Some(root.run_id.clone()),
+                _ => {
+                    return Err(VlvError::rule_rejected(
+                        "AMBIGUOUS_ACTIVE_RUN",
+                        format!("{} runs are active; use --run to select one", roots.len()),
+                        json!({"candidate_roots": roots}),
+                    ))
+                }
+            }
+        };
+        match run_id {
+            Some(id) => db::list_notes(
+                &tx,
+                None,
+                &id,
+                args.scope,
+                topic,
+                args.include_superseded,
+                args.limit,
+            )?,
+            None => db::NotesPage {
+                notes: Vec::new(),
+                omitted: 0,
+            },
+        }
     };
     tx.commit()?;
     Ok(output(

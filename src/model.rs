@@ -57,6 +57,7 @@ impl From<ReportStatus> for NodeStatus {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, Args)]
+#[serde(deny_unknown_fields)]
 pub struct BudgetSpec {
     #[arg(long)]
     pub max_depth: Option<u32>,
@@ -67,6 +68,7 @@ pub struct BudgetSpec {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Contract {
     #[serde(deserialize_with = "deserialize_nonblank")]
     pub goal: String,
@@ -89,6 +91,7 @@ fn deserialize_nonblank<'de, D: Deserializer<'de>>(deserializer: D) -> Result<St
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReportPayload {
     pub status: ReportStatus,
     #[serde(deserialize_with = "deserialize_nonblank")]
@@ -164,9 +167,11 @@ pub struct NoteRecord {
     pub superseded: bool,
 }
 
-pub fn canonical_spawn_fingerprint(after_sorted: &[String], contract: &Contract) -> String {
-    // serde_json's default object map sorts keys, including keys inside inputs.
-    json!({"after": after_sorted, "contract": contract}).to_string()
+pub fn canonical_spawn_fingerprint(after_sorted: &[String], contract_json: &str) -> String {
+    format!(
+        "{{\"after\":{},\"contract\":{contract_json}}}",
+        json!(after_sorted)
+    )
 }
 
 #[derive(Args)]
@@ -290,6 +295,8 @@ pub struct CancelArgs {
 #[derive(Args)]
 pub struct AmendArgs {
     pub node: String,
+    #[arg(long)]
+    pub expected_contract_version: Option<u64>,
     #[arg(long, value_name = "FILE|-")]
     pub contract: Option<PathBuf>,
     #[arg(long, value_name = "NODE_ID")]

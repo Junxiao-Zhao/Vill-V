@@ -114,13 +114,25 @@ pub fn cmd_init(state_dir: &Path, args: InitArgs) -> Result<CommandOutput, VlvEr
 }
 
 fn spawn_output(state_dir: &Path, node: &NodeRecord, reused: bool) -> CommandOutput {
-    output(
+    let omit_brief = reused && node.status != NodeStatus::Pending;
+    let mut result = output(
         "spawn",
         json!({
             "node_id": node.id, "node": node, "idempotent_reused": reused,
-            "brief": format_brief(&node.id, &node.run_id, state_dir, node.attempt),
+            "brief": if omit_brief { None } else { Some(format_brief(&node.id, &node.run_id, state_dir, node.attempt)) },
         }),
-    )
+    );
+    if omit_brief {
+        result.warnings.push(warning(
+            "IDEMPOTENT_REUSE_NON_PENDING",
+            format!(
+                "reused node {} is already {}; brief omitted",
+                node.id,
+                node.status.as_str()
+            ),
+        ));
+    }
+    result
 }
 
 pub fn cmd_spawn(
@@ -149,7 +161,8 @@ pub fn cmd_spawn(
     };
     args.after.sort();
     args.after.dedup();
-    let fingerprint = canonical_spawn_fingerprint(&args.after, &contract);
+    let contract_json = json!(contract).to_string();
+    let fingerprint = canonical_spawn_fingerprint(&args.after, &contract_json);
     let mut conn = db::open_db_existing(state_dir)?;
     db::with_write_tx(&mut conn, |tx| {
         let parent = db::get_node(tx, &args.parent)?;
@@ -169,7 +182,7 @@ pub fn cmd_spawn(
                     return Ok(spawn_output(state_dir, &node, true));
                 }
                 return Err(VlvError::conflict(
-                    format!("key {key:?} already identifies child {}; use the original contract and dependencies or choose a new key", node.id),
+                    format!("key {key:?} already identifies child {}; use its current contract and dependencies or choose a new key", node.id),
                     json!({"key": key, "existing_node_id": node.id}),
                 ));
             }
@@ -228,12 +241,14 @@ pub fn cmd_spawn(
             "INSERT INTO nodes(id, run_id, parent_id, depth, status, contract_json, idempotency_key,
                                spawn_fingerprint, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?8)",
-            params![id, run.id, parent.id, depth, json!(contract).to_string(), args.key, fingerprint, now],
+            params![id, run.id, parent.id, depth, contract_json, args.key, fingerprint, now],
         )?;
         for dep in &args.after {
             tx.execute("INSERT INTO node_deps VALUES (?1, ?2)", params![id, dep])?;
         }
-        db::check_mixed_cycle(tx, &run.id, &id)?;
+        if !args.after.is_empty() {
+            db::check_mixed_cycle(tx, &run.id, &id)?;
+        }
         db::append_event(
             tx,
             &run.id,
@@ -323,7 +338,7 @@ pub fn cmd_resume(
                 "attempt": attempt, "contract_version": node.contract_version, "retry_count": node.retry_count,
                 "contract": node.contract, "last_report": node.last_report, "last_report_attempt": node.last_report_attempt,
                 "answered_asks": db::own_asks(tx, &node.id, true)?, "notes": notes.notes, "omitted_notes": notes.omitted,
-                "direct_children": db::direct_children(tx, &node.id)?,
+                "direct_children": db::direct_children(tx, &node.id)?, "recent_events": db::recent_events(tx, &node.id, 5)?,
             }),
         );
         if node.status == NodeStatus::Active && !(entry.just_unblocked || entry.needs_attention) {

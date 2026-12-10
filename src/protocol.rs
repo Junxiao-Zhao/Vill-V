@@ -66,12 +66,30 @@ fn launcher_command() -> String {
     format_launcher(raw.as_deref(), cfg!(windows))
 }
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_drive(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/')
+        {
+            return rest;
+        }
+    }
+    path
+}
+
 pub fn format_brief(node_id: &str, run_id: &str, state_dir: &Path, current_attempt: u64) -> String {
     let launcher = launcher_command();
-    let state = shell_quote_path(state_dir);
+    let state_path = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    #[cfg(windows)]
+    let state_path = PathBuf::from(strip_windows_verbatim_drive(&state_path.to_string_lossy()));
+    let state = shell_quote_path(&state_path);
     let actor = format!("--state {state} --as {node_id}");
     format!(
-        "You are node {node_id} in run {run_id}. Claim with:\n\
+        "Load skill villv.\nYou are node {node_id} in run {run_id}. Claim with:\n\
          {launcher} resume {node_id} --attempt {current_attempt} {actor}\n\
          Use the attempt and contract_version returned by resume. Report success with:\n\
          {launcher} report {node_id} --status done --summary \"...\" --attempt <attempt> --contract-version <contract_version> {actor}\n\
@@ -116,6 +134,20 @@ pub fn render_error(command: &str, error: &VlvError, human: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brief_has_skill_and_canonical_state_and_strips_windows_drive_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("..").join(dir.path().file_name().unwrap());
+        let brief = format_brief("n1", "run1", &path, 0);
+        assert!(brief.starts_with("Load skill villv.\n"));
+        assert!(!brief.contains("/../") && !brief.contains(r"\..\"));
+        assert_eq!(strip_windows_verbatim_drive(r"\\?\C:\state"), r"C:\state");
+        assert_eq!(
+            strip_windows_verbatim_drive(r"\\?\UNC\server\share"),
+            r"\\?\UNC\server\share"
+        );
+    }
 
     #[test]
     fn launcher_quoting_handles_posix_and_windows_powershell() {

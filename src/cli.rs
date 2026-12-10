@@ -108,6 +108,10 @@ impl Command {
     }
 }
 
+fn should_render_interactive_help(args: &[OsString], is_tty: bool) -> bool {
+    args.len() == 1 && is_tty
+}
+
 pub fn run_from<I, T>(args: I) -> i32
 where
     I: IntoIterator<Item = T>,
@@ -117,25 +121,14 @@ where
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(error) => {
-            use ErrorKind::{
-                DisplayHelp, DisplayHelpOnMissingArgumentOrSubcommand, DisplayVersion,
-                MissingSubcommand,
-            };
+            use ErrorKind::{DisplayHelp, DisplayVersion};
             if matches!(error.kind(), DisplayHelp | DisplayVersion) {
                 print!("{error}");
                 return 0;
             }
-            if std::io::stdout().is_terminal() {
-                if error.kind() == DisplayHelpOnMissingArgumentOrSubcommand {
-                    print!("{error}");
-                    return 2;
-                }
-                if error.kind() == MissingSubcommand
-                    && !args.iter().skip(1).any(|arg| arg == "note")
-                {
-                    print!("{}", Cli::command().render_help());
-                    return 2;
-                }
+            if should_render_interactive_help(&args, std::io::stdout().is_terminal()) {
+                print!("{}", Cli::command().render_help());
+                return 2;
             }
             let human = args
                 .iter()
@@ -183,8 +176,27 @@ where
 
 fn print_error(command: &str, error: &VlvError, human: bool) -> i32 {
     println!("{}", render_error(command, error, human));
-    if !human {
-        eprintln!("vlv {command}: {error}");
-    }
     error.exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_help_only_for_bare_command() {
+        let bare = vec![OsString::from("vlv")];
+        assert!(should_render_interactive_help(&bare, true));
+        assert!(!should_render_interactive_help(&bare, false));
+        for args in [
+            &["vlv", "--state", "dir"][..],
+            &["vlv", "--state", "dir", "note"],
+            &["vlv", "spawn"],
+        ] {
+            assert!(!should_render_interactive_help(
+                &args.iter().map(OsString::from).collect::<Vec<_>>(),
+                true
+            ));
+        }
+    }
 }

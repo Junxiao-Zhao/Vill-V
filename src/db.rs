@@ -188,8 +188,110 @@ pub fn open_db_existing(state_dir: &Path) -> Result<Connection, VlvError> {
     Ok(conn)
 }
 
+fn sqlite_immutable_uri_from_str(path: &str, windows: bool) -> Option<String> {
+    let (path, prefix) = if windows {
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\").or_else(|| {
+            if path.starts_with(r"\\?\") {
+                None
+            } else {
+                path.strip_prefix(r"\\")
+            }
+        }) {
+            (unc.replace('\\', "/"), "file:////")
+        } else {
+            let drive = path.strip_prefix(r"\\?\").unwrap_or(path);
+            let bytes = drive.as_bytes();
+            if bytes.len() < 3
+                || !bytes[0].is_ascii_alphabetic()
+                || bytes[1] != b':'
+                || !matches!(bytes[2], b'\\' | b'/')
+            {
+                return None;
+            }
+            (drive.replace('\\', "/"), "file:///")
+        }
+    } else {
+        if !path.starts_with('/') {
+            return None;
+        }
+        (path.trim_start_matches('/').to_owned(), "file:///")
+    };
+    let encoded = path
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23");
+    Some(format!("{prefix}{encoded}?immutable=1"))
+}
+
+fn wal_is_absent_or_empty(path: &Path) -> bool {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    match std::fs::metadata(wal) {
+        Ok(meta) => meta.is_file() && meta.len() == 0,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 pub fn open_db_readonly(state_dir: &Path) -> Result<Connection, VlvError> {
-    open_v2(state_dir, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    open_db_readonly_with(state_dir, |path| {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        let version = user_version(&conn)?;
+        Ok((conn, version))
+    })
+}
+
+fn open_db_readonly_with(
+    state_dir: &Path,
+    open: impl FnOnce(&Path) -> rusqlite::Result<(Connection, i32)>,
+) -> Result<Connection, VlvError> {
+    let path = state_dir.join(DB_FILENAME);
+    if !path.try_exists()? {
+        return Err(VlvError::not_found(
+            format!(
+                "state database {} does not exist; choose an existing --state or run vlv init",
+                path.display()
+            ),
+            json!({"path": path}),
+        ));
+    }
+    match open(&path) {
+        Ok((conn, version)) => {
+            require_v2(version)?;
+            Ok(conn)
+        }
+        Err(err) => {
+            if matches!(&err, rusqlite::Error::SqliteFailure(e, _) if e.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
+            {
+                return Err(err.into());
+            }
+            if !matches!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen)
+            ) {
+                return Err(err.into());
+            }
+            let Ok(canonical) = std::fs::canonicalize(&path) else {
+                return Err(err.into());
+            };
+            if !wal_is_absent_or_empty(&canonical) {
+                return Err(err.into());
+            }
+            let Some(uri) = canonical
+                .to_str()
+                .and_then(|path| sqlite_immutable_uri_from_str(path, cfg!(windows)))
+            else {
+                return Err(err.into());
+            };
+            let conn = Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+            require_v2(user_version(&conn)?)?;
+            Ok(conn)
+        }
+    }
 }
 
 pub fn now_epoch_ms() -> i64 {
@@ -270,6 +372,14 @@ pub fn append_event(
         ],
         |row| row.get(0),
     )?)
+}
+
+pub(crate) fn recent_events(
+    conn: &Connection,
+    node_id: &str,
+    limit: usize,
+) -> Result<Vec<Value>, VlvError> {
+    query(conn, "SELECT json_object('seq', seq, 'run_id', run_id, 'node_id', node_id, 'event_type', event_type, 'actor_node_id', actor_node_id, 'data', json(data_json), 'created_at', created_at) AS entry FROM events WHERE node_id = ?1 ORDER BY seq DESC LIMIT ?2", params![node_id, limit], |row| json_column(row, "entry"))
 }
 
 pub fn next_id(tx: &Transaction<'_>, prefix: &str) -> Result<String, VlvError> {
@@ -578,7 +688,7 @@ pub(crate) fn applicable_notes_for_node(
     list_notes(
         conn,
         Some(&node.id),
-        Some(&node.run_id),
+        &node.run_id,
         scope,
         topic,
         include_superseded,
@@ -589,7 +699,7 @@ pub(crate) fn applicable_notes_for_node(
 pub(crate) fn list_notes(
     conn: &Connection,
     node_id: Option<&str>,
-    run_id: Option<&str>,
+    run_id: &str,
     scope: Option<NoteScope>,
     topic: Option<&str>,
     include_superseded: bool,
@@ -599,8 +709,8 @@ pub(crate) fn list_notes(
         "{ANCESTORS_CTE}, candidates AS (
             SELECT n.*, n.rowid AS position, {NOTE_SUPERSEDED_SQL} AS superseded
             FROM notes n
-            WHERE (?2 IS NULL OR n.run_id = ?2)
-              AND (?1 IS NULL OR n.scope = 'run' OR (n.scope = 'subtree' AND n.node_id IN (SELECT id FROM ancestors)))
+            WHERE n.run_id = ?2
+              AND (n.scope = 'run' OR (?1 IS NOT NULL AND n.scope = 'subtree' AND n.node_id IN (SELECT id FROM ancestors)))
               AND (?3 IS NULL OR n.scope = ?3) AND (?4 IS NULL OR n.topic = ?4)
          )
          SELECT * FROM candidates WHERE (?5 OR NOT superseded) ORDER BY position DESC"
@@ -712,7 +822,7 @@ edges(from_id, from_phase, to_id, to_phase) AS (
     UNION
     SELECT p.id, 'done', c.id, 'done'
     FROM nodes c JOIN nodes p ON p.id = c.parent_id AND p.run_id = c.run_id
-    WHERE c.run_id = ?1 AND (c.status IN ('pending','active') OR c.id = ?2)
+    WHERE c.run_id = ?1 AND c.status NOT IN ('done','cancelled')
 )";
 
 pub(crate) fn check_mixed_cycle(
@@ -811,7 +921,7 @@ fn shortest_cycle<'a>(
 
 pub(crate) struct ScheduleNode {
     pub id: String,
-    parent_id: Option<String>,
+    pub parent_id: Option<String>,
     pub goal: String,
     pub status: NodeStatus,
     pub attempt: u64,
@@ -904,14 +1014,15 @@ pub(crate) fn evaluate_subtree_schedule(
         node.has_non_terminal_descendants = descendants
             .clone()
             .any(|child| !child.status.is_terminal() || child.has_non_terminal_descendants);
-        node.needs_attention = descendants.clone().any(|child| {
-            child.ready_to_start()
-                || child.status == NodeStatus::Failed
-                || child.broken_dep()
-                || (child.status == NodeStatus::Active
-                    && (child.just_unblocked || child.needs_attention))
-        }) || (!node.children.is_empty()
-            && descendants.clone().all(|child| child.status.is_terminal()));
+        node.needs_attention = node.own_blockers_empty()
+            && (descendants.clone().any(|child| {
+                child.ready_to_start()
+                    || child.status == NodeStatus::Failed
+                    || child.broken_dep()
+                    || (child.status == NodeStatus::Active
+                        && (child.just_unblocked || child.needs_attention))
+            }) || (!node.children.is_empty()
+                && descendants.clone().all(|child| child.status.is_terminal())));
         if node.id != root_id {
             let parent_id = node
                 .parent_id
@@ -952,6 +1063,135 @@ pub(crate) fn cancel_open_asks(conn: &Connection, open_ask_ids: &[String]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immutable_open_guards_wal_rollback_and_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open_db_for_init(dir.path()).unwrap());
+        let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        for code in [
+            rusqlite::ffi::SQLITE_READONLY,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+        ] {
+            assert!(open_db_readonly_with(dir.path(), |_| Err(failure(code))).is_ok());
+            let wal = dir.path().join("villv.db-wal");
+            std::fs::write(&wal, b"").unwrap();
+            assert!(open_db_readonly_with(dir.path(), |_| Err(failure(code))).is_ok());
+            std::fs::write(&wal, b"data").unwrap();
+            assert!(open_db_readonly_with(dir.path(), |_| Err(failure(code))).is_err());
+            std::fs::remove_file(wal).unwrap();
+        }
+        assert!(open_db_readonly_with(dir.path(), |_| Err(failure(
+            rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+        )))
+        .is_err());
+        let conn = Connection::open(dir.path().join(DB_FILENAME)).unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        drop(conn);
+        assert!(open_db_readonly_with(dir.path(), |_| Err(failure(
+            rusqlite::ffi::SQLITE_READONLY
+        )))
+        .is_err());
+    }
+
+    #[test]
+    fn immutable_uri_handles_special_and_windows_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let special = dir.path().join(if cfg!(windows) { "a%#" } else { "a%?#" });
+        std::fs::create_dir(&special).unwrap();
+        drop(open_db_for_init(&special).unwrap());
+        let path = special.join(DB_FILENAME);
+        let uri = sqlite_immutable_uri_from_str(path.to_str().unwrap(), cfg!(windows)).unwrap();
+        let conn = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 2);
+        assert_eq!(
+            sqlite_immutable_uri_from_str("/tmp/a%?#", false).unwrap(),
+            "file:///tmp/a%25%3F%23?immutable=1"
+        );
+        assert_eq!(
+            sqlite_immutable_uri_from_str(r"\\server\share\a?#", true).unwrap(),
+            "file:////server/share/a%3F%23?immutable=1"
+        );
+        assert_eq!(
+            sqlite_immutable_uri_from_str(r"\\?\UNC\server\share\a", true).unwrap(),
+            "file:////server/share/a?immutable=1"
+        );
+        assert_eq!(
+            sqlite_immutable_uri_from_str(r"\\?\C:\data\a", true).unwrap(),
+            "file:///C:/data/a?immutable=1"
+        );
+        assert!(sqlite_immutable_uri_from_str("relative", false).is_none());
+        let err = Connection::open_with_flags(
+            "file:////server/share/missing?immutable=1",
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap_err();
+        assert!(!err.to_string().contains("invalid uri authority"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn immutable_open_follows_symlink_target_and_reads_readonly_directory() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        drop(open_db_for_init(&target).unwrap());
+        symlink(target.join(DB_FILENAME), link.join(DB_FILENAME)).unwrap();
+        let wal = target.join("villv.db-wal");
+        let fail = |code| {
+            move |_: &Path| {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(code),
+                    None,
+                ))
+            }
+        };
+        for code in [
+            rusqlite::ffi::SQLITE_READONLY,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+        ] {
+            std::fs::write(&wal, b"data").unwrap();
+            assert!(open_db_readonly_with(&link, fail(code)).is_err());
+            std::fs::write(&wal, b"").unwrap();
+            assert!(open_db_readonly_with(&link, fail(code)).is_ok());
+            std::fs::remove_file(&wal).unwrap();
+            assert!(open_db_readonly_with(&link, fail(code)).is_ok());
+        }
+        std::fs::set_permissions(
+            target.join(DB_FILENAME),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut conn = open_db_readonly(&target).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM runs", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(tx);
+        drop(conn);
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&wal, b"data").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let normal =
+            Connection::open_with_flags(target.join(DB_FILENAME), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|conn| user_version(&conn));
+        if normal.is_err() {
+            assert!(open_db_readonly(&target).is_err());
+        }
+        assert!(open_db_readonly_with(&target, fail(rusqlite::ffi::SQLITE_READONLY)).is_err());
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     use tempfile::tempdir;
 
     #[test]
