@@ -74,7 +74,7 @@ explore_container (active, target: up to k winners)
    - Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule: for a dedicated container (or `root` concluding the run), verify `can_report_done: true` in `vlv next "$CONTAINER"` and submit `vlv report "$CONTAINER"` (`status: "done"` with selected winner IDs and outputs); for an inline coordinator, keep the parent `active` and hand the selected winners to the enclosing workflow.
 4. **Mandatory Zero-Selection Negative-Result Path**:
    If **`0`** hypotheses qualify after branches settle, **do NOT lower the threshold or force-select a weak branch**. Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule:
-   - **Dedicated container**: Ensure no `pending | active` descendants remain (`ACTIVE_DESCENDANTS`, exit `3`, otherwise; cancel any permanently `failed` branches you will not retry **before yielding or opening an ask** if you do not need them uncancelled as raw failure rows, keeping `last_report` evidence intact) and submit `vlv report "$CONTAINER" --file negative_report.json --attempt "$CONTAINER_ATTEMPT" --as "$CONTAINER"` with **`status: "failed"`** (keeping downstream `--after "$CONTAINER"` nodes locked):
+   - **Dedicated container**: Ensure no `pending | active` descendants remain (`ACTIVE_DESCENDANTS`, exit `3`, otherwise; stop live host units and confirm exit before `vlv cancel` per [`../adapters.md`](../adapters.md) Flow D) and submit `vlv report "$CONTAINER" --file negative_report.json --attempt "$CONTAINER_ATTEMPT" --as "$CONTAINER"` with **`status: "failed"`** (keeping downstream `--after "$CONTAINER"` nodes locked):
      ```json
      {
        "status": "failed",
