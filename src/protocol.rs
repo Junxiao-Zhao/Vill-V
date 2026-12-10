@@ -46,17 +46,32 @@ fn shell_quote_path(path: &Path) -> String {
     }
 }
 
+fn launcher_command() -> String {
+    match std::env::var("VLV_LAUNCHER") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                "vlv".into()
+            } else {
+                shell_quote_path(Path::new(trimmed))
+            }
+        }
+        Err(_) => "vlv".into(),
+    }
+}
+
 pub fn format_brief(node_id: &str, run_id: &str, state_dir: &Path, current_attempt: u64) -> String {
+    let launcher = launcher_command();
     let state = shell_quote_path(state_dir);
     let actor = format!("--state {state} --as {node_id}");
     format!(
         "You are node {node_id} in run {run_id}. Claim with:\n\
-         vlv resume {node_id} --attempt {current_attempt} {actor}\n\
+         {launcher} resume {node_id} --attempt {current_attempt} {actor}\n\
          Use the attempt and contract_version returned by resume. Report success with:\n\
-         vlv report {node_id} --status done --summary \"...\" --attempt <attempt> --contract-version <contract_version> {actor}\n\
+         {launcher} report {node_id} --status done --summary \"...\" --attempt <attempt> --contract-version <contract_version> {actor}\n\
          Report failure with:\n\
-         vlv report {node_id} --status failed --summary \"...\" --attempt <attempt> {actor}\n\
-         After calling vlv ask or while waiting on child callbacks, keep the node active and end your turn. Reserve a failed report for task failure."
+         {launcher} report {node_id} --status failed --summary \"...\" --attempt <attempt> {actor}\n\
+         After calling {launcher} ask or while waiting on child callbacks, keep the node active and end your turn. Reserve a failed report for task failure."
     )
 }
 

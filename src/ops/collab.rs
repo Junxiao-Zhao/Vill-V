@@ -122,7 +122,7 @@ fn notify(cmd: &str, state: &Path, ask_id: &str, run_id: &str, args: &AskArgs) -
 fn terminate_notify(child: &mut Child) -> io::Result<()> {
     let pid = child.id();
     #[cfg(unix)]
-    let group_kill = Command::new("/bin/kill")
+    let group_kill = Command::new("kill")
         .args(["-9", "--", &format!("-{pid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

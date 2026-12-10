@@ -70,6 +70,15 @@ pub fn authorize_write(
 
     let is_root = actor_id == target_run.root_node_id;
     let self_target = actor_id == target_id;
+    if action == FailNode && target_id == target_run.root_node_id {
+        return Err(VlvError::rule_rejected(
+            "GUARDRAIL_VIOLATION",
+            format!(
+                "cannot fail root {target_id}; root has no strict ancestor — use vlv report {target_id} --status failed --as {target_id} or vlv cancel {target_id} --as {target_id}"
+            ),
+            json!({"actor_id": actor_id, "target_id": target_id, "root_node_id": target_run.root_node_id, "reason": "root_cannot_be_failed"}),
+        ));
+    }
     let required_actor = match action {
         SpawnChild | ResumeSelf | ReportDoneSelf | ReportFailedSelf | AskSelf if !self_target => {
             Some("the target node itself")

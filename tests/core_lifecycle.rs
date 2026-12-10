@@ -24,6 +24,7 @@ impl Cli {
             .arg(self.dir.path())
             .args(args)
             .env_remove("VLV_STATE")
+            .env_remove("VLV_LAUNCHER")
             .env("VLV_ACTOR", "ignored")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -885,4 +886,87 @@ fn retry_requires_active_ancestors_and_tree_hides_cancelled_roots() {
         c.ok(&["tree", "--all"])["runs"].as_array().unwrap().len(),
         1
     );
+}
+
+#[test]
+fn brief_honors_vlv_launcher_and_root_fail_and_cancelled_ask_diagnostics() {
+    let c = Cli::new();
+    let r = c.init();
+
+    let spawn_with_launcher = |launcher: Option<&str>, goal: &str| -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vlv"));
+        cmd.arg("--state")
+            .arg(c.dir.path())
+            .args(["spawn", &r, "--as", &r, "--goal", goal])
+            .env_remove("VLV_STATE")
+            .env_remove("VLV_LAUNCHER");
+        if let Some(value) = launcher {
+            cmd.env("VLV_LAUNCHER", value);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let unset = spawn_with_launcher(None, "unset")["data"]["brief"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(unset.contains("vlv resume "));
+    assert!(unset.contains("vlv report "));
+    assert!(unset.contains("vlv ask"));
+
+    let blank = spawn_with_launcher(Some("   "), "blank")["data"]["brief"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(blank.contains("vlv resume "));
+
+    let plain = spawn_with_launcher(Some("/opt/villv/bin/vlv"), "plain")["data"]["brief"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(plain.contains("/opt/villv/bin/vlv resume "));
+    assert!(plain.contains("/opt/villv/bin/vlv report "));
+    assert!(plain.contains("/opt/villv/bin/vlv ask"));
+
+    let spaced = spawn_with_launcher(Some("/tmp/my skill/bin/vlv"), "spaced")["data"]["brief"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(spaced.contains("'/tmp/my skill/bin/vlv' resume "));
+    assert!(spaced.contains("'/tmp/my skill/bin/vlv' report "));
+    assert!(spaced.contains("'/tmp/my skill/bin/vlv' ask"));
+
+    // CR1-02: failing root gives actionable report/cancel guidance.
+    let err = c.err(&["fail", &r, "--as", &r], 3, "GUARDRAIL_VIOLATION");
+    assert_eq!(err["details"]["reason"], "root_cannot_be_failed");
+    assert!(err["message"].as_str().unwrap().contains("--status failed"));
+
+    // CR1-03: cancelled asks keep answered_at = null.
+    let child = c.spawn(&r, &r, &[]);
+    c.resume(&child, "0");
+    let ask_id = c.ok(&[
+        "ask",
+        &child,
+        "--as",
+        &child,
+        "--attempt",
+        "1",
+        "--question",
+        "cancel me?",
+    ])["ask_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.ok(&["cancel", &child, "--as", &r]);
+    let show = c.ok(&["show", &child]);
+    let ask = show["asks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == ask_id)
+        .unwrap();
+    assert_eq!(ask["status"], "cancelled");
+    assert!(ask["answered_at"].is_null());
 }

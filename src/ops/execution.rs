@@ -113,7 +113,7 @@ pub fn cmd_report(
                     ));
                 }
                 let asks = db::own_open_asks(tx, &node.id)?;
-                db::cancel_open_asks(tx, &asks, &now)?;
+                db::cancel_open_asks(tx, &asks)?;
                 asks
             }
         };
@@ -202,7 +202,7 @@ pub fn cmd_fail(
             (Vec::new(), db::own_open_asks(tx, &node.id)?, Vec::new())
         };
         db::update_node_status(tx, &node.id, NodeStatus::Failed, &now)?;
-        db::cancel_open_asks(tx, &cancelled_asks, &now)?;
+        db::cancel_open_asks(tx, &cancelled_asks)?;
         let mut data = json!({
             "node_id": node.id, "status": NodeStatus::Failed, "cancelled_descendants": cancelled_descendants,
             "cancelled_asks": cancelled_asks, "affected_dependents": affected_dependents,
@@ -329,7 +329,7 @@ pub fn cmd_cancel(
         let mut cancelled_nodes = vec![node.id.clone()];
         cancelled_nodes.extend(facts.non_terminal_descendants);
         cancel_nodes(tx, &cancelled_nodes, &now)?;
-        db::cancel_open_asks(tx, &facts.open_ask_ids, &now)?;
+        db::cancel_open_asks(tx, &facts.open_ask_ids)?;
         let affected_dependents =
             db::affected_dependents_of_cancelled(tx, &run.id, &cancelled_nodes, &[])?;
         let mut data = json!({

@@ -940,15 +940,11 @@ pub(crate) fn update_node_status(
     Ok(())
 }
 
-pub(crate) fn cancel_open_asks(
-    conn: &Connection,
-    open_ask_ids: &[String],
-    now: &str,
-) -> Result<(), VlvError> {
+pub(crate) fn cancel_open_asks(conn: &Connection, open_ask_ids: &[String]) -> Result<(), VlvError> {
     conn.execute(
-        "UPDATE asks SET status = 'cancelled', answered_at = ?1
-         WHERE id IN (SELECT value FROM json_each(?2))",
-        params![now, json!(open_ask_ids).to_string()],
+        "UPDATE asks SET status = 'cancelled'
+         WHERE id IN (SELECT value FROM json_each(?1))",
+        params![json!(open_ask_ids).to_string()],
     )?;
     Ok(())
 }
