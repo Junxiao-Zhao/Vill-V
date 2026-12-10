@@ -1,0 +1,719 @@
+use serde_json::{json, Value};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+struct Cli(TempDir);
+impl Cli {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+    fn run(&self, args: &[&str]) -> (i32, Value) {
+        let out = Command::new(env!("CARGO_BIN_EXE_vlv"))
+            .arg("--state")
+            .arg(self.0.path())
+            .args(args)
+            .output()
+            .unwrap();
+        parse(out)
+    }
+    fn ok(&self, args: &[&str]) -> Value {
+        let (code, v) = self.run(args);
+        assert_eq!(code, 0, "{v}");
+        v
+    }
+    fn root(&self, extra: &[&str]) -> String {
+        let mut a = vec!["init", "--goal", "root"];
+        a.extend(extra);
+        self.ok(&a)["data"]["root_node_id"].as_str().unwrap().into()
+    }
+    fn spawn(&self, parent: &str, extra: &[&str]) -> String {
+        let mut a = vec!["spawn", parent, "--goal", "child", "--as", parent];
+        a.extend(extra);
+        self.ok(&a)["data"]["node_id"].as_str().unwrap().into()
+    }
+    fn claim(&self, n: &str, attempt: &str) -> Value {
+        self.ok(&["resume", n, "--attempt", attempt, "--as", n])
+    }
+    fn ask(&self, n: &str, attempt: &str) -> String {
+        self.ok(&[
+            "ask",
+            n,
+            "--question",
+            "question",
+            "--attempt",
+            attempt,
+            "--as",
+            n,
+        ])["data"]["ask_id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+    fn answer(&self, root: &str, ask: &str) -> Value {
+        self.ok(&["answer", ask, "--text", "yes", "--as", root])
+    }
+    fn next(&self, n: &str) -> Value {
+        self.ok(&["next", n])["data"].clone()
+    }
+}
+fn parse(out: Output) -> (i32, Value) {
+    let v = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code().unwrap(), v)
+}
+fn error(r: &(i32, Value), exit: i32, code: &str) {
+    assert_eq!(r.0, exit, "{}", r.1);
+    assert_eq!(r.1["error"]["code"], code);
+}
+fn entry<'a>(data: &'a Value, bucket: &str, node: &str) -> &'a Value {
+    data[bucket]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["node_id"] == node)
+        .unwrap_or_else(|| panic!("missing {node} in {data}"))
+}
+
+#[test]
+fn next_propagates_attention_only_for_actionable_descendants() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let a = c.spawn(&root, &[]);
+    c.claim(&a, "0");
+    let b = c.spawn(&a, &["--attempt", "1"]);
+    c.claim(&b, "0");
+    let next = c.next(&a);
+    let e = entry(&next, "active", &b);
+    assert_eq!(
+        (
+            e["just_unblocked"].clone(),
+            e["needs_attention"].clone(),
+            e["resumable"].clone(),
+            e["has_children"].clone()
+        ),
+        (json!(false), json!(false), json!(true), json!(false))
+    );
+    assert_eq!(
+        entry(&c.next(&root), "active", &a)["needs_attention"],
+        false
+    );
+    let child = c.spawn(&b, &["--attempt", "1"]);
+    c.claim(&child, "0");
+    let ask = c.ask(&child, "1");
+    let next = c.next(&b);
+    let e = entry(&next, "active", &child);
+    assert_eq!(
+        (
+            e["own_open_asks"].clone(),
+            e["resumable"].clone(),
+            e["just_unblocked"].clone()
+        ),
+        (json!(1), json!(false), json!(false))
+    );
+    assert_eq!(entry(&c.next(&a), "active", &b)["needs_attention"], false);
+    assert_eq!(
+        entry(&c.next(&root), "active", &a)["needs_attention"],
+        false
+    );
+    let explained = c.ok(&["next", &root, "--explain"]);
+    assert!(explained["data"]["explain"]["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["node_id"] == child && v["open_ask_ids"] == json!([ask])));
+    c.answer(&root, &ask);
+    let next = c.next(&b);
+    let e = entry(&next, "active", &child);
+    assert_eq!(e["just_unblocked"], true);
+    assert_eq!(e["resumable"], true);
+    assert_eq!(entry(&c.next(&a), "active", &b)["needs_attention"], true);
+    assert_eq!(entry(&c.next(&root), "active", &a)["needs_attention"], true);
+    let claim = c.claim(&child, "1");
+    assert!(claim["warnings"].as_array().unwrap().is_empty());
+    assert_eq!(
+        entry(&c.next(&b), "active", &child)["just_unblocked"],
+        false
+    );
+    assert_eq!(entry(&c.next(&a), "active", &b)["needs_attention"], false);
+    assert_eq!(
+        entry(&c.next(&root), "active", &a)["needs_attention"],
+        false
+    );
+    c.ok(&[
+        "report",
+        &child,
+        "--status",
+        "done",
+        "--summary",
+        "ok",
+        "--attempt",
+        "2",
+        "--contract-version",
+        "1",
+        "--as",
+        &child,
+    ]);
+    assert_eq!(entry(&c.next(&a), "active", &b)["needs_attention"], true);
+    assert_eq!(entry(&c.next(&root), "active", &a)["needs_attention"], true);
+}
+
+#[test]
+fn next_handles_independent_asks_and_broken_dependencies() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let one = c.spawn(&root, &[]);
+    let two = c.spawn(&root, &[]);
+    c.claim(&one, "0");
+    c.claim(&two, "0");
+    let ask1 = c.ask(&one, "1");
+    c.ask(&two, "1");
+    c.answer(&root, &ask1);
+    assert_eq!(
+        entry(&c.next(&root), "active", &one)["just_unblocked"],
+        true
+    );
+    let pending = c.spawn(&root, &["--after", &one]);
+    let next = c.next(&root);
+    assert_eq!(
+        entry(&next, "waiting_deps", &pending)["unsatisfied_deps"],
+        json!([one])
+    );
+    assert_eq!(next["can_report_done"], false);
+    c.ok(&["cancel", &one, "--as", &root]);
+    assert_eq!(
+        entry(&c.next(&root), "needs_action", &pending)["reason"],
+        "broken_dep"
+    );
+}
+
+#[test]
+fn next_defaults_to_single_active_root_and_reports_ambiguity() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    assert_eq!(c.ok(&["next"])["data"]["parent_id"], root);
+    let other = c.root(&["--new-run"]);
+    let r = c.run(&["next"]);
+    error(&r, 3, "AMBIGUOUS_ACTIVE_RUN");
+    assert_eq!(
+        r.1["error"]["details"]["candidate_roots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    c.ok(&["cancel", &root, "--as", &root]);
+    let next = c.next(&root);
+    assert_eq!(next["can_report_done"], false);
+    for bucket in ["ready_to_start", "active", "needs_action", "waiting_deps"] {
+        assert_eq!(next[bucket], json!([]));
+    }
+    c.ok(&["cancel", &other, "--as", &other]);
+    assert!(c.ok(&["next"])["data"]["parent_id"].is_null());
+}
+
+#[test]
+fn open_asks_gate_writes_but_allow_self_notes_asks_and_failed_reports() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let n = c.spawn(&root, &[]);
+    c.claim(&n, "0");
+    let child = c.spawn(&n, &["--attempt", "1"]);
+    let ask = c.ask(&n, "1");
+    let cases = vec![
+        vec!["spawn", &n, "--goal", "x"],
+        vec!["amend", &child, "--drop-after", &root],
+        vec!["fail", &child],
+        vec!["retry", &child],
+        vec!["cancel", &child],
+        vec![
+            "report",
+            &n,
+            "--status",
+            "done",
+            "--summary",
+            "x",
+            "--contract-version",
+            "1",
+        ],
+    ];
+    for mut a in cases {
+        a.extend(["--as", &n, "--attempt", "1"]);
+        let r = c.run(&a);
+        error(&r, 3, "NOT_READY");
+        assert_eq!(r.1["error"]["details"]["open_ask_ids"], json!([ask]));
+        assert!(r.1["error"]["message"].as_str().unwrap().len() > 10);
+    }
+    c.ask(&n, "1");
+    c.ok(&[
+        "note",
+        "add",
+        &n,
+        "--content",
+        "x",
+        "--as",
+        &n,
+        "--attempt",
+        "1",
+    ]);
+    c.ok(&["cancel", &child, "--as", &root]);
+    c.ok(&[
+        "report",
+        &n,
+        "--status",
+        "failed",
+        "--summary",
+        "x",
+        "--as",
+        &n,
+        "--attempt",
+        "1",
+    ]);
+    assert!(c.ok(&["show", &n])["data"]["asks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["status"] == "cancelled"));
+    let own = c.ask(&root, "1");
+    for args in [
+        vec!["spawn", &root, "--goal", "x", "--as", &root],
+        vec![
+            "report",
+            &root,
+            "--status",
+            "done",
+            "--summary",
+            "x",
+            "--as",
+            &root,
+        ],
+    ] {
+        let r = c.run(&args);
+        error(&r, 3, "NOT_READY");
+        assert_eq!(r.1["error"]["details"]["open_ask_ids"], json!([own]));
+    }
+    c.answer(&root, &own);
+    assert_eq!(c.ok(&["show", &root])["data"]["node"]["status"], "active");
+}
+
+#[test]
+fn resume_checks_parent_and_reclaim_warnings() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let p = c.spawn(&root, &[]);
+    c.claim(&p, "0");
+    let child = c.spawn(&p, &["--attempt", "1"]);
+    let ask = c.ask(&p, "1");
+    let r = c.run(&["resume", &child, "--attempt", "0", "--as", &child]);
+    error(&r, 3, "NOT_READY");
+    assert_eq!(r.1["error"]["details"]["parent_id"], p);
+    assert_eq!(r.1["error"]["details"]["open_ask_ids"], json!([ask]));
+    c.answer(&root, &ask);
+    c.claim(&child, "0");
+    let r = c.claim(&child, "1");
+    assert_eq!(r["warnings"][0]["code"], "RECLAIMED_ACTIVE_NODE");
+    let ask = c.ask(&child, "2");
+    c.answer(&root, &ask);
+    assert!(c.claim(&p, "1")["warnings"].as_array().unwrap().is_empty());
+    c.ok(&["fail", &p, "--cascade", "--as", &root]);
+    let r = c.run(&["resume", &child, "--attempt", "2", "--as", &child]);
+    error(&r, 3, "INVALID_STATUS");
+    let parent = c.spawn(&root, &[]);
+    c.claim(&parent, "0");
+    let pending = c.spawn(&parent, &["--attempt", "1"]);
+    let db = rusqlite::Connection::open(c.0.path().join("villv.db")).unwrap();
+    db.execute(
+        "UPDATE nodes SET status = 'failed' WHERE id = ?1",
+        [&parent],
+    )
+    .unwrap();
+    let r = c.run(&["resume", &pending, "--attempt", "0", "--as", &pending]);
+    error(&r, 3, "NOT_READY");
+    assert_eq!(r.1["error"]["details"]["parent_id"], parent);
+    assert_eq!(r.1["error"]["details"]["parent_status"], "failed");
+}
+
+#[test]
+fn closed_asks_and_non_root_answers_are_rejected() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let n = c.spawn(&root, &[]);
+    c.claim(&n, "0");
+    let ask = c.ask(&n, "1");
+    error(
+        &c.run(&["answer", &ask, "--text", "x", "--as", &n, "--attempt", "1"]),
+        3,
+        "GUARDRAIL_VIOLATION",
+    );
+    c.answer(&root, &ask);
+    let r = c.run(&["answer", &ask, "--text", "x", "--as", &root]);
+    error(&r, 5, "CONFLICT");
+    assert_eq!(
+        r.1["error"]["details"],
+        json!({"ask_id": ask, "status": "answered"})
+    );
+    let ask = c.ask(&n, "1");
+    c.ok(&["fail", &n, "--as", &root]);
+    let r = c.run(&["answer", &ask, "--text", "x", "--as", &root]);
+    error(&r, 5, "CONFLICT");
+    assert_eq!(r.1["error"]["details"]["status"], "cancelled");
+}
+
+#[test]
+fn failures_reject_active_descendants_and_cancel_own_asks() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let p = c.spawn(&root, &[]);
+    c.claim(&p, "0");
+    let child = c.spawn(&p, &["--attempt", "1"]);
+    let ask = c.ask(&p, "1");
+    for args in [
+        vec![
+            "report",
+            &p,
+            "--status",
+            "failed",
+            "--summary",
+            "x",
+            "--as",
+            &p,
+            "--attempt",
+            "1",
+        ],
+        vec!["fail", &p, "--as", &root],
+    ] {
+        let r = c.run(&args);
+        error(&r, 3, "ACTIVE_DESCENDANTS");
+        assert_eq!(
+            r.1["error"]["details"]["active_descendants"],
+            json!([child])
+        );
+    }
+    c.ok(&["cancel", &child, "--as", &root]);
+    c.ok(&["fail", &p, "--as", &root]);
+    assert_eq!(
+        c.ok(&["show", &p])["data"]["asks"][0]["status"],
+        "cancelled"
+    );
+    let r = c.run(&["answer", &ask, "--text", "x", "--as", &root]);
+    error(&r, 5, "CONFLICT");
+}
+
+#[test]
+fn note_visibility_filters_supersession_and_real_author() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let a = c.spawn(&root, &[]);
+    let b = c.spawn(&root, &[]);
+    c.claim(&a, "0");
+    c.claim(&b, "0");
+    let sub = c.spawn(&a, &["--attempt", "1"]);
+    c.claim(&sub, "0");
+    let old = c.ok(&[
+        "note",
+        "add",
+        &a,
+        "--content",
+        "old",
+        "--topic",
+        "design",
+        "--as",
+        &root,
+    ]);
+    assert_eq!(old["data"]["author_node_id"], root);
+    assert_eq!(old["warnings"][0]["code"], "ROOT_RUN_NOTE_ON_CHILD");
+    let old = old["data"]["note_id"].as_str().unwrap();
+    c.ok(&[
+        "note",
+        "add",
+        &a,
+        "--content",
+        "new",
+        "--topic",
+        "design",
+        "--supersedes",
+        old,
+        "--as",
+        &root,
+    ]);
+    error(
+        &c.run(&[
+            "note",
+            "add",
+            &a,
+            "--content",
+            "again",
+            "--supersedes",
+            old,
+            "--as",
+            &root,
+        ]),
+        5,
+        "CONFLICT",
+    );
+    c.ok(&[
+        "note",
+        "add",
+        &a,
+        "--content",
+        "parent",
+        "--scope",
+        "subtree",
+        "--topic",
+        "design",
+        "--as",
+        &a,
+        "--attempt",
+        "1",
+    ]);
+    c.ok(&[
+        "note",
+        "add",
+        &b,
+        "--content",
+        "sibling",
+        "--scope",
+        "subtree",
+        "--topic",
+        "design",
+        "--as",
+        &b,
+        "--attempt",
+        "1",
+    ]);
+    c.ok(&[
+        "note",
+        "add",
+        &sub,
+        "--content",
+        "other",
+        "--scope",
+        "subtree",
+        "--topic",
+        "other",
+        "--as",
+        &sub,
+        "--attempt",
+        "1",
+    ]);
+    let root2 = c.root(&["--new-run"]);
+    c.ok(&[
+        "note",
+        "add",
+        &root2,
+        "--content",
+        "foreign",
+        "--as",
+        &root2,
+    ]);
+    let list = c.ok(&["note", "list", "--node", &sub]);
+    let contents: Vec<_> = list["data"]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(contents.len(), 3);
+    for expected in ["new", "parent", "other"] {
+        assert!(contents.contains(&expected));
+    }
+    let list = c.ok(&[
+        "note", "list", "--node", &sub, "--scope", "subtree", "--topic", "design",
+    ]);
+    assert_eq!(list["data"]["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"]["notes"][0]["content"], "parent");
+    let list = c.ok(&[
+        "note",
+        "list",
+        "--node",
+        &sub,
+        "--scope",
+        "run",
+        "--topic",
+        "design",
+        "--include-superseded",
+    ]);
+    assert_eq!(list["data"]["notes"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn non_author_cannot_supersede_note() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let n = c.spawn(&root, &[]);
+    c.claim(&n, "0");
+    let note = c.ok(&["note", "add", &n, "--content", "old", "--as", &root])["data"]["note_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let result = c.run(&[
+        "note",
+        "add",
+        &n,
+        "--content",
+        "bad",
+        "--supersedes",
+        &note,
+        "--as",
+        &n,
+        "--attempt",
+        "1",
+    ]);
+    error(&result, 3, "GUARDRAIL_VIOLATION");
+}
+
+#[test]
+fn note_supersession_requires_matching_mount_and_scope_and_allows_terminal_mount() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let n = c.spawn(&root, &[]);
+    let other = c.spawn(&root, &[]);
+    let note = c.ok(&["note", "add", &n, "--content", "old", "--as", &root])["data"]["note_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for args in [
+        vec![
+            "note",
+            "add",
+            &other,
+            "--content",
+            "x",
+            "--supersedes",
+            &note,
+            "--as",
+            &root,
+        ],
+        vec![
+            "note",
+            "add",
+            &n,
+            "--content",
+            "x",
+            "--scope",
+            "subtree",
+            "--supersedes",
+            &note,
+            "--as",
+            &root,
+        ],
+    ] {
+        error(&c.run(&args), 3, "GUARDRAIL_VIOLATION");
+    }
+    c.ok(&["cancel", &n, "--as", &root]);
+    c.ok(&[
+        "note",
+        "add",
+        &n,
+        "--content",
+        "new",
+        "--supersedes",
+        &note,
+        "--as",
+        &root,
+    ]);
+    c.claim(&other, "0");
+    let old = c.ok(&["note", "add", &other, "--content", "old", "--as", &root])["data"]["note_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.ok(&[
+        "report",
+        &other,
+        "--status",
+        "done",
+        "--summary",
+        "ok",
+        "--attempt",
+        "1",
+        "--contract-version",
+        "1",
+        "--as",
+        &other,
+    ]);
+    c.ok(&[
+        "note",
+        "add",
+        &other,
+        "--content",
+        "updated",
+        "--supersedes",
+        &old,
+        "--as",
+        &root,
+    ]);
+}
+
+#[test]
+fn cross_run_writes_are_rejected_with_details() {
+    let c = Cli::new();
+    let r1 = c.root(&[]);
+    let n1 = c.spawn(&r1, &[]);
+    c.claim(&n1, "0");
+    let note = c.ok(&["note", "add", &n1, "--content", "x", "--as", &r1])["data"]["note_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ask = c.ask(&n1, "1");
+    let r2 = c.root(&["--new-run"]);
+    let n2 = c.spawn(&r2, &[]);
+    for args in [
+        vec!["spawn", &r2, "--goal", "x", "--after", &n1, "--as", &r2],
+        vec!["amend", &n2, "--add-after", &n1, "--as", &r2],
+        vec!["answer", &ask, "--text", "x", "--as", &r2],
+        vec!["note", "add", &n1, "--content", "x", "--as", &r2],
+        vec!["fail", &n1, "--as", &r2],
+        vec!["retry", &n1, "--as", &r2],
+        vec!["cancel", &n1, "--as", &r2],
+        vec![
+            "note",
+            "add",
+            &n2,
+            "--content",
+            "x",
+            "--supersedes",
+            &note,
+            "--as",
+            &r2,
+        ],
+    ] {
+        let r = c.run(&args);
+        assert_eq!(r.0, 3, "{}", r.1);
+        assert!(r.1["error"]["details"].is_object(), "{}", r.1);
+    }
+}
+
+#[test]
+fn noisy_notify_does_not_corrupt_json_or_warn() {
+    let c = Cli::new();
+    let root = c.root(&["--notify", "echo noisy; echo noisy >&2"]);
+    let out = c.ok(&["ask", &root, "--question", "x", "--as", &root]);
+    assert_eq!(out["data"]["notify_triggered"], true);
+    assert_eq!(out["warnings"], json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn timed_out_notify_kills_background_descendant() {
+    let c = Cli::new();
+    let pidfile = c.0.path().join("hook.pid");
+    let cmd = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+    let root = c.root(&["--notify", &cmd]);
+    let out = c.ok(&["ask", &root, "--question", "x", "--as", &root]);
+    assert_eq!(out["data"]["notify_triggered"], true);
+    assert_eq!(out["warnings"][0]["code"], "NOTIFY_HOOK_FAILED");
+    let pid = std::fs::read_to_string(pidfile).unwrap();
+    let status = Command::new("kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .unwrap()
+        .status;
+    assert!(
+        !status.success(),
+        "background process {pid} survived timeout"
+    );
+}

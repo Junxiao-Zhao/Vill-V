@@ -251,20 +251,53 @@ pub fn cmd_note_add(
 
         if let Some(id) = &args.supersedes {
             let old = db::get_note(tx, id)?;
-            let details = json!({"note_id": id, "node_id": node.id, "scope": args.scope,
-                "author_node_id": old.author_node_id, "actor_id": actor.id});
-            if old.superseded {
-                return Err(VlvError::conflict(
-                    format!("note {id} has already been superseded; use vlv note list to find the latest note"), details));
-            }
-            if old.run_id != run.id || old.node_id != node.id || old.scope != args.scope {
-                return Err(VlvError::conflict(
-                    format!("note {id} has a different run, mount, or scope; use the same node and scope as the original note"), details));
+            let details = json!({
+                "note_id": id,
+                "node_id": node.id,
+                "note_run_id": old.run_id,
+                "target_run_id": run.id,
+                "note_node_id": old.node_id,
+                "note_scope": old.scope,
+                "scope": args.scope,
+                "author_node_id": old.author_node_id,
+                "actor_id": actor.id,
+            });
+            if old.run_id != run.id {
+                return Err(VlvError::rule_rejected(
+                    "GUARDRAIL_VIOLATION",
+                    format!(
+                        "note {id} belongs to run {}, not {}; cannot supersede a note across runs",
+                        old.run_id, run.id
+                    ),
+                    details,
+                ));
             }
             if !is_root && actor.id != old.author_node_id {
+                return Err(VlvError::rule_rejected(
+                    "GUARDRAIL_VIOLATION",
+                    format!(
+                        "actor {} cannot supersede note {id} by {}; have the original author or root update the note",
+                        actor.id, old.author_node_id
+                    ),
+                    details,
+                ));
+            }
+            if old.node_id != node.id || old.scope != args.scope {
+                return Err(VlvError::rule_rejected(
+                    "GUARDRAIL_VIOLATION",
+                    format!(
+                        "note {id} is mounted on {} with scope {}; supersede it on the same node and scope",
+                        old.node_id,
+                        old.scope.as_str()
+                    ),
+                    details,
+                ));
+            }
+            if old.superseded {
                 return Err(VlvError::conflict(
-                    format!("actor {} cannot supersede note {id} by {}; have the original author or root update the note",
-                        actor.id, old.author_node_id), details));
+                    format!("note {id} has already been superseded; use vlv note list to find the latest note"),
+                    details,
+                ));
             }
         }
 
