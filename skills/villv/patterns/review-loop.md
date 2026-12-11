@@ -134,7 +134,7 @@ Whenever any §6 circuit breaker trips, **default to Parent Adjudication** unles
     ```sh
     vlv --state "$STATE" note add "$SELF" --attempt "$ATTEMPT" \
       --scope subtree --topic "breaker:<review_id>" \
-      --content '{"attempt":1,"breaker":"round_cap","round":3,"ledger_note_id":"note_12","unresolved":["R3-M1"],"rebuttals":[],"options":["prune_and_verify","grant_one_round","close_unsealed"]}' \
+      --content '{"attempt":'"$ATTEMPT"',"breaker":"round_cap","round":3,"ledger_note_id":"note_12","unresolved":["R3-M1"],"rebuttals":[],"options":["prune_and_verify","grant_one_round","close_unsealed"]}' \
       --as "$SELF"
     ```
   - End the turn cleanly so the parent reconciles eligibility and hands control back per [`../adapters.md`](../adapters.md) §2 & Flow C.
