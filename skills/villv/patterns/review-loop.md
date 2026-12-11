@@ -1,6 +1,6 @@
 # Pattern: `review-loop`
 
-Iterative produce/revise <-> fresh read-only independent review loop with a single authoritative note-backed round ledger, 4-slot review briefs, 5-section reviewer output, executor refusal right, and hard circuit breakers.
+Iterative produce/revise <-> fresh read-only independent review loop with a single authoritative note-backed round ledger, 4-slot review briefs, 5-section reviewer output, executor refusal right, hard circuit breakers, and parent adjudication before human escalation.
 
 ## 1. Purpose & When to Use
 
@@ -14,7 +14,7 @@ Use `review-loop` for any high-value plan, specification, design, artifact, or a
 
 | Conceptual Role | `vlv` Node State | Responsibility | Routing Principle |
 | :--- | :--- | :--- | :--- |
-| **Coordinator / Driver** | `active` parent (`root` or dedicated container) | Own the single note-backed `review-ledger:<review_id>`, apply or delegate fixes, enforce refusal right & circuit breakers | Long-lived orchestrator tracking round counts and cumulative revision churn |
+| **Coordinator / Driver** | `active` parent (`root` or dedicated container) | Own the single note-backed `review-ledger:<review_id>`, apply or delegate fixes, enforce refusal right & circuit breakers, and route tripped breakers to parent adjudication (or human escalation when explicit conditions apply) | Long-lived orchestrator tracking round counts and cumulative revision churn |
 | **Producer** | `active` child (or `$PARENT` editing inline) | Produce or revise the target artifact strictly within the approved allowlist | Domain-appropriate author/implementer |
 | **Fresh Independent Reviewer** | Brand-new `active` child every round | Read-only independent audit returning the 5-section output contract | Host harness routes to a strong reasoning model **heterogeneous** from the producer |
 
@@ -118,12 +118,81 @@ Require every reviewer to output these exact sections in order (write `None` whe
       --as "$PARENT"
     ```
 
-## 4. Human Ask Points
+## 4. Parent Adjudication & Human Escalation
 
-- Call `vlv ask "$SELF" [--attempt "$ATTEMPT"] --question "..." --as "$SELF"` immediately (while `status: active`) whenever any hard circuit breaker trips, attaching round counts, the `review-ledger:<review_id>` note ID, unresolved findings, refusal rebuttals, and decision options, then end the turn cleanly.
-- Resume, amend scope, or terminate only after `root` persists `vlv answer <ask_id> ... --as "$ROOT"`:
-  - **When `root` hosts the loop inline**: `root` has no parent and never calls `resume`; once `root` records `vlv answer`, `root` continues directly in its own turn.
-  - **When a non-`root` container hosts the loop**: follow [`../SKILL.md`](../SKILL.md) §6 — once `own_blockers_empty(container)` holds, its parent observes `just_unblocked: true` in `vlv next` and dispatches `vlv resume` with the container's current `attempt`.
+### 1. Governance Roles
+- **Parent Adjudication**: Handled by the enclosing parent container, or directly by `root` when `root` hosts the loop inline (`depth=1`).
+- **Human Escalation**: Persisted via `vlv ask` and answered **exclusively by the human** (recorded by `root` via `vlv answer --text ... --as "$ROOT"`). Neither `root` nor any parent may self-answer a `vlv ask`.
+
+### 2. Default-to-Parent-Adjudication Flow
+Whenever any §6 circuit breaker trips, **default to Parent Adjudication** unless a domain-defined explicit Human Escalation condition (§7) triggers directly.
+
+- **Non-`root` container handoff** (without `vlv ask` or `report --status failed`):
+  - Keep `$SELF` `status = active` (never call `vlv ask` for routine breaker handoffs — avoids false human notification hooks; never call `vlv report --status failed` on handoff — preserves `retry_count` budget).
+  - Record full breaker context in a `subtree`-scoped note on `$SELF` (if a prior `breaker:<review_id>` note exists on `$SELF`, pass `--supersedes "$PREV_BREAKER_NOTE_ID"` so only the active handoff remains un-superseded):
+    ```sh
+    vlv --state "$STATE" note add "$SELF" --attempt "$ATTEMPT" \
+      --scope subtree --topic "breaker:<review_id>" \
+      --content '{"breaker":"round_cap","round":3,"ledger_note_id":"note_12","unresolved":["R3-M1"],"rebuttals":[],"options":["prune_and_verify","grant_one_round","close_unsealed"]}' \
+      --as "$SELF"
+    ```
+  - End the turn cleanly so the parent reconciles eligibility and hands control back per [`../adapters.md`](../adapters.md) §2 & Flow C.
+
+- **Parent Audit & Ruling** (executed by the parent container per [`../adapters.md`](../adapters.md) §2 & Flow C, or directly by `root` when hosting inline):
+  - Inspect the candidate artifact/diff, `review-ledger:<review_id>`, and any unadjudicated `breaker:<review_id>` note (`vlv --state "$STATE" show "$TARGET"` and `vlv --state "$STATE" note list --node "$TARGET" --topic "breaker:<review_id>"` / `--topic "review-ledger:<review_id>"`).
+  - Audit specifically for **Domain Drift** and **Defensive Programming Creep** (redundant guards, speculative fallbacks, duplicate validation, domain leaks into shared layers), while preserving both §3C (`0` Verified in-scope `Blocker`/`High`/`Medium` required to seal) and §5 (every substantive artifact change requires a fresh review round before sealing):
+    - **`seal`**: Permitted ONLY when an already-reviewed artifact revision qualifies under §3C (`0` Verified in-scope `Blocker`/`High`/`Medium` remain without modifying the reviewed artifact — e.g., after confirming out-of-scope rebuttals in the disposition ledger, or rolling back cleanly to an unchanged earlier qualifying reviewed revision).
+    - **`prune_and_verify`**: When domain drift or defensive programming creep is present (and no prior adjudication extra round has been used yet), rule to prune/roll back the bloat, retain valid in-scope fixes, log out-of-scope items to Follow-up / Architecture Escalation, and run the single permitted final review round (`current_round + 1`, subject to the budget rule below) to verify and seal the pruned revision.
+    - **`grant_one_round`**: When findings are valid and converging (e.g., `0` Blockers remain) and no prior adjudication extra round has been used yet, grant **at most `+1` single final review round** (`current_round + 1`, hard cap — never open-ended), ONLY when the effective `max_children` budget across target and ancestors permits spawning the extra reviewer (or after an authorized `vlv amend` on the limiting node's `budget.max_children` within the run/ancestor ceiling).
+    - **`escalate_human`**: Permitted ONLY when an authorized Human Escalation condition below holds (an explicit domain rule from §7, or Parent Adjudication is exhausted and Verified in-scope `Blocker` or `High` findings still remain). State which authorized condition applies so the loop owner opens the `vlv ask`.
+    - **`close_unsealed`**: Apply whenever the candidate cannot seal under §3C/§5 (whether non-escalating blocking items such as Verified in-scope `Medium` remain, or a substantive revision cannot receive a required fresh review under an unraisable budget), no further review round is permitted, and no authorized Human Escalation condition holds. Do **not** bypass §3C/§5 to seal: update `review-ledger:<review_id>` via `--supersedes` with `"status":"unsealed"` (retaining cumulative `dispositions` and `open_blocking`), then close by topology:
+      - **Inline-hosted loop**: keep the enclosing parent `active` and return the unsealed ledger outcome to the enclosing workflow.
+      - **Dedicated review container** (whose contract requires sealing): settle all child nodes (or stop live units and `vlv cancel` non-terminal children per [`../adapters.md`](../adapters.md) Flow D), then call `vlv --state "$STATE" report "$SELF" --status failed --summary "Review loop closed unsealed; see review-ledger:<review_id> (<note_id>)" --attempt "$ATTEMPT" --as "$SELF"`. Because `failed` is recoverable (appearing in `needs_action` and still blocking `can_report_done` and `--after` dependents), the parent consumes the unsealed outcome from `needs_action` and either propagates failure or cancels the container via [`../adapters.md`](../adapters.md) Flow D (rewiring or cancelling `affected_dependents`) before continuing.
+  - **Record the ruling note** (matching `vlv note add`'s `actor == target || actor == root` rule, and binding `"breaker_note_id"` for child handoffs to prevent replay):
+    - When **`root` adjudicates a child container `$TARGET`**:
+      ```sh
+      vlv --state "$STATE" note add "$TARGET" \
+        --scope subtree --topic "ruling:<review_id>" \
+        --content '{"breaker_note_id":"note_15","action":"grant_one_round","rationale":"0 Blockers remain; converging on 1 verified High fix"}' \
+        --as "$ROOT"
+      ```
+      *(When `root` hosts the loop inline where `$TARGET == "$ROOT"`, mount on `"$ROOT"` and replace `"breaker_note_id"` with `"ledger_note_id"` since inline loops emit no handoff breaker note.)*
+    - When a **non-`root` parent `$PARENT` adjudicates child `$TARGET`**: mount `--scope subtree` on `$PARENT` itself (satisfying `actor == target`; `$TARGET` inherits the note via ancestor lookup; `"target_node_id"` + unique `<review_id>` topic prevent sibling collisions):
+      ```sh
+      vlv --state "$STATE" note add "$PARENT" --attempt "$PARENT_ATTEMPT" \
+        --scope subtree --topic "ruling:<review_id>" \
+        --content '{"target_node_id":"n4","breaker_note_id":"note_15","action":"prune_and_verify","rationale":"Roll back speculative guards in shared layer, retain R2-H1 fix, run final verification round"}' \
+        --as "$PARENT"
+      ```
+  - **Executing the ruling**:
+    - **Inline `root` loop (`depth=1`)**: `root` performs the audit directly, writes `ruling:<review_id>` on itself, does NOT call `vlv ask` (unless ruling `escalate_human`), and acts on its ruling in the same turn.
+    - **Non-`root` container**: The parent hands control back per [`../adapters.md`](../adapters.md) §2 & Flow C.
+    - **Single final round cap (`current_round + 1`)**: When executing `grant_one_round` or `prune_and_verify`, the loop owner updates `review-ledger:<review_id>` via `--supersedes` setting `"round_cap"` to **`current_round + 1`** and `"adjudication_used": true` before spawning that single final reviewer. Once that final round completes, apply the exact closure rules: **seal** if `0` Verified in-scope `Blocker`/`High`/`Medium` remain (§3D), **escalate to human** via `vlv ask` if Verified in-scope `Blocker`/`High` remain (or a domain escalation rule holds), or **`close_unsealed`** if the candidate cannot seal and no authorized escalation condition holds — never spawn another round.
+
+### 3. Human Escalation (`vlv ask` / `vlv answer`)
+- Escalate to the human ONLY when one of these two authorized conditions holds:
+  1. A domain-defined **Human Escalation** rule (§7) triggers (e.g., required human approval gate, unplanned cross-boundary expansion, relaxing a hard quality gate, or missing required verification hook); OR
+  2. **Post-adjudication blocker**: Parent Adjudication (pruning/rollback or the single granted final round) is exhausted and Verified in-scope `Blocker` or `High` findings still remain.
+- **Single ask owner**: The **loop owner** (`$SELF`) ALWAYS opens the `vlv ask` on itself while `status: active` (satisfying `actor == target` and ensuring `just_unblocked($SELF)` drives the unblock path). When a parent rules `escalate_human`, the ruling identifies which authorized condition (1 or 2) applies and hands control back to `$SELF` to open the ask:
+  - **Non-`root` loop owner** (mandatory `--attempt "$ATTEMPT"`):
+    ```sh
+    vlv --state "$STATE" ask "$SELF" --attempt "$ATTEMPT" \
+      --question "Post-adjudication blocker on <review_id> (ledger note_18, ruling note_19): <summary & decision options>" \
+      --as "$SELF"
+    ```
+  - **Inline `root` loop owner** (omit `--attempt`):
+    ```sh
+    vlv --state "$STATE" ask "$ROOT" \
+      --question "Post-adjudication blocker on <review_id> (ledger note_18, ruling note_19): <summary & decision options>" \
+      --as "$ROOT"
+    ```
+- Attach round counts, `review-ledger:<review_id>` / `breaker:<review_id>` / `ruling:<review_id>` note IDs, unresolved findings, refusal rebuttals, and concrete options, then end the turn cleanly.
+- `vlv ask` / `vlv answer` are **strictly human-only**: resume, amend scope, or terminate ONLY after the human replies and `root` persists:
+  ```sh
+  vlv --state "$STATE" answer <ask_id> --text "<human decision>" --as "$ROOT"
+  ```
+  - **Inline `root` loop**: `root` has no parent and never calls `resume`; after recording `vlv answer`, `root` continues directly in its own turn.
+  - **Non-`root` container**: follow [`../SKILL.md`](../SKILL.md) §6 — once `own_blockers_empty(container)` holds, its parent observes `just_unblocked: true` in `vlv next` and dispatches `vlv resume` with the container's current `attempt`.
 
 ## 5. Check & Verification Nodes
 
@@ -132,16 +201,16 @@ Require every reviewer to output these exact sections in order (write `None` whe
 
 ## 6. Circuit Breakers
 
-Track these metrics in the `review-ledger:<review_id>` note after every round. Stop immediately and call `vlv ask` (while `active`) when **any** breaker triggers:
+Track these metrics in the `review-ledger:<review_id>` note after every round. Stop immediately when **any** breaker triggers and route to **Parent Adjudication** by default (§4), reserving `vlv ask` strictly for explicit domain Human Escalation rules (§7) or post-adjudication `Blocker`/`High`:
 
 | Breaker | Threshold | Immediate Action |
 | :--- | :--- | :--- |
-| **Round Cap** (ledger + `budget`) | Ledger reaches round cap (e.g., `3/3`) unsealed, or `budget.max_children` / `budget.max_retries` ceiling reached | Stop loop; `vlv ask` with unresolved findings & options |
-| **Domain Drift** (model) | `2` consecutive rounds spawn new edge-case `High` findings in the same domain | Halt loop; escalate as design flaw or split candidate |
-| **Excessive Revision Churn** (model) | Cumulative revision scope or churn expands disproportionately relative to the original submission without converging | Halt loop before further bloat |
-| **Scope Creep / Stalemate** (model) | Fix exits allowlist, injects domain special-cases into shared layers, needs `>= 2` upstream patches, or reviewer blocks on a rebutted out-of-scope item | Refuse expansion; escalate via `vlv ask` |
+| **Round Cap** (ledger + `budget`) | Ledger reaches round cap (e.g., `3/3`) unsealed, or `budget.max_children` / `budget.max_retries` ceiling reached | Halt loop; route to Parent Adjudication (`breaker:<review_id>` while `active`, or inline audit if `root`) to `seal` (if already qualifying), `prune_and_verify` / `grant_one_round` (single final round at `current_round + 1`, if effective budgets permit or after authorized `amend`), `close_unsealed`, or `escalate_human` |
+| **Domain Drift** (model) | `2` consecutive rounds spawn new edge-case `High` findings in the same domain | Halt loop; route to Parent Adjudication to audit for domain drift / design flaw (`prune_and_verify`, split, or `escalate_human` if unresolvable under an authorized escalation condition) |
+| **Excessive Revision Churn** (model) | Cumulative revision scope or churn expands disproportionately relative to the original submission without converging | Halt loop before further bloat; route to Parent Adjudication to audit defensive programming creep and prune/roll back |
+| **Scope Creep / Stalemate** (model) | Fix exits allowlist, injects domain special-cases into shared layers, needs `>= 2` upstream patches, or reviewer blocks on a rebutted out-of-scope item | Refuse expansion; route to Parent Adjudication (or open `vlv ask` directly if a domain-defined Human Escalation rule is triggered) |
 
 ## 7. Domain Hooks & Composability
 
-- **Domain hooks**: Domain-specific workflows may supply binding review policies in Slot 3 and exact artifact baselines in Slot 4 without altering `vlv` semantics.
+- **Domain hooks**: Domain-specific workflows may supply binding review policies in Slot 3, exact artifact baselines in Slot 4, and an explicit **Human Escalation allowlist** (conditions that bypass or follow Parent Adjudication to trigger `vlv ask`) without altering `vlv` semantics.
 - **Composability**: Nests inside [`pipeline.md`](pipeline.md) stages or downstream of [`best-of-n.md`](best-of-n.md) (on `depth=1` hosts, `root` hosts the loop inline using `review-ledger:<review_id>` without calling `report done` on itself).
