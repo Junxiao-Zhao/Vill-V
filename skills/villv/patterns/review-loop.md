@@ -128,6 +128,7 @@ Require every reviewer to output these exact sections in order (write `None` whe
 Whenever any §6 circuit breaker trips, **default to Parent Adjudication** unless a domain-defined explicit Human Escalation condition (§7) triggers directly.
 
 - **Non-`root` container handoff** (without `vlv ask` or `report --status failed`):
+  - **Verify handback availability first**: Confirm a parent handback path is available per [`../adapters.md`](../adapters.md) §2 & Flow C (host-level in-place continuation, or fresh dispatch once eligible under [`../SKILL.md`](../SKILL.md) §6's Parent Re-Dispatch Rule). If no handback path is available (for example, a childless node hitting `budget.max_children` before spawning its first reviewer on a fresh-dispatch-only host), do **not** yield on an unclaimable `breaker:<review_id>` note: apply §4's Human Escalation rules if an authorized escalation condition holds, or otherwise close unsealed (`close_unsealed`).
   - Keep `$SELF` `status = active` (never call `vlv ask` for routine breaker handoffs — avoids false human notification hooks; never call `vlv report --status failed` on handoff — preserves `retry_count` budget).
   - Record full breaker context in a `subtree`-scoped note on `$SELF` (if a prior `breaker:<review_id>` note exists on `$SELF`, pass `--supersedes "$PREV_BREAKER_NOTE_ID"` so only the active handoff remains un-superseded):
     ```sh
@@ -167,7 +168,10 @@ Whenever any §6 circuit breaker trips, **default to Parent Adjudication** unles
   - **Executing the ruling**:
     - **Inline `root` loop (`depth=1`)**: `root` performs the audit directly, writes `ruling:<review_id>` on itself, does NOT call `vlv ask` (unless ruling `escalate_human`), and acts on its ruling in the same turn.
     - **Non-`root` container**: The parent hands control back per [`../adapters.md`](../adapters.md) §2 & Flow C.
-    - **Single final round cap (`current_round + 1`)**: When executing `grant_one_round` or `prune_and_verify`, the loop owner updates `review-ledger:<review_id>` via `--supersedes` setting `"round_cap"` to **`current_round + 1`** and `"adjudication_used": true` before spawning that single final reviewer. Once that final round completes, apply the exact closure rules: **seal** if `0` Verified in-scope `Blocker`/`High`/`Medium` remain (§3D), **escalate to human** via `vlv ask` if Verified in-scope `Blocker`/`High` remain (or a domain escalation rule holds), or **`close_unsealed`** if the candidate cannot seal and no authorized escalation condition holds — never spawn another round.
+    - **Single final round cap (`current_round + 1`)**: When executing `grant_one_round` or `prune_and_verify`, the loop owner updates `review-ledger:<review_id>` via `--supersedes` setting `"round_cap"` to **`current_round + 1`** and `"adjudication_used": true` before spawning that single final reviewer. Once that final round completes, evaluate closure in strict priority order — never spawning another round:
+      1. Apply §4's Human Escalation rules (`vlv ask`) first if an explicit domain escalation rule (§7) or Verified in-scope `Blocker`/`High` finding applies;
+      2. Otherwise **seal** per §3D if `0` Verified in-scope `Blocker`/`High`/`Medium` remain on the reviewed revision;
+      3. Otherwise **`close_unsealed`**.
 
 ### 3. Human Escalation (`vlv ask` / `vlv answer`)
 - Escalate to the human ONLY when one of these two authorized conditions holds:
@@ -186,7 +190,7 @@ Whenever any §6 circuit breaker trips, **default to Parent Adjudication** unles
       --question "Post-adjudication blocker on <review_id> (ledger note_18, ruling note_19): <summary & decision options>" \
       --as "$ROOT"
     ```
-- Attach round counts, `review-ledger:<review_id>` / `breaker:<review_id>` / `ruling:<review_id>` note IDs, unresolved findings, refusal rebuttals, and concrete options, then end the turn cleanly.
+- Attach round counts, the `review-ledger:<review_id>` note ID (plus `breaker:<review_id>` and `ruling:<review_id>` note IDs when present on the active path), unresolved findings, refusal rebuttals, and concrete options, then end the turn cleanly.
 - `vlv ask` / `vlv answer` are **strictly human-only**: resume, amend scope, or terminate ONLY after the human replies and `root` persists:
   ```sh
   vlv --state "$STATE" answer <ask_id> --text "<human decision>" --as "$ROOT"
@@ -205,10 +209,10 @@ Track these metrics in the `review-ledger:<review_id>` note after every round. S
 
 | Breaker | Threshold | Immediate Action |
 | :--- | :--- | :--- |
-| **Round Cap** (ledger + `budget`) | Ledger reaches round cap (e.g., `3/3`) unsealed, or `budget.max_children` / `budget.max_retries` ceiling reached | Halt loop; route to Parent Adjudication (`breaker:<review_id>` while `active`, or inline audit if `root`) to `seal` (if already qualifying), `prune_and_verify` / `grant_one_round` (single final round at `current_round + 1`, if effective budgets permit or after authorized `amend`), `close_unsealed`, or `escalate_human` |
-| **Domain Drift** (model) | `2` consecutive rounds spawn new edge-case `High` findings in the same domain | Halt loop; route to Parent Adjudication to audit for domain drift / design flaw (`prune_and_verify`, split, or `escalate_human` if unresolvable under an authorized escalation condition) |
-| **Excessive Revision Churn** (model) | Cumulative revision scope or churn expands disproportionately relative to the original submission without converging | Halt loop before further bloat; route to Parent Adjudication to audit defensive programming creep and prune/roll back |
-| **Scope Creep / Stalemate** (model) | Fix exits allowlist, injects domain special-cases into shared layers, needs `>= 2` upstream patches, or reviewer blocks on a rebutted out-of-scope item | Refuse expansion; route to Parent Adjudication (or open `vlv ask` directly if a domain-defined Human Escalation rule is triggered) |
+| **Round Cap** (ledger + `budget`) | Ledger reaches round cap (e.g., `3/3`) unsealed, or `budget.max_children` / `budget.max_retries` ceiling reached | Halt loop; route to Parent Adjudication per §4 |
+| **Domain Drift** (model) | `2` consecutive rounds spawn new edge-case `High` findings in the same domain | Halt loop; route to Parent Adjudication per §4 to audit for drift or design flaws |
+| **Excessive Revision Churn** (model) | Cumulative revision scope or churn expands disproportionately relative to the original submission without converging | Halt loop before further bloat; route to Parent Adjudication per §4 to audit defensive creep |
+| **Scope Creep / Stalemate** (model) | Fix exits allowlist, injects domain special-cases into shared layers, needs `>= 2` upstream patches, or reviewer blocks on a rebutted out-of-scope item | Refuse expansion; route to Parent Adjudication per §4 (or direct §4 Human Escalation if an explicit §7 rule triggers) |
 
 ## 7. Domain Hooks & Composability
 
