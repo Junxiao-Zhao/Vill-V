@@ -7,7 +7,7 @@ use super::{budget_exceeded, output, read_json, required_text, validate_dependen
 use crate::{
     db,
     error::VlvError,
-    guardrail::{authorize_write, require_status, WriteAction},
+    guardrail::{authorize_write, require_status, root_open_asks_guidance, WriteAction},
     model::{
         canonical_spawn_fingerprint, AmendArgs, CancelArgs, Contract, FailArgs, NodeRecord,
         NodeStatus, ReportArgs, ReportPayload, ReportStatus, RetryArgs,
@@ -52,7 +52,7 @@ fn check_contract_version(node: &NodeRecord, expected: Option<u64>) -> Result<()
     if let Some(expected) = expected {
         if expected != node.contract_version {
             return Err(VlvError::conflict(
-                format!("contract version mismatch on {}: expected {expected}, current is {}; use vlv show to read the updated contract before reporting done", node.id, node.contract_version),
+                format!("contract version mismatch on {}: expected {expected}, current is {}; use vlv show {} to read the updated contract and re-verify your work against it before reporting done", node.id, node.contract_version, node.id),
                 json!({"node_id": node.id, "expected_contract_version": expected, "current_contract_version": node.contract_version}),
             ));
         }
@@ -86,9 +86,14 @@ pub fn cmd_report(
                 check_contract_version(&node, args.contract_version)?;
                 let facts = db::subtree_completion_facts(tx, &node.id)?;
                 if !facts.open_ask_ids.is_empty() {
+                    let guidance = if actor.id == run.root_node_id {
+                        root_open_asks_guidance(&run.id, &run.root_node_id)
+                    } else {
+                        "wait for root to answer the open asks".into()
+                    };
                     return Err(VlvError::rule_rejected(
                         "NOT_READY",
-                        format!("cannot report done on {}: {} open ask(s) in its subtree ({}); wait for root to answer them", node.id, facts.open_ask_ids.len(), facts.open_ask_ids.join(", ")),
+                        format!("cannot report done on {}: {} open ask(s) in its subtree ({}); {guidance}", node.id, facts.open_ask_ids.len(), facts.open_ask_ids.join(", ")),
                         json!({"node_id": node.id, "open_ask_ids": facts.open_ask_ids}),
                     ));
                 }
@@ -184,7 +189,7 @@ pub fn cmd_fail(
                 "fail",
                 &node.id,
                 &facts.pending_or_active_descendants,
-                "wait for those descendants or pass --cascade to cancel them",
+                &format!("inspect via vlv next {0} --explain or vlv show {0}; --cascade cancels all pending, active, or failed descendants and their open asks. Stop any live units first", node.id),
             ));
         }
 
@@ -268,11 +273,33 @@ pub fn cmd_retry(
                 node.retry_count.into(),
                 max.into(),
                 source,
-                "cancel the node or ask the parent or root to amend the limiting budget",
+                if node.id == run.root_node_id {
+                    "the root has exhausted its retry budget; cancel the root only to discard the run"
+                } else if actor.id == run.root_node_id {
+                    "amend the limiting budget or cancel the node"
+                } else {
+                    "have the limiting node's parent or root amend the budget, or cancel the node"
+                },
             ));
         }
 
-        db::check_mixed_cycle(tx, &run.id, &node.id)?;
+        db::check_mixed_cycle(tx, &run.id, &node.id).map_err(|mut error| {
+            if let VlvError::RuleRejected {
+                code: "DEPENDENCY_CYCLE", message, details: Some(details),
+            } = &mut error
+            {
+                let edges = details["dependency_edges"]
+                    .as_array()
+                    .expect("cycle details include dependency edges");
+                message.push_str("; the direct parent or root can inspect stored edges and drop an edge on a pending or failed node");
+                for edge in edges {
+                    let from = edge["from"].as_str().expect("dependency edge has an owner");
+                    let dep = edge["to"].as_str().expect("dependency edge has a target");
+                    message.push_str(&format!("; vlv show {from} and vlv amend {from} --drop-after {dep}"));
+                }
+            }
+            error
+        })?;
         let now = db::now_rfc3339();
         let (status, claimed_at) = if node.parent_id.is_some() {
             (NodeStatus::Pending, None)
@@ -403,8 +430,8 @@ pub fn cmd_amend(
             if expected != node.contract_version {
                 return Err(VlvError::conflict(
                     format!(
-                        "contract version mismatch on {}: expected {expected}, current is {}",
-                        node.id, node.contract_version
+                        "contract version mismatch on {}: expected {expected}, current is {}; inspect vlv show {} and merge your changes against the current contract",
+                        node.id, node.contract_version, node.id
                     ),
                     json!({"node_id": node.id, "expected_contract_version": expected, "current_contract_version": node.contract_version}),
                 ));
@@ -416,12 +443,12 @@ pub fn cmd_amend(
                 let depth = u64::from(node.depth) + u64::from(requested);
                 if depth > u64::from(max) {
                     return Err(budget_exceeded(&node.id, "max_depth", depth, max.into(), &run.root_node_id,
-                        "set the relative depth so node depth plus max_depth fits within the run ceiling"));
+                        "set the relative depth so node depth plus max_depth fits within the immutable run max_depth ceiling"));
                 }
             } else if node.id == run.root_node_id {
                 return Err(VlvError::rule_rejected(
                     "BUDGET_EXCEEDED",
-                    format!("root {} has a run depth ceiling of {max}; set max_depth to {max} or less in the amended contract", node.id),
+                    format!("root {} has an immutable run max_depth ceiling of {max}; set max_depth to {max} or less in the amended contract", node.id),
                     json!({"node_id": node.id, "limit": "max_depth", "current": null, "max": max,
                            "limit_source_node_id": run.root_node_id}),
                 ));

@@ -8,7 +8,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum WriteAction {
+pub enum WriteAction<'a> {
     SpawnChild,
     ResumeSelf,
     ReportDoneSelf,
@@ -18,11 +18,11 @@ pub enum WriteAction {
     CancelNode,
     AmendNode,
     AskSelf,
-    Answer,
+    Answer(&'a str),
     NoteAdd,
 }
 
-impl WriteAction {
+impl WriteAction<'_> {
     fn command(self) -> &'static str {
         match self {
             Self::SpawnChild => "spawn",
@@ -34,7 +34,7 @@ impl WriteAction {
             Self::CancelNode => "cancel",
             Self::AmendNode => "amend",
             Self::AskSelf => "ask",
-            Self::Answer => "answer",
+            Self::Answer(_) => "answer",
             Self::NoteAdd => "note add",
         }
     }
@@ -46,73 +46,118 @@ pub fn authorize_write(
     attempt_opt: Option<u64>,
     target_run: &RunRecord,
     target_node: Option<&NodeRecord>,
-    action: WriteAction,
+    action: WriteAction<'_>,
 ) -> Result<NodeRecord, VlvError> {
     use NodeStatus::{Active, Failed, Pending};
     use WriteAction::*;
 
     let command = action.command();
-    let target_id = target_node.map_or(target_run.root_node_id.as_str(), |node| node.id.as_str());
+    let root_id = &target_run.root_node_id;
+    let target_id = target_node.map_or(root_id.as_str(), |node| node.id.as_str());
+    let target_is_root = target_id == root_id;
+    let parent_id = target_node.and_then(|node| node.parent_id.as_deref());
     let actor_id = actor_opt.ok_or_else(|| {
+        let mut details = json!({"argument": "--as", "target_id": target_id});
+        let required_id = match action {
+            Answer(ask_id) => {
+                details["root_node_id"] = json!(root_id);
+                details["ask_id"] = json!(ask_id);
+                root_id.as_str()
+            }
+            SpawnChild | ResumeSelf | ReportDoneSelf | ReportFailedSelf | AskSelf => target_id,
+            RetryNode | CancelNode if target_is_root => target_id,
+            _ => "<actor>",
+        };
         VlvError::usage(
-            format!("{command} requires --as <actor>; supply the acting node ID"),
-            json!({"argument": "--as", "target_id": target_id}),
+            format!("{command} requires --as {required_id}; supply the acting node ID"),
+            details,
         )
     })?;
     let actor = get_node(tx, actor_id)?;
+
+    let role = || match action {
+        SpawnChild | ResumeSelf | ReportDoneSelf | ReportFailedSelf | AskSelf => {
+            "the target node itself"
+        }
+        RetryNode | CancelNode if target_is_root => "the root node itself",
+        FailNode | RetryNode | CancelNode => "a strict ancestor of the target node",
+        AmendNode => "the direct parent or the root node",
+        Answer(_) => "the root node",
+        NoteAdd => "the target node itself or the root node",
+    };
+    let role_guidance = || match action {
+        AmendNode => match parent_id {
+            Some(parent_id) => format!("the direct parent {parent_id} or root node {root_id}"),
+            None => format!("the root node {root_id}"),
+        },
+        Answer(_) => format!("the root node {root_id}"),
+        _ => role().to_owned(),
+    };
+    let violation_details = || {
+        let mut details = json!({"actor_id": actor_id, "target_id": target_id, "root_node_id": root_id, "required_actor": role()});
+        match action {
+            AmendNode => details["parent_id"] = json!(parent_id),
+            Answer(ask_id) => details["ask_id"] = json!(ask_id),
+            _ => {}
+        }
+        details
+    };
     if actor.run_id != target_run.id {
+        let mut details = violation_details();
+        details["actor_run_id"] = json!(actor.run_id);
+        details["target_run_id"] = json!(target_run.id);
         return Err(VlvError::rule_rejected(
             "GUARDRAIL_VIOLATION",
-            format!("actor {actor_id} belongs to run {}, target {target_id} belongs to run {}; use an actor from the target run", actor.run_id, target_run.id),
-            json!({"actor_id": actor_id, "target_id": target_id, "actor_run_id": actor.run_id, "target_run_id": target_run.id}),
+            format!("actor {actor_id} belongs to run {}, target {target_id} belongs to run {}; invoke it as {} from the target run", actor.run_id, target_run.id, role_guidance()),
+            details,
         ));
     }
 
-    let is_root = actor_id == target_run.root_node_id;
+    let is_root = actor_id == root_id;
     let self_target = actor_id == target_id;
-    if action == FailNode && target_id == target_run.root_node_id {
-        return Err(VlvError::rule_rejected(
-            "GUARDRAIL_VIOLATION",
-            format!(
-                "cannot fail root {target_id}; root has no strict ancestor — use vlv report {target_id} --status failed --as {target_id} or vlv cancel {target_id} --as {target_id}"
-            ),
-            json!({"actor_id": actor_id, "target_id": target_id, "root_node_id": target_run.root_node_id, "reason": "root_cannot_be_failed"}),
-        ));
-    }
-    let required_actor = match action {
-        SpawnChild | ResumeSelf | ReportDoneSelf | ReportFailedSelf | AskSelf if !self_target => {
-            Some("the target node itself")
-        }
-        RetryNode | CancelNode if target_id == target_run.root_node_id => {
-            (!self_target).then_some("the root node itself")
-        }
-        FailNode | RetryNode | CancelNode if !is_ancestor(tx, actor_id, target_id)? => {
-            Some("a strict ancestor of the target node")
-        }
-        AmendNode
-            if !is_root
-                && target_node.and_then(|node| node.parent_id.as_deref()) != Some(actor_id) =>
-        {
-            Some("the direct parent or the root node")
-        }
-        Answer if !is_root => Some("the root node"),
-        NoteAdd if !(self_target || is_root) => Some("the target node itself or the root node"),
-        _ => None,
+    let allowed_actor = match action {
+        SpawnChild | ResumeSelf | ReportDoneSelf | ReportFailedSelf | AskSelf => self_target,
+        RetryNode | CancelNode if target_is_root => self_target,
+        FailNode if target_is_root || self_target => false,
+        FailNode | RetryNode | CancelNode => is_ancestor(tx, actor_id, target_id)?,
+        AmendNode => is_root || parent_id == Some(actor_id),
+        Answer(_) => is_root,
+        NoteAdd => self_target || is_root,
     };
-    if let Some(required_actor) = required_actor {
+    if !allowed_actor {
+        let mut details = violation_details();
+        let message = if action == FailNode && target_is_root {
+            details["reason"] = json!("root_cannot_be_failed");
+            if self_target {
+                format!("cannot fail root {target_id}; root has no strict ancestor. Use vlv report {target_id} --status failed --summary \"...\" --as {target_id}. Use vlv cancel {target_id} --as {target_id} only to discard the entire run")
+            } else {
+                format!("actor {actor_id} cannot fail root {target_id}; the fail command requires a strict ancestor")
+            }
+        } else if action == FailNode && self_target {
+            format!("fail is for strict ancestors; to fail yourself, run vlv report {target_id} --status failed --summary \"...\" --attempt <attempt> --as {target_id}")
+        } else {
+            format!(
+                "actor {actor_id} cannot {command} for {target_id}; invoke it as {}",
+                role_guidance()
+            )
+        };
         return Err(VlvError::rule_rejected(
             "GUARDRAIL_VIOLATION",
-            format!(
-                "actor {actor_id} cannot {command} for {target_id}; invoke it as {required_actor}"
-            ),
-            json!({"actor_id": actor_id, "target_id": target_id, "root_node_id": target_run.root_node_id}),
+            message,
+            details,
         ));
     }
 
     if action == ResumeSelf && is_root {
+        let guidance = match actor.status {
+            Active => format!("use vlv show {actor_id} to recover context"),
+            Failed => format!("use vlv retry {actor_id} --as {actor_id} to retry or vlv show {actor_id} to inspect it"),
+            NodeStatus::Done | NodeStatus::Cancelled => format!("it is terminal; use vlv show {actor_id} to inspect it"),
+            Pending => unreachable!("a root node cannot be pending"),
+        };
         return Err(VlvError::rule_rejected(
             "INVALID_STATUS",
-            format!("root {actor_id} cannot be resumed; use vlv show to recover context or vlv retry if it failed"),
+            format!("root {actor_id} cannot be resumed; {guidance}"),
             json!({"node_id": actor_id, "current_status": actor.status, "reason": "root_cannot_resume"}),
         ));
     }
@@ -132,7 +177,7 @@ pub fn authorize_write(
         }
         None if action == ResumeSelf => {
             return Err(VlvError::usage(
-                format!("{command} as {actor_id} requires --attempt; use the expected attempt from the dispatch brief or vlv next"),
+                format!("{command} as {actor_id} requires --attempt; use the expected attempt from your dispatch brief. If you lost it, end this turn for parent recovery"),
                 json!({"node_id": actor_id, "argument": "--attempt"}),
             ));
         }
@@ -154,14 +199,27 @@ pub fn authorize_write(
     if check_asks {
         let open_ask_ids = own_open_asks(tx, actor_id)?;
         if !open_ask_ids.is_empty() {
+            let guidance = if is_root {
+                root_open_asks_guidance(&target_run.id, root_id)
+            } else {
+                "wait for the root node to answer or end this turn".into()
+            };
             return Err(VlvError::rule_rejected(
                 "NOT_READY",
-                format!("cannot {command} while node {actor_id} has {} open ask(s) ({}); wait for the root node to answer or end this turn", open_ask_ids.len(), open_ask_ids.join(", ")),
+                format!(
+                    "cannot {command} while node {actor_id} has {} open ask(s) ({}); {guidance}",
+                    open_ask_ids.len(),
+                    open_ask_ids.join(", ")
+                ),
                 json!({"node_id": actor_id, "open_ask_ids": open_ask_ids}),
             ));
         }
     }
     Ok(actor)
+}
+
+pub(crate) fn root_open_asks_guidance(run_id: &str, root_id: &str) -> String {
+    format!("inspect open asks via vlv tree --run {run_id} and record the human's answer with vlv answer <ask_id> --text \"...\" --as {root_id}")
 }
 
 pub(crate) fn require_status(
@@ -170,14 +228,25 @@ pub(crate) fn require_status(
     allowed: &[NodeStatus],
 ) -> Result<(), VlvError> {
     if !allowed.contains(&node.status) {
-        let statuses = allowed
-            .iter()
-            .map(|status| status.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let guidance = if node.status == NodeStatus::Pending && allowed == [NodeStatus::Active] {
+            format!("if you hold a dispatch brief for this attempt, claim it first via vlv resume {0} --attempt <expected> --as {0} (otherwise end this turn for parent recovery)", node.id)
+        } else if node.status.is_terminal() {
+            "the node is terminal and immutable; do not retry".into()
+        } else {
+            let statuses = allowed
+                .iter()
+                .map(|status| status.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("allowed states: {statuses}")
+        };
         return Err(VlvError::rule_rejected(
             "INVALID_STATUS",
-            format!("cannot {command} on node {} while it is {}; choose a node in an allowed state ({statuses})", node.id, node.status.as_str()),
+            format!(
+                "cannot {command} on node {} while it is {}; {guidance}",
+                node.id,
+                node.status.as_str()
+            ),
             json!({"node_id": node.id, "current_status": node.status, "allowed_statuses": allowed}),
         ));
     }

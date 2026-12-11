@@ -170,10 +170,10 @@ fn existing_db_path(state_dir: &Path) -> Result<PathBuf, VlvError> {
     if !path.try_exists()? {
         return Err(VlvError::not_found(
             format!(
-                "state database {} does not exist; choose an existing --state or run vlv init",
+                "state database {} does not exist; verify --state or VLV_STATE first, then run vlv init only to start a new run",
                 path.display()
             ),
-            json!({"path": path}),
+            json!({"path": path.to_string_lossy()}),
         ));
     }
     Ok(path)
@@ -417,8 +417,13 @@ pub(crate) fn query<T>(
 }
 
 fn missing_id(kind: &str, id: &str) -> VlvError {
+    let command = match kind {
+        "note" => "vlv note list",
+        "ask" => "vlv tree or vlv show <node_id>",
+        _ => "vlv tree or vlv show",
+    };
     VlvError::not_found(
-        format!("{kind} {id} does not exist; use vlv tree or vlv show to find the correct ID"),
+        format!("{kind} {id} does not exist; use {command} to find the correct ID"),
         json!({"entity": kind, "id": id}),
     )
 }
@@ -871,19 +876,34 @@ pub(crate) fn check_mixed_cycle(
             .push((to_id, *to_done));
     }
 
-    let mut cycle_nodes = [false, true]
+    let cycle = [false, true]
         .into_iter()
         .filter_map(|done| shortest_cycle(&graph, (target, done)))
         .min_by_key(Vec::len)
         .expect("a cycle detected in SQL must exist in the same edge set");
+    let mut dependency_edges = Vec::new();
+    let mut hierarchy_edges = Vec::new();
+    for pair in cycle.windows(2) {
+        let (from, from_done) = pair[0];
+        let (to, to_done) = pair[1];
+        match (from_done, to_done) {
+            (false, true) => dependency_edges.push(json!({"from": from, "to": to})),
+            (false, false) | (true, true) if from != to => {
+                hierarchy_edges.push(json!({"from": from, "to": to}));
+            }
+            (true, false) if from == to => {}
+            _ => unreachable!("invalid phase edge in the mixed cycle graph"),
+        }
+    }
+    let mut cycle_nodes: Vec<_> = cycle.iter().map(|&(node, _)| node).collect();
     cycle_nodes.dedup();
     Err(VlvError::rule_rejected(
         "DEPENDENCY_CYCLE",
         format!(
-            "task and dependency waits form a cycle ({}); remove a dependency in that cycle",
+            "task and dependency waits form a cycle ({}); dependency edges come from --after or --add-after, and hierarchy edges come from parent-child relationships; remove a dependency in that cycle",
             cycle_nodes.join(" -> ")
         ),
-        json!({"cycle_nodes": cycle_nodes}),
+        json!({"cycle_nodes": cycle_nodes, "dependency_edges": dependency_edges, "hierarchy_edges": hierarchy_edges}),
     ))
 }
 
@@ -892,19 +912,19 @@ type PhaseVertex<'a> = (&'a str, bool);
 fn shortest_cycle<'a>(
     graph: &HashMap<PhaseVertex<'a>, Vec<PhaseVertex<'a>>>,
     start: PhaseVertex<'a>,
-) -> Option<Vec<&'a str>> {
+) -> Option<Vec<PhaseVertex<'a>>> {
     let mut predecessors = HashMap::from([(start, start)]);
     let mut queue = VecDeque::from([start]);
     while let Some(current) = queue.pop_front() {
         for &next in graph.get(&current).into_iter().flatten() {
             if next == start {
-                let mut path = vec![start.0];
+                let mut path = vec![start];
                 let mut vertex = current;
                 while vertex != start {
-                    path.push(vertex.0);
+                    path.push(vertex);
                     vertex = predecessors[&vertex];
                 }
-                path.push(start.0);
+                path.push(start);
                 path.reverse();
                 return Some(path);
             }
@@ -1303,6 +1323,21 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn missing_database_accepts_non_utf8_path_in_diagnostic() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(OsStr::from_bytes(b"missing-\xff"));
+        let error = existing_db_path(&state).unwrap_err();
+        assert_eq!(error.exit_code(), 4);
+        assert_eq!(
+            error.details().unwrap()["path"],
+            state.join(DB_FILENAME).to_string_lossy().as_ref()
+        );
+    }
+
     #[test]
     fn mixed_cycle_preserves_phase_and_chooses_shortest_return() {
         let conn = graph();
@@ -1319,6 +1354,15 @@ mod tests {
         assert_eq!(
             error.details().unwrap()["cycle_nodes"],
             json!(["c", "x", "p", "c"])
+        );
+
+        assert_eq!(
+            error.details().unwrap()["dependency_edges"],
+            json!([{"from": "c", "to": "x"}, {"from": "x", "to": "p"}])
+        );
+        assert_eq!(
+            error.details().unwrap()["hierarchy_edges"],
+            json!([{"from": "p", "to": "c"}])
         );
 
         conn.execute_batch("INSERT INTO node_deps VALUES ('c', 'p')")

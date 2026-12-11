@@ -3,7 +3,10 @@ pub mod execution;
 pub mod lifecycle;
 pub mod views;
 
-use std::{io::Read, path::Path};
+use std::{
+    io::{self, Read},
+    path::Path,
+};
 
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
@@ -16,27 +19,64 @@ use crate::{
     protocol::{CommandOutput, WarningItem},
 };
 
-fn json_input_error(path: &Path, label: &str, error: &dyn std::error::Error) -> VlvError {
+fn json_io_error(path: &Path, label: &str, error: &io::Error) -> VlvError {
+    VlvError::usage(
+        format!("cannot read {label} from {}: {error}; check the file path and permissions, or the input on stdin", path.display()),
+        json!({"path": path.to_string_lossy(), "input": label, "error_kind": "io"}),
+    )
+}
+
+fn json_serde_error(path: &Path, label: &str, error: &serde_json::Error) -> VlvError {
+    let mut details = json!({"path": path.to_string_lossy(), "input": label});
+    let guidance = if error.is_syntax() || error.is_eof() {
+        details["error_kind"] = json!("syntax");
+        "supply valid JSON"
+    } else {
+        details["error_kind"] = json!("schema");
+        let (required, allowed): (&[&str], &[&str]) = match label {
+            "contract" => (
+                &["goal"],
+                &["goal", "scope", "acceptance", "budget", "inputs"],
+            ),
+            "report" => (
+                &["status", "summary"],
+                &[
+                    "status",
+                    "summary",
+                    "outputs",
+                    "score",
+                    "escalations",
+                    "followups",
+                ],
+            ),
+            _ => unreachable!("JSON input labels must identify a contract or report"),
+        };
+        details["required_fields"] = json!(required);
+        details["allowed_fields"] = json!(allowed);
+        "check the required and allowed fields"
+    };
+    if error.line() > 0 {
+        details["line"] = json!(error.line());
+        details["column"] = json!(error.column());
+    }
     VlvError::usage(
         format!(
-            "cannot read {label} from {}: {error}; supply valid JSON with the required fields",
+            "cannot parse {label} from {}: {error}; {guidance}",
             path.display()
         ),
-        json!({"path": path, "input": label}),
+        details,
     )
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T, VlvError> {
     let bytes = if path == Path::new("-") {
         let mut buf = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut buf)
-            .map_err(|err| json_input_error(path, label, &err))?;
-        buf
+        io::stdin().read_to_end(&mut buf).map(|_| buf)
     } else {
-        std::fs::read(path).map_err(|err| json_input_error(path, label, &err))?
-    };
-    serde_json::from_slice(&bytes).map_err(|err| json_input_error(path, label, &err))
+        std::fs::read(path)
+    }
+    .map_err(|err| json_io_error(path, label, &err))?;
+    serde_json::from_slice(&bytes).map_err(|err| json_serde_error(path, label, &err))
 }
 
 fn required_text(text: &str, argument: &str) -> Result<(), VlvError> {
@@ -104,7 +144,7 @@ fn validate_dependency(
         return Err(VlvError::rule_rejected(
             "INVALID_STATUS",
             format!("dependency {id} is cancelled; choose a dependency that can complete"),
-            json!({"node_id": id, "current_status": dep.status, "allowed_statuses": ["pending", "active", "done", "failed"]}),
+            json!({"node_id": id, "depends_on_node_id": id, "current_status": dep.status, "allowed_statuses": ["pending", "active", "done", "failed"]}),
         ));
     }
     Ok(())

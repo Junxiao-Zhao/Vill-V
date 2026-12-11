@@ -5,7 +5,7 @@ use std::{
 };
 
 use clap::{
-    error::{ContextKind, ErrorKind},
+    error::{ContextKind, ContextValue, ErrorKind},
     CommandFactory, Parser, Subcommand,
 };
 use serde_json::json;
@@ -22,17 +22,32 @@ use crate::{
 
 /// Durable task state and orchestration CLI for Vill-V.
 #[derive(Parser)]
-#[command(name = "vlv", version)]
+#[command(
+    name = "vlv",
+    version,
+    after_help = r#"Fresh root: vlv --state <dir> init --goal "<goal>" --max-depth 1
+Dispatched worker: claim via the resume command from your dispatch brief
+Read-only recovery: vlv --state <dir> show <node_id> (or tree to find active runs)
+Run vlv <command> --help for flags and JSON input fields."#
+)]
 struct Cli {
     /// Directory containing the shared state database
-    #[arg(long, env = "VLV_STATE", global = true, value_name = "DIR")]
+    #[arg(
+        long,
+        env = "VLV_STATE",
+        global = true,
+        value_name = "DIR",
+        help_heading = "Global Options"
+    )]
     state: Option<PathBuf>,
-    /// Acting node ID for write commands
-    #[arg(long = "as", global = true, value_name = "NODE_ID")]
+    /// Acting node ID, required for writes except init and ignored by read-only views
+    #[arg(
+        long = "as",
+        global = true,
+        value_name = "NODE_ID",
+        help_heading = "Global Options"
+    )]
     actor: Option<String>,
-    /// Render human-readable text
-    #[arg(long, global = true)]
-    human: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -43,7 +58,7 @@ enum Command {
     Init(InitArgs),
     /// Register a child under an active parent
     Spawn(SpawnArgs),
-    /// Claim a child with its current attempt
+    /// Claim a child with the expected attempt from its dispatch brief
     Resume(ResumeArgs),
     /// Inspect a node's recovery context
     Show(ShowArgs),
@@ -55,7 +70,7 @@ enum Command {
     Report(ReportArgs),
     /// Mark a descendant failed
     Fail(FailArgs),
-    /// Reset a failed node for another attempt
+    /// Reset a failed node and increment its attempt
     Retry(RetryArgs),
     /// Cancel a node and its subtree
     Cancel(CancelArgs),
@@ -74,7 +89,9 @@ enum Command {
 
 #[derive(Subcommand)]
 enum NoteCommand {
+    /// Append a shared note to a node
     Add(NoteAddArgs),
+    /// List visible shared notes
     List(NoteListArgs),
 }
 
@@ -112,12 +129,116 @@ fn should_render_interactive_help(args: &[OsString], is_tty: bool) -> bool {
     args.len() == 1 && is_tty
 }
 
+fn invoked_subcommand(args: &[OsString]) -> String {
+    let root = Cli::command();
+    let mut command = &root;
+    let mut path = Vec::new();
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next().and_then(|arg| arg.to_str()) {
+        match arg {
+            "--state" | "--as" => {
+                if args.next().is_some_and(|value| value == "--") {
+                    break;
+                }
+            }
+            arg if arg.starts_with("--state=") || arg.starts_with("--as=") => {}
+            "--" => break,
+            name => {
+                let Some(subcommand) = command.find_subcommand(name) else {
+                    break;
+                };
+                path.push(subcommand.get_name());
+                command = subcommand;
+            }
+        }
+    }
+    if path.is_empty() {
+        "cli".into()
+    } else {
+        path.join(" ")
+    }
+}
+
+fn clap_usage_error(args: &[OsString], error: &clap::Error) -> (String, VlvError) {
+    let command = invoked_subcommand(args);
+    let invalid_arg = error.get(ContextKind::InvalidArg).map(ToString::to_string);
+    let mut details = json!({"kind": format!("{:?}", error.kind()), "argument": invalid_arg});
+    let help = if command == "cli" {
+        "vlv --help".to_owned()
+    } else {
+        format!("vlv {command} --help")
+    };
+
+    if matches!(
+        error.kind(),
+        ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    ) {
+        let root = Cli::command();
+        let (scope, missing) = if command == "note" {
+            (
+                root.find_subcommand("note")
+                    .expect("note subcommand is defined"),
+                "missing note subcommand",
+            )
+        } else {
+            (&root, "missing subcommand")
+        };
+        details["subcommands"] = json!(scope
+            .get_subcommands()
+            .map(|cmd| cmd.get_name())
+            .filter(|name| *name != "help")
+            .collect::<Vec<_>>());
+        return (
+            command,
+            VlvError::usage(format!("{missing}; run {help}"), details),
+        );
+    }
+
+    match error.get(ContextKind::ValidValue) {
+        Some(ContextValue::Strings(values)) => details["valid_values"] = json!(values),
+        Some(ContextValue::String(value)) => details["valid_values"] = json!([value]),
+        _ => {}
+    }
+    match error.get(ContextKind::PriorArg) {
+        Some(ContextValue::Strings(args)) => details["conflicts_with"] = json!(args),
+        Some(ContextValue::String(arg)) => details["conflicts_with"] = json!(arg),
+        _ => {}
+    }
+
+    let raw = error.to_string();
+    let diagnostic = raw
+        .strip_prefix("error: ")
+        .unwrap_or(&raw)
+        .split("\n\nUsage:")
+        .next()
+        .unwrap()
+        .split("\n\nFor more information,")
+        .next()
+        .unwrap()
+        .trim_end();
+    let alternative = if error.kind() == ErrorKind::MissingRequiredArgument {
+        let missing = invalid_arg.as_deref().unwrap_or_default();
+        match command.as_str() {
+            "init" | "spawn" if missing.contains("--goal") => " (or pass --contract <FILE|->)",
+            "report" if missing.contains("--status") => " (or pass --file <FILE|->)",
+            _ => "",
+        }
+    } else {
+        ""
+    };
+    (
+        command,
+        VlvError::usage(format!("{diagnostic}{alternative}; run {help}"), details),
+    )
+}
+
 pub fn run_from<I, T>(args: I) -> i32
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
     let args: Vec<_> = args.into_iter().map(Into::into).collect();
+    let is_tty = std::io::stdout().is_terminal();
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(error) => {
@@ -126,28 +247,12 @@ where
                 print!("{error}");
                 return 0;
             }
-            if should_render_interactive_help(&args, std::io::stdout().is_terminal()) {
+            if should_render_interactive_help(&args, is_tty) {
                 print!("{}", Cli::command().render_help());
                 return 2;
             }
-            let human = args
-                .iter()
-                .skip(1)
-                .take_while(|arg| *arg != "--")
-                .any(|arg| arg == "--human");
-            let raw = error.to_string();
-            let message = raw.strip_prefix("error: ").unwrap_or(&raw);
-            let argument = error.get(ContextKind::InvalidArg).map(ToString::to_string);
-            return print_error(
-                "cli",
-                &VlvError::usage(
-                    message,
-                    json!({
-                        "kind": format!("{:?}", error.kind()), "argument": argument,
-                    }),
-                ),
-                human,
-            );
+            let (command, error) = clap_usage_error(&args, &error);
+            return print_error(&command, &error, is_tty);
         }
     };
     let state = match cli
@@ -162,26 +267,116 @@ where
         .and_then(resolve_state_dir)
     {
         Ok(state) => state,
-        Err(error) => return print_error("cli", &error, cli.human),
+        Err(error) => return print_error("cli", &error, is_tty),
     };
     let (command, result) = cli.command.dispatch(&state, cli.actor.as_deref());
     match result {
         Ok(output) => {
-            println!("{}", render_success(&output, cli.human));
+            println!("{}", render_success(&output, is_tty));
             0
         }
-        Err(error) => print_error(command, &error, cli.human),
+        Err(error) => print_error(command, &error, is_tty),
     }
 }
 
-fn print_error(command: &str, error: &VlvError, human: bool) -> i32 {
-    println!("{}", render_error(command, error, human));
+fn print_error(command: &str, error: &VlvError, pretty: bool) -> i32 {
+    println!("{}", render_error(command, error, pretty));
     error.exit_code()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_error(args: &[&str]) -> serde_json::Value {
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        let error = Cli::try_parse_from(&args).err().unwrap();
+        let (command, error) = clap_usage_error(&args, &error);
+        serde_json::from_str(&render_error(&command, &error, false)).unwrap()
+    }
+
+    #[test]
+    fn detects_invoked_subcommand_from_cli_metadata() {
+        for (args, expected) in [
+            (
+                &["vlv", "--state", "note", "--as=root", "note", "list"][..],
+                "note list",
+            ),
+            (
+                &["vlv", "--state=note", "note", "--as", "list", "add"],
+                "note add",
+            ),
+            (&["vlv", "--state", "spawn", "report", "spawn"], "report"),
+            (&["vlv", "--", "spawn"], "cli"),
+            (&["vlv", "--state", "--", "spawn"], "cli"),
+        ] {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            assert_eq!(invoked_subcommand(&args), expected);
+        }
+    }
+
+    #[test]
+    fn missing_subcommand_errors_list_commands_without_help_dump() {
+        for args in [&["vlv"][..], &["vlv", "--state", "dir"], &["vlv", "note"]] {
+            let envelope = parse_error(args);
+            let note = args.ends_with(&["note"]);
+            assert_eq!(envelope["command"], if note { "note" } else { "cli" });
+            let error = &envelope["error"];
+            assert_eq!(error["code"], "USAGE_ERROR");
+            let message = error["message"].as_str().unwrap();
+            assert_eq!(message.lines().count(), 1);
+            let commands = error["details"]["subcommands"].as_array().unwrap();
+            if note {
+                assert_eq!(commands, &vec![json!("add"), json!("list")]);
+            } else {
+                assert!(commands.contains(&json!("init")));
+                assert!(!commands.contains(&json!("help")));
+            }
+        }
+    }
+
+    #[test]
+    fn parse_errors_explain_values_conflicts_and_alternative_inputs() {
+        let invalid = parse_error(&["vlv", "report", "n1", "--status", "unknown"]);
+        assert_eq!(invalid["command"], "report");
+        assert_eq!(
+            invalid["error"]["details"]["valid_values"],
+            json!(["done", "failed"])
+        );
+        assert!(invalid["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("run vlv report --help"));
+
+        let conflict = parse_error(&["vlv", "spawn", "n1", "--contract", "-", "--goal", "work"]);
+        let conflicts = &conflict["error"]["details"]["conflicts_with"];
+        assert!(conflicts.is_string() || conflicts.is_array());
+
+        for (args, alternative) in [
+            (&["vlv", "init"][..], "--contract <FILE|->"),
+            (&["vlv", "spawn", "n1"], "--contract <FILE|->"),
+            (&["vlv", "report", "n1"], "--file <FILE|->"),
+        ] {
+            let envelope = parse_error(args);
+            let message = envelope["error"]["message"].as_str().unwrap();
+            assert!(message.contains(alternative), "{message}");
+            assert!(!message.contains("Usage:"));
+        }
+    }
+
+    #[test]
+    fn root_and_nested_help_group_global_options() {
+        for args in [
+            &["vlv", "--help"][..],
+            &["vlv", "spawn", "--help"],
+            &["vlv", "note", "list", "--help"],
+        ] {
+            let help = Cli::try_parse_from(args).err().unwrap().to_string();
+            let (_, globals) = help.split_once("Global Options:").unwrap();
+            assert!(globals.contains("--state"));
+            assert!(globals.contains("--as"));
+        }
+    }
 
     #[test]
     fn interactive_help_only_for_bare_command() {

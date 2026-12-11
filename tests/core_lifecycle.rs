@@ -144,10 +144,11 @@ fn schema_admission_and_cli_surface() {
         .args(["--human", "show", &root])
         .output()
         .unwrap();
-    assert!(output.status.success());
+    assert_eq!(output.status.code(), Some(2));
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(!text.trim().is_empty());
-    assert!(!text.contains("next_actions") && !text.contains("wake"));
+    assert_eq!(text.lines().count(), 1);
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["error"]["code"], "USAGE_ERROR");
 }
 
 #[test]
@@ -413,7 +414,9 @@ fn report_retry_and_tree_history() {
         "--file",
         file.to_str().unwrap(),
     ]);
-    assert_eq!(c.ok(&["tree"])["runs"].as_array().unwrap().len(), 0);
+    let tree = c.run(&["tree"], None).1;
+    assert_eq!(tree["data"]["runs"], json!([]));
+    assert_eq!(tree["warnings"][0]["code"], "NO_ACTIVE_RUNS");
     assert_eq!(
         c.ok(&["tree", "--all"])["runs"].as_array().unwrap().len(),
         1
@@ -471,7 +474,16 @@ fn mixed_cycles_amend_and_retry_rollback() {
     db.execute("INSERT INTO node_deps VALUES (?1,?2)", params![p, x])
         .unwrap();
     drop(db);
-    c.err(&["retry", &p, "--as", &r], 3, "DEPENDENCY_CYCLE");
+    let e = c.err(&["retry", &p, "--as", &r], 3, "DEPENDENCY_CYCLE");
+    assert!(!e["details"]["dependency_edges"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!e["details"]["hierarchy_edges"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(e["message"].as_str().unwrap().contains("--drop-after"));
     let show = c.ok(&["show", &p]);
     assert_eq!(show["node"]["status"], "failed");
     assert_eq!(show["node"]["retry_count"], 0);
@@ -632,11 +644,14 @@ fn inherited_budgets_and_root_rescue() {
         .unwrap()
         .to_owned();
     let p = c.spawn(&r, &r, &["--max-depth", "1"]);
-    c.err(
+    let e = c.err(
         &["spawn", &r, "--as", &r, "--goal", "extra"],
         3,
         "BUDGET_EXCEEDED",
     );
+    let message = e["message"].as_str().unwrap();
+    assert!(message.contains("non-cancelled") && message.contains("done"));
+    assert!(!message.contains("ask root"));
     c.resume(&p, "0");
     let child = c.spawn(&p, &p, &["--attempt", "1"]);
     c.err(
@@ -645,7 +660,7 @@ fn inherited_budgets_and_root_rescue() {
         "BUDGET_EXCEEDED",
     );
     c.resume(&child, "0");
-    c.err(
+    let e = c.err(
         &[
             "spawn",
             &child,
@@ -659,6 +674,36 @@ fn inherited_budgets_and_root_rescue() {
         3,
         "BUDGET_EXCEEDED",
     );
+    assert!(e["message"]
+        .as_str()
+        .unwrap()
+        .contains("run max_depth ceiling is immutable"));
+    let amendable = Cli::new();
+    let ar = amendable.ok(&["init", "--goal", "root", "--max-depth", "3"])["root_node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ap = amendable.spawn(&ar, &ar, &["--max-depth", "1"]);
+    amendable.resume(&ap, "0");
+    let ac = amendable.spawn(&ap, &ap, &["--attempt", "1"]);
+    amendable.resume(&ac, "0");
+    let ae = amendable.err(
+        &[
+            "spawn",
+            &ac,
+            "--as",
+            &ac,
+            "--attempt",
+            "1",
+            "--goal",
+            "too deep for parent",
+        ],
+        3,
+        "BUDGET_EXCEEDED",
+    );
+    assert_eq!(ae["details"]["limit_source_node_id"], ap);
+    let amend_msg = ae["message"].as_str().unwrap();
+    assert!(amend_msg.contains("amend") && !amend_msg.contains("immutable"));
     c.ok(&[
         "report",
         &child,
@@ -883,7 +928,9 @@ fn retry_requires_active_ancestors_and_tree_hides_cancelled_roots() {
     let e = c.err(&["retry", &child, "--as", &r], 3, "NOT_READY");
     assert_eq!(e["details"]["ancestor_id"], p);
     c.ok(&["cancel", &r, "--as", &r]);
-    assert!(c.ok(&["tree"])["runs"].as_array().unwrap().is_empty());
+    let tree = c.run(&["tree"], None).1;
+    assert_eq!(tree["data"]["runs"], json!([]));
+    assert_eq!(tree["warnings"][0]["code"], "NO_ACTIVE_RUNS");
     assert_eq!(
         c.ok(&["tree", "--all"])["runs"].as_array().unwrap().len(),
         1
@@ -940,6 +987,45 @@ fn brief_honors_vlv_launcher_and_root_fail_and_cancelled_ask_diagnostics() {
     assert!(spaced.contains("'/tmp/my skill/bin/vlv' resume "));
     assert!(spaced.contains("'/tmp/my skill/bin/vlv' report "));
     assert!(spaced.contains("'/tmp/my skill/bin/vlv' ask"));
+    assert!(spaced.contains("'/tmp/my skill/bin/vlv' show "));
+    assert!(spaced.contains(&format!(
+        "--state {}",
+        c.dir.path().canonicalize().unwrap().display()
+    )));
+    let spaced_state = c.dir.path().join("state dir");
+    std::fs::create_dir(&spaced_state).unwrap();
+    let init_spaced = Command::new(env!("CARGO_BIN_EXE_vlv"))
+        .arg("--state")
+        .arg(&spaced_state)
+        .args(["init", "--goal", "spaced-state"])
+        .env_remove("VLV_STATE")
+        .env_remove("VLV_LAUNCHER")
+        .env_remove("VLV_NOTIFY")
+        .output()
+        .unwrap();
+    assert_eq!(init_spaced.status.code(), Some(0));
+    let spaced_root = serde_json::from_slice::<Value>(&init_spaced.stdout).unwrap()["data"]
+        ["root_node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let spawn_spaced = Command::new(env!("CARGO_BIN_EXE_vlv"))
+        .arg("--state")
+        .arg(&spaced_state)
+        .args(["spawn", &spaced_root, "--as", &spaced_root, "--goal", "s"])
+        .env_remove("VLV_STATE")
+        .env("VLV_LAUNCHER", "/tmp/my skill/bin/vlv")
+        .env_remove("VLV_NOTIFY")
+        .output()
+        .unwrap();
+    assert_eq!(spawn_spaced.status.code(), Some(0));
+    let spawn_spaced_json: Value = serde_json::from_slice(&spawn_spaced.stdout).unwrap();
+    let spaced_id = spawn_spaced_json["data"]["node_id"].as_str().unwrap();
+    let spaced_brief = spawn_spaced_json["data"]["brief"].as_str().unwrap();
+    assert!(spaced_brief.contains(&format!(
+        "'/tmp/my skill/bin/vlv' show {spaced_id} --state '{}'",
+        spaced_state.canonicalize().unwrap().display()
+    )));
 
     // CR1-02: failing root gives actionable report/cancel guidance.
     let err = c.err(&["fail", &r, "--as", &r], 3, "GUARDRAIL_VIOLATION");
@@ -1119,6 +1205,10 @@ fn hardening_reuse_fence_guidance_and_ordered_tree() {
         reused["warnings"][0]["code"],
         "IDEMPOTENT_REUSE_NON_PENDING"
     );
+    assert!(reused["warnings"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("vlv next {root} or vlv show {id}")));
     let missing = c.err(
         &["ask", &id, "--as", &id, "--question", "x"],
         2,
@@ -1224,4 +1314,177 @@ fn hardening_failed_child_contributes_cycle_and_resume_history() {
         .unwrap()
         .iter()
         .any(|event| event["data"]["reason"] == "broken"));
+}
+
+#[test]
+fn cli_help_and_missing_subcommands_are_concise() {
+    let c = Cli::new();
+    for args in [
+        vec![],
+        vec!["--state", c.dir.path().to_str().unwrap()],
+        vec!["note"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vlv"))
+            .args(&args)
+            .env_remove("VLV_STATE")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["error"]["code"], "USAGE_ERROR");
+        assert!(
+            v["error"]["details"]["subcommands"]
+                .as_array()
+                .unwrap()
+                .len()
+                >= 2
+        );
+        assert!(!v["error"]["message"].as_str().unwrap().contains("Usage:"));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_vlv"))
+        .args(["show", "missing"])
+        .env_remove("VLV_STATE")
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["command"], "cli");
+    assert_eq!(v["error"]["code"], "USAGE_ERROR");
+    for args in [
+        vec!["--help"],
+        vec!["init", "--help"],
+        vec!["spawn", "--help"],
+        vec!["resume", "--help"],
+        vec!["report", "--help"],
+        vec!["fail", "--help"],
+        vec!["retry", "--help"],
+        vec!["cancel", "--help"],
+        vec!["amend", "--help"],
+        vec!["ask", "--help"],
+        vec!["answer", "--help"],
+        vec!["note", "--help"],
+        vec!["note", "add", "--help"],
+        vec!["note", "list", "--help"],
+        vec!["show", "--help"],
+        vec!["tree", "--help"],
+        vec!["next", "--help"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vlv"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("Global Options"), "{args:?}: {text}");
+        assert!(!text.contains("delegate_task") && !text.contains("invoke_subagent"));
+        if matches!(args[0], "init" | "spawn" | "amend" | "report") {
+            assert!(text.contains("reads stdin until EOF"), "{text}");
+            assert!(text.contains("required; optional"), "{text}");
+        }
+        if args == ["--help"] {
+            assert!(
+                text.contains("Fresh root:")
+                    && text.contains("Dispatched worker:")
+                    && text.contains("Read-only recovery:")
+            );
+        }
+        if args[0] == "tree" || args == ["note", "list", "--help"] {
+            assert!(text.contains("non-terminal"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn json_input_errors_classify_io_syntax_and_schema() {
+    let c = Cli::new();
+    let missing = c.dir.path().join("missing.json");
+    let e = c.err(
+        &["init", "--contract", missing.to_str().unwrap()],
+        2,
+        "USAGE_ERROR",
+    );
+    assert_eq!(e["details"]["error_kind"], "io");
+    assert!(!e["message"].as_str().unwrap().contains("supply valid JSON"));
+    for (input, kind) in [
+        ("{", "syntax"),
+        (r#"{"extra":1}"#, "schema"),
+        (r#"{"goal":" "}"#, "schema"),
+    ] {
+        let (code, v) = c.run(&["init", "--contract", "-"], Some(input));
+        assert_eq!(code, 2, "{v}");
+        assert_eq!(v["error"]["details"]["error_kind"], kind);
+        if kind == "syntax" {
+            assert!(v["error"]["details"]["line"].is_number());
+            assert!(v["error"]["details"]["column"].is_number());
+        }
+        if kind == "schema" {
+            assert_eq!(v["error"]["details"]["required_fields"], json!(["goal"]));
+            assert!(v["error"]["details"]["allowed_fields"].is_array());
+        }
+        if input.contains("goal") {
+            assert!(v["error"]["message"].as_str().unwrap().contains("goal"));
+        }
+    }
+    let (code, v) = c.run(
+        &["init", "--contract", "-", "--goal", "   "],
+        Some(r#"{"goal":"valid"}"#),
+    );
+    assert_eq!(code, 2);
+    assert!(v["error"]["message"].as_str().unwrap().contains("--goal"));
+    let root = c.init();
+    let (code, v) = c.run(
+        &["report", &root, "--as", &root, "--file", "-"],
+        Some(r#"{"status":"done","summary":" "}"#),
+    );
+    assert_eq!(code, 2);
+    assert_eq!(v["error"]["details"]["error_kind"], "schema");
+    assert!(v["error"]["message"].as_str().unwrap().contains("summary"));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_paths_return_json_errors() {
+    use std::os::unix::ffi::OsStringExt;
+    let c = Cli::new();
+    let path = std::ffi::OsString::from_vec(vec![b'x', 0xff]);
+    for (args, exit, code) in [
+        (vec!["--state", "show", "x"], 4, "NOT_FOUND"),
+        (vec!["--contract"], 2, "USAGE_ERROR"),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vlv"));
+        if args[0] == "--state" {
+            cmd.arg("--state").arg(&path).args(&args[1..]);
+        } else {
+            cmd.arg("--state")
+                .arg(c.dir.path())
+                .args(["init", "--contract"])
+                .arg(&path);
+        }
+        let out = cmd.env_remove("VLV_STATE").output().unwrap();
+        assert_eq!(out.status.code(), Some(exit));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["error"]["code"], code);
+        if code == "USAGE_ERROR" {
+            assert_eq!(v["error"]["details"]["error_kind"], "io");
+        }
+    }
+}
+
+#[test]
+fn tree_warning_only_when_terminal_runs_are_hidden() {
+    let c = Cli::new();
+    let init = c.ok(&["init", "--goal", "root"]);
+    let root = init["root_node_id"].as_str().unwrap();
+    let run = init["run_id"].as_str().unwrap();
+    assert_eq!(c.run(&["tree"], None).1["warnings"], json!([]));
+    c.ok(&["cancel", root, "--as", root]);
+    let tree = c.run(&["tree"], None).1;
+    assert_eq!(tree["data"]["runs"], json!([]));
+    assert_eq!(tree["warnings"][0]["code"], "NO_ACTIVE_RUNS");
+    assert_eq!(c.run(&["tree", "--all"], None).1["warnings"], json!([]));
+    assert_eq!(
+        c.run(&["tree", "--run", run], None).1["warnings"],
+        json!([])
+    );
 }

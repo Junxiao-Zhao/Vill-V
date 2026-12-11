@@ -59,10 +59,13 @@ impl From<ReportStatus> for NodeStatus {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, Args)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetSpec {
+    /// Maximum additional depth below this node, or the immutable run depth ceiling on init
     #[arg(long)]
     pub max_depth: Option<u32>,
+    /// Maximum non-cancelled direct children, including done children
     #[arg(long)]
     pub max_children: Option<u32>,
+    /// Maximum retries per node
     #[arg(long)]
     pub max_retries: Option<u32>,
 }
@@ -70,7 +73,7 @@ pub struct BudgetSpec {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Contract {
-    #[serde(deserialize_with = "deserialize_nonblank")]
+    #[serde(deserialize_with = "deserialize_nonblank_goal")]
     pub goal: String,
     #[serde(default)]
     pub scope: String,
@@ -82,10 +85,27 @@ pub struct Contract {
     pub inputs: Vec<Value>,
 }
 
-fn deserialize_nonblank<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+fn deserialize_nonblank_goal<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    deserialize_nonblank(deserializer, "goal")
+}
+
+fn deserialize_nonblank_summary<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    deserialize_nonblank(deserializer, "summary")
+}
+
+fn deserialize_nonblank<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    field: &str,
+) -> Result<String, D::Error> {
     let text = String::deserialize(deserializer)?;
     if text.trim().is_empty() {
-        return Err(de::Error::custom("write non-blank text"));
+        return Err(de::Error::custom(format!(
+            "field `{field}` must be non-blank text"
+        )));
     }
     Ok(text)
 }
@@ -94,7 +114,7 @@ fn deserialize_nonblank<'de, D: Deserializer<'de>>(deserializer: D) -> Result<St
 #[serde(deny_unknown_fields)]
 pub struct ReportPayload {
     pub status: ReportStatus,
-    #[serde(deserialize_with = "deserialize_nonblank")]
+    #[serde(deserialize_with = "deserialize_nonblank_summary")]
     pub summary: String,
     #[serde(default)]
     pub outputs: Vec<Value>,
@@ -176,192 +196,262 @@ pub fn canonical_spawn_fingerprint(after_sorted: &[String], contract_json: &str)
 
 #[derive(Args)]
 pub struct InitArgs {
+    /// Root goal, overriding the goal in --contract
     #[arg(long, required_unless_present = "contract")]
     pub goal: Option<String>,
+    /// Workspace directory for the run (defaults to the current directory)
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     #[command(flatten)]
     pub budget: BudgetSpec,
+    /// Command to run after an ask is saved
     #[arg(long)]
     pub notify: Option<String>,
+    /// Start a new run even if a non-terminal run already exists
     #[arg(long)]
     pub new_run: bool,
+    /// Contract JSON file or '-' (reads stdin until EOF; deny_unknown_fields): {"goal":"..."} required; optional scope, acceptance, budget:{max_depth,max_children,max_retries}, inputs; --goal and --max-* override fields in this file
     #[arg(long, value_name = "FILE|-")]
     pub contract: Option<PathBuf>,
 }
 
 #[derive(Args)]
 pub struct SpawnArgs {
+    /// Active parent node ID
     pub parent: String,
+    /// Child goal, supplied inline when --contract is absent
     #[arg(long, required_unless_present = "contract")]
     pub goal: Option<String>,
+    /// Scope of work for the child
     #[arg(long)]
     pub scope: Option<String>,
+    /// Conditions the child must satisfy before reporting done
     #[arg(long)]
     pub acceptance: Option<String>,
     #[command(flatten)]
     pub budget: BudgetSpec,
+    /// Contract JSON file or '-' (reads stdin until EOF; deny_unknown_fields): {"goal":"..."} required; optional scope, acceptance, budget:{max_depth,max_children,max_retries}, inputs; mutually exclusive with inline contract fields
     #[arg(long, conflicts_with_all = ["goal", "scope", "acceptance", "max_depth", "max_children", "max_retries"], value_name = "FILE|-")]
     pub contract: Option<PathBuf>,
+    /// Wait for this dependency node to complete (repeatable)
     #[arg(long, value_name = "NODE_ID")]
     pub after: Vec<String>,
+    /// Parent-scoped idempotency key for this child
     #[arg(long)]
     pub key: Option<String>,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
     #[arg(long)]
     pub attempt: Option<u64>,
 }
 
 #[derive(Args)]
 pub struct ResumeArgs {
+    /// Child node ID to claim
     pub node: String,
+    /// Expected attempt from this dispatch brief
     #[arg(long)]
     pub attempt: Option<u64>,
+    /// Maximum applicable notes to include
     #[arg(long, default_value_t = 10)]
     pub notes_limit: usize,
 }
 
 #[derive(Args)]
 pub struct ShowArgs {
+    /// Node ID to inspect
     pub node: String,
+    /// Maximum applicable notes to include
     #[arg(long, default_value_t = 10)]
     pub notes_limit: usize,
 }
 
 #[derive(Args)]
 pub struct TreeArgs {
+    /// Show the specified run
     #[arg(long)]
     pub run: Option<String>,
+    /// Show the subtree rooted at this node ID
     #[arg(long)]
     pub node: Option<String>,
+    /// Include completed and cancelled runs (default: non-terminal runs with active or failed roots)
     #[arg(long)]
     pub all: bool,
 }
 
 #[derive(Args)]
 pub struct NextArgs {
+    /// Parent node ID (defaults to the root of the sole non-terminal run)
     pub node: Option<String>,
+    /// Include blockers within the subtree and along external waits
     #[arg(long)]
     pub explain: bool,
 }
 
 #[derive(Args)]
 pub struct ReportArgs {
+    /// Node ID submitting its own report
     pub node: String,
+    /// Report JSON file or '-' (reads stdin until EOF; deny_unknown_fields): {"status":"done|failed","summary":"..."} required; optional outputs, score, escalations, followups
     #[arg(long, conflicts_with_all = ["status", "summary", "output"], value_name = "FILE|-")]
     pub file: Option<PathBuf>,
+    /// Report outcome when supplying a report inline
     #[arg(long, requires = "summary", required_unless_present = "file")]
     pub status: Option<ReportStatus>,
+    /// Non-blank summary of the result
     #[arg(long, requires = "status")]
     pub summary: Option<String>,
+    /// Output reference to attach to the report (repeatable)
     #[arg(long, requires = "status")]
     pub output: Vec<String>,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
     #[arg(long)]
     pub attempt: Option<u64>,
+    /// Version of the contract fulfilled (required for non-root done reports)
     #[arg(long)]
     pub contract_version: Option<u64>,
 }
 
 #[derive(Args)]
 pub struct FailArgs {
+    /// Descendant node ID to mark failed
     pub node: String,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
     #[arg(long)]
     pub attempt: Option<u64>,
+    /// Expected attempt of the target execution, to reject stale failure callbacks
     #[arg(long)]
     pub target_attempt: Option<u64>,
+    /// Cancel all pending, active, or failed descendants and their open asks
     #[arg(long)]
     pub cascade: bool,
+    /// Reason for the failure
     #[arg(long)]
     pub reason: Option<String>,
 }
 
 #[derive(Args)]
 pub struct RetryArgs {
+    /// Failed node ID; a child returns to pending with its attempt incremented (read via vlv next before redispatching)
     pub node: String,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
     #[arg(long)]
     pub attempt: Option<u64>,
+    /// Reason for retrying
     #[arg(long)]
     pub reason: Option<String>,
 }
 
 #[derive(Args)]
 pub struct CancelArgs {
+    /// Node ID whose non-terminal subtree and open asks will be cancelled
     pub node: String,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
     #[arg(long)]
     pub attempt: Option<u64>,
+    /// Reason for cancellation
     #[arg(long)]
     pub reason: Option<String>,
 }
 
 #[derive(Args)]
 pub struct AmendArgs {
+    /// Node ID whose contract or dependencies will change
     pub node: String,
+    /// Expected contract version for the amendment
     #[arg(long)]
     pub expected_contract_version: Option<u64>,
+    /// Contract JSON file or '-' (reads stdin until EOF; deny_unknown_fields): {"goal":"..."} required; optional scope, acceptance, budget:{max_depth,max_children,max_retries}, inputs
     #[arg(long, value_name = "FILE|-")]
     pub contract: Option<PathBuf>,
+    /// Remove an existing dependency on this node ID (repeatable)
     #[arg(long, value_name = "NODE_ID")]
     pub drop_after: Vec<String>,
+    /// Add a dependency on this node ID (repeatable)
     #[arg(long, value_name = "NODE_ID")]
     pub add_after: Vec<String>,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
     #[arg(long)]
     pub attempt: Option<u64>,
 }
 
 #[derive(Args)]
 pub struct AskArgs {
+    /// Node ID requesting human input
     pub node: String,
+    /// Non-blank question for the human
     #[arg(long)]
     pub question: String,
+    /// Option to present to the human (repeatable)
     #[arg(long = "option")]
     pub options: Vec<String>,
+    /// Supporting context reference (repeatable)
     #[arg(long = "context-ref")]
     pub context_refs: Vec<String>,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
     #[arg(long)]
     pub attempt: Option<u64>,
 }
 
 #[derive(Args)]
 pub struct AnswerArgs {
+    /// Open ask ID to answer
     pub ask_id: String,
+    /// Non-blank human answer to record
     #[arg(long)]
     pub text: String,
+    /// Label of the selected option (optional metadata)
     #[arg(long)]
     pub option: Option<String>,
+    /// Artifact reference to attach to the answer (repeatable)
     #[arg(long = "artifact")]
     pub artifacts: Vec<String>,
+    /// Reason for the answer
     #[arg(long)]
     pub rationale: Option<String>,
+    /// Optional attempt of the acting root node
     #[arg(long)]
     pub attempt: Option<u64>,
 }
 
 #[derive(Args)]
 pub struct NoteAddArgs {
+    /// Node ID on which to mount the note
     pub node: String,
+    /// Non-blank note text
     #[arg(long)]
     pub content: String,
+    /// Visibility of the note across the run or within the node subtree
     #[arg(long, default_value = "run")]
     pub scope: NoteScope,
+    /// Topic used to filter shared notes
     #[arg(long)]
     pub topic: Option<String>,
+    /// ID of a note on the same node and scope that this note replaces
     #[arg(long)]
     pub supersedes: Option<String>,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
     #[arg(long)]
     pub attempt: Option<u64>,
 }
 
 #[derive(Args)]
 pub struct NoteListArgs {
+    /// Run to inspect (defaults to the sole non-terminal run; required when several exist and --node is absent)
     #[arg(long)]
     pub run: Option<String>,
+    /// List notes visible to this node ID; supply it to inspect subtree notes
     #[arg(long)]
     pub node: Option<String>,
+    /// Filter by scope (without --node, only run-scoped notes are visible)
     #[arg(long)]
     pub scope: Option<NoteScope>,
+    /// Filter notes by topic
     #[arg(long)]
     pub topic: Option<String>,
+    /// Include notes that have been superseded
     #[arg(long)]
     pub include_superseded: bool,
+    /// Maximum matching notes to return
     #[arg(long, default_value_t = 50)]
     pub limit: usize,
 }

@@ -1,7 +1,4 @@
-use std::{
-    fmt::Write,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -82,7 +79,22 @@ fn strip_windows_verbatim_drive(path: &str) -> &str {
 }
 
 pub fn format_brief(node_id: &str, run_id: &str, state_dir: &Path, current_attempt: u64) -> String {
-    let launcher = launcher_command();
+    format_brief_with_launcher(
+        &launcher_command(),
+        node_id,
+        run_id,
+        state_dir,
+        current_attempt,
+    )
+}
+
+fn format_brief_with_launcher(
+    launcher: &str,
+    node_id: &str,
+    run_id: &str,
+    state_dir: &Path,
+    current_attempt: u64,
+) -> String {
     let state_path = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
     #[cfg(windows)]
     let state_path = PathBuf::from(strip_windows_verbatim_drive(&state_path.to_string_lossy()));
@@ -95,45 +107,75 @@ pub fn format_brief(node_id: &str, run_id: &str, state_dir: &Path, current_attem
          {launcher} report {node_id} --status done --summary \"...\" --attempt <attempt> --contract-version <contract_version> {actor}\n\
          Report failure with:\n\
          {launcher} report {node_id} --status failed --summary \"...\" --attempt <attempt> {actor}\n\
-         After calling {launcher} ask or while waiting on child callbacks, keep the node active and end your turn. Reserve a failed report for task failure."
+         After calling {launcher} ask or while waiting on child callbacks, keep the node active and end your turn. Reserve a failed report for task failure.\n\
+         To recover context read-only (never re-claim just to inspect), run: {launcher} show {node_id} --state {state}"
     )
 }
 
-pub fn render_success(output: &CommandOutput, human: bool) -> String {
-    if human {
-        let mut text = format!("vlv {} succeeded\n{:#}", output.command, output.data);
-        for warning in &output.warnings {
-            write!(text, "\nWarning [{}]: {}", warning.code, warning.message).unwrap();
-        }
-        return text;
-    }
-    json!({
-        "vlv_schema": VLV_SCHEMA, "ok": true, "command": output.command,
-        "data": output.data, "warnings": output.warnings,
-    })
-    .to_string()
+pub fn render_success(output: &CommandOutput, pretty: bool) -> String {
+    render_json(
+        json!({
+            "vlv_schema": VLV_SCHEMA, "ok": true, "command": output.command,
+            "data": output.data, "warnings": output.warnings,
+        }),
+        pretty,
+    )
 }
 
-pub fn render_error(command: &str, error: &VlvError, human: bool) -> String {
-    if human {
-        let mut text = format!("vlv {command} [{}]: {error}", error.code());
-        if let Some(details) = error.details() {
-            write!(text, "\n{details:#}").unwrap();
-        }
-        return text;
+pub fn render_error(command: &str, error: &VlvError, pretty: bool) -> String {
+    render_json(
+        json!({
+            "vlv_schema": VLV_SCHEMA, "ok": false, "command": command,
+            "error": {
+                "code": error.code(), "exit_code": error.exit_code(),
+                "message": error.message(), "details": error.details().cloned().unwrap_or_else(|| json!({})),
+            },
+        }),
+        pretty,
+    )
+}
+
+fn render_json(envelope: Value, pretty: bool) -> String {
+    if pretty {
+        serde_json::to_string_pretty(&envelope).expect("a JSON value can be serialized")
+    } else {
+        envelope.to_string()
     }
-    json!({
-        "vlv_schema": VLV_SCHEMA, "ok": false, "command": command,
-        "error": {
-            "code": error.code(), "exit_code": error.exit_code(),
-            "message": error.message(), "details": error.details().cloned().unwrap_or_else(|| json!({})),
-        },
-    }).to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_and_pretty_render_the_same_json_envelopes() {
+        let output = CommandOutput {
+            command: "show",
+            data: json!({"node_id": "n1"}),
+            warnings: vec![WarningItem {
+                code: "TEST",
+                message: "test warning".into(),
+            }],
+        };
+        let error = VlvError::usage("invalid input", json!({"argument": "--state"}));
+        for (compact, pretty) in [
+            (
+                render_success(&output, false),
+                render_success(&output, true),
+            ),
+            (
+                render_error("cli", &error, false),
+                render_error("cli", &error, true),
+            ),
+        ] {
+            let compact_value: Value = serde_json::from_str(&compact).unwrap();
+            let pretty_value: Value = serde_json::from_str(&pretty).unwrap();
+            assert_eq!(compact_value, pretty_value);
+            assert_eq!(compact_value["vlv_schema"], VLV_SCHEMA);
+            assert_eq!(compact.lines().count(), 1);
+            assert!(pretty.lines().count() > 1);
+        }
+    }
 
     #[test]
     fn brief_has_skill_and_canonical_state_and_strips_windows_drive_prefix() {
@@ -146,6 +188,24 @@ mod tests {
         assert_eq!(
             strip_windows_verbatim_drive(r"\\?\UNC\server\share"),
             r"\\?\UNC\server\share"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn brief_recovery_quotes_launcher_and_canonical_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("shared state");
+        std::fs::create_dir(&state).unwrap();
+        let path = state.join("..").join("shared state");
+        let launcher = format_launcher(Some("/tmp/my skill/bin/vlv"), false);
+        let brief = format_brief_with_launcher(&launcher, "n1", "run1", &path, 0);
+        assert_eq!(
+            brief.lines().last().unwrap(),
+            format!(
+                "To recover context read-only (never re-claim just to inspect), run: '/tmp/my skill/bin/vlv' show n1 --state '{}'",
+                state.canonicalize().unwrap().display()
+            )
         );
     }
 

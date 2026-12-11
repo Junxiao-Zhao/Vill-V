@@ -77,7 +77,7 @@ pub fn cmd_ask(
             Ok(()) => succeeded = true,
             Err(err) => result.warnings.push(warning(
                 "NOTIFY_HOOK_FAILED",
-                format!("ask {ask_id} is open; notification hook failed: {err}"),
+                format!("ask {ask_id} was persisted before notification (do not re-ask; if still awaiting an answer, keep node active and end this turn); notification hook failed: {err}"),
             )),
         }
     }
@@ -191,7 +191,7 @@ pub fn cmd_answer(
             args.attempt,
             &run,
             Some(&node),
-            WriteAction::Answer,
+            WriteAction::Answer(&ask.id),
         )?;
         if ask.status != AskStatus::Open {
             return Err(VlvError::conflict(
@@ -201,7 +201,7 @@ pub fn cmd_answer(
                     ask.status.as_str(),
                     ask.node_id
                 ),
-                json!({"ask_id": ask.id, "status": ask.status}),
+                json!({"ask_id": ask.id, "status": ask.status, "node_id": ask.node_id}),
             ));
         }
 
@@ -305,7 +305,7 @@ pub fn cmd_note_add(
             }
             if old.superseded {
                 return Err(VlvError::conflict(
-                    format!("note {id} has already been superseded; use vlv note list to find the latest note"),
+                    format!("note {id} has already been superseded; use vlv note list --node {} --scope {} (in run {}) to find the latest note", old.node_id, old.scope.as_str(), old.run_id),
                     details,
                 ));
             }
@@ -409,10 +409,21 @@ pub fn cmd_note_list(state_dir: &Path, args: NoteListArgs) -> Result<CommandOutp
         }
     };
     tx.commit()?;
-    Ok(output(
+    let total_matching = page.notes.len() + page.omitted;
+    let mut result = output(
         "note list",
         json!({
-            "total_matching": page.notes.len() + page.omitted, "notes": page.notes, "omitted": page.omitted,
+            "total_matching": total_matching, "notes": page.notes, "omitted": page.omitted,
         }),
-    ))
+    );
+    if page.omitted > 0 {
+        result.warnings.push(warning(
+            "NOTES_TRUNCATED",
+            format!(
+                "{} note(s) omitted; pass --limit {total_matching} or filter by --topic",
+                page.omitted
+            ),
+        ));
+    }
+    Ok(result)
 }

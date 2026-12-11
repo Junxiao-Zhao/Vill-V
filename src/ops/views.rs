@@ -6,10 +6,11 @@ use std::{
 use rusqlite::params;
 use serde_json::{json, Value};
 
-use super::{check_run_scope, output};
+use super::{check_run_scope, output, warning};
 use crate::{
     db::{self, SUBTREE_CTE},
     error::VlvError,
+    guardrail::root_open_asks_guidance,
     model::{NextArgs, NodeStatus, ShowArgs, TreeArgs},
     protocol::CommandOutput,
 };
@@ -50,14 +51,24 @@ pub fn cmd_show(state_dir: &Path, args: ShowArgs) -> Result<CommandOutput, VlvEr
         }
     }
     tx.commit()?;
-    Ok(output(
+    let mut result = output(
         "show",
         json!({
             "node": node, "deps": deps, "asks": asks, "notes": notes.notes, "omitted_notes": notes.omitted,
             "subtree_asks_summary": {"open": open, "answered": answered},
             "direct_children": direct_children, "recent_events": recent_events,
         }),
-    ))
+    );
+    if notes.omitted > 0 {
+        result.warnings.push(warning(
+            "NOTES_TRUNCATED",
+            format!(
+                "{} older note(s) omitted; run vlv note list --node {} to inspect them",
+                notes.omitted, node.id
+            ),
+        ));
+    }
+    Ok(result)
 }
 
 pub fn cmd_tree(state_dir: &Path, args: TreeArgs) -> Result<CommandOutput, VlvError> {
@@ -76,6 +87,12 @@ pub fn cmd_tree(state_dir: &Path, args: TreeArgs) -> Result<CommandOutput, VlvEr
 
     let run_id = run_filter.or_else(|| node.as_ref().map(|node| node.run_id.as_str()));
     let runs = db::list_run_roots(&tx, args.all || run_id.is_some(), run_id)?;
+    let no_active_runs = !args.all
+        && run_id.is_none()
+        && runs.is_empty()
+        && tx.query_row("SELECT EXISTS(SELECT 1 FROM runs)", [], |row| {
+            row.get::<_, bool>(0)
+        })?;
     let run_ids: Vec<_> = runs.iter().map(|root| &root.run_id).collect();
     let selection = format!(
         "{SUBTREE_CTE}, selected AS (
@@ -124,12 +141,19 @@ pub fn cmd_tree(state_dir: &Path, args: TreeArgs) -> Result<CommandOutput, VlvEr
             _ => tree.push(entry),
         }
     }
-    Ok(output(
+    let mut result = output(
         "tree",
         json!({
             "runs": runs, "tree": tree, "open_asks": open_asks, "status_counts": status_counts,
         }),
-    ))
+    );
+    if no_active_runs {
+        result.warnings.push(warning(
+            "NO_ACTIVE_RUNS",
+            "no active runs; pass --all to inspect completed or cancelled runs".into(),
+        ));
+    }
+    Ok(result)
 }
 
 pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvError> {
@@ -164,6 +188,7 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
     if args.explain {
         data["explain"] = json!({"blockers": []});
     }
+    let mut warnings = Vec::new();
     if let Some(parent) = parent.filter(|parent| parent.status == NodeStatus::Active) {
         let schedule = db::evaluate_subtree_schedule(&tx, &parent.id)?;
         let parent_schedule = &schedule[&parent.id];
@@ -172,6 +197,7 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
         let parent_can_dispatch = parent_schedule.open_ask_ids.is_empty();
 
         let mut ready_to_start = Vec::new();
+        let mut suppressed_ready = 0;
         let mut active = Vec::new();
         let mut needs_action = Vec::new();
         let mut waiting_deps = Vec::new();
@@ -183,6 +209,8 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
                 NodeStatus::Pending if child.ready_to_start() => {
                     if parent_can_dispatch {
                         ready_to_start.push(entry);
+                    } else {
+                        suppressed_ready += 1;
                     }
                 }
                 NodeStatus::Active => {
@@ -214,6 +242,17 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
         data["active"] = json!(active);
         data["needs_action"] = json!(needs_action);
         data["waiting_deps"] = json!(waiting_deps);
+
+        if suppressed_ready > 0 {
+            let mut message = format!("{suppressed_ready} ready child(ren) withheld from ready_to_start until node {}'s open asks are answered", parent.id);
+            if parent.parent_id.is_none() {
+                message.push_str(&format!(
+                    "; {}",
+                    root_open_asks_guidance(&parent.run_id, &parent.id)
+                ));
+            }
+            warnings.push(warning("PARENT_OPEN_ASKS_BLOCKING", message));
+        }
 
         if args.explain {
             let blocker_json = |entry: &db::ScheduleNode, in_subtree: bool| {
@@ -300,5 +339,7 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
         }
     }
     tx.commit()?;
-    Ok(output("next", data))
+    let mut result = output("next", data);
+    result.warnings = warnings;
+    Ok(result)
 }

@@ -350,12 +350,15 @@ fn closed_asks_and_non_root_answers_are_rejected() {
         3,
         "GUARDRAIL_VIOLATION",
     );
+    let missing_actor = c.run(&["answer", &ask, "--text", "x"]);
+    assert_eq!(missing_actor.1["error"]["details"]["root_node_id"], root);
+    assert_eq!(missing_actor.1["error"]["details"]["ask_id"], ask);
     c.answer(&root, &ask);
     let r = c.run(&["answer", &ask, "--text", "x", "--as", &root]);
     error(&r, 5, "CONFLICT");
     assert_eq!(
         r.1["error"]["details"],
-        json!({"ask_id": ask, "status": "answered"})
+        json!({"ask_id": ask, "node_id": n, "status": "answered"})
     );
     let ask = c.ask(&n, "1");
     c.ok(&["fail", &n, "--as", &root]);
@@ -441,21 +444,22 @@ fn note_visibility_filters_supersession_and_real_author() {
         "--as",
         &root,
     ]);
-    error(
-        &c.run(&[
-            "note",
-            "add",
-            &a,
-            "--content",
-            "again",
-            "--supersedes",
-            old,
-            "--as",
-            &root,
-        ]),
-        5,
-        "CONFLICT",
-    );
+    let conflict = c.run(&[
+        "note",
+        "add",
+        &a,
+        "--content",
+        "again",
+        "--supersedes",
+        old,
+        "--as",
+        &root,
+    ]);
+    error(&conflict, 5, "CONFLICT");
+    assert!(conflict.1["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("vlv note list --node {a} --scope run")));
     c.ok(&[
         "note",
         "add",
@@ -662,6 +666,15 @@ fn cross_run_writes_are_rejected_with_details() {
     let ask = c.ask(&n1, "1");
     let r2 = c.root(&["--new-run"]);
     let n2 = c.spawn(&r2, &[]);
+    let answer = c.run(&["answer", &ask, "--text", "x", "--as", &r2]);
+    error(&answer, 3, "GUARDRAIL_VIOLATION");
+    assert_eq!(answer.1["error"]["details"]["ask_id"], ask);
+    assert_eq!(answer.1["error"]["details"]["root_node_id"], r1);
+    assert!(answer.1["error"]["details"]["required_actor"].is_string());
+    let amend = c.run(&["amend", &n1, "--as", &r2, "--add-after", &n2]);
+    error(&amend, 3, "GUARDRAIL_VIOLATION");
+    assert_eq!(amend.1["error"]["details"]["parent_id"], r1);
+    assert!(amend.1["error"]["details"]["required_actor"].is_string());
     for args in [
         vec!["spawn", &r2, "--goal", "x", "--after", &n1, "--as", &r2],
         vec!["amend", &n2, "--add-after", &n1, "--as", &r2],
@@ -873,6 +886,12 @@ fn hardening_notify_environment_and_override() {
         (json!(true), json!(false))
     );
     assert_eq!(failed["warnings"][0]["code"], "NOTIFY_HOOK_FAILED");
+    let message = failed["warnings"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("persisted before notification")
+            && message.contains("do not re-ask")
+            && message.contains("end this turn")
+    );
     let (_, none) = run(&ask, None);
     assert_eq!(
         (
@@ -984,4 +1003,206 @@ fn hardening_explain_active_leaf_blocked_by_parent_ask() {
         .iter()
         .any(|e| e["node_id"] == b && e["open_ask_ids"] == json!([parent_ask])));
     assert!(!blockers.iter().any(|e| e["node_id"] == sibling));
+}
+
+#[test]
+fn root_asks_block_dispatch_and_guide_answering() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let child = c.spawn(&root, &[]);
+    let ask = c.ok(&["ask", &root, "--question", "q", "--as", &root])["data"]["ask_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let next = c.ok(&["next", &root]);
+    assert_eq!(next["warnings"][0]["code"], "PARENT_OPEN_ASKS_BLOCKING");
+    let msg = next["warnings"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("vlv tree --run") && msg.contains("vlv answer"));
+    for args in [
+        vec!["spawn", &root, "--goal", "x", "--as", &root],
+        vec![
+            "report",
+            &root,
+            "--status",
+            "done",
+            "--summary",
+            "x",
+            "--as",
+            &root,
+        ],
+    ] {
+        let r = c.run(&args);
+        error(&r, 3, "NOT_READY");
+        let msg = r.1["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("vlv tree --run") && msg.contains("vlv answer"),
+            "{msg}"
+        );
+        assert!(!msg.contains("wait for root"));
+    }
+    c.answer(&root, &ask);
+    c.claim(&child, "0");
+    c.spawn(&child, &["--attempt", "1"]);
+    c.ask(&child, "1");
+    let next = c.ok(&["next", &child]);
+    assert_eq!(next["warnings"][0]["code"], "PARENT_OPEN_ASKS_BLOCKING");
+}
+
+#[test]
+fn failure_and_resume_diagnostics_preserve_dispatch_fences() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let child = c.spawn(&root, &[]);
+    let r = c.run(&["resume", &child, "--as", &child]);
+    error(&r, 2, "USAGE_ERROR");
+    assert!(r.1["error"]["details"].get("current_attempt").is_none());
+    assert!(!r.1["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("vlv next"));
+    let r = c.run(&["fail", &root, "--as", &root]);
+    let msg = r.1["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("--summary \"...\"") && msg.contains("discard the entire run"));
+    let r = c.run(&["fail", &root, "--as", &child]);
+    let msg = r.1["error"]["message"].as_str().unwrap();
+    assert!(!msg.contains("vlv report") && !msg.contains("vlv cancel"));
+    let r = c.run(&["fail", &child, "--as", &child]);
+    let msg = r.1["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains(&format!(
+            "vlv report {child} --status failed --summary \"...\" --attempt <attempt> --as {child}"
+        )),
+        "{msg}"
+    );
+    c.claim(&child, "0");
+    c.spawn(&child, &["--attempt", "1"]);
+    let r = c.run(&["fail", &child, "--as", &root]);
+    error(&r, 3, "ACTIVE_DESCENDANTS");
+    let msg = r.1["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains(&format!("vlv next {child} --explain"))
+            && msg.contains(&format!("vlv show {child}"))
+            && msg.contains("--cascade")
+    );
+}
+
+#[test]
+fn cancelled_dependency_resume_explains_parent_recovery() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let dep = c.spawn(&root, &[]);
+    let child = c.spawn(&root, &["--after", &dep]);
+    c.ok(&["cancel", &dep, "--as", &root]);
+    let r = c.run(&["resume", &child, "--attempt", "0", "--as", &child]);
+    error(&r, 3, "NOT_READY");
+    assert_eq!(r.1["error"]["details"]["has_cancelled_dep"], true);
+    let msg = r.1["error"]["message"].as_str().unwrap();
+    assert!(!msg.contains("open asks []"));
+    assert!(
+        msg.contains("end this turn") && msg.contains("--drop-after") && msg.contains("vlv cancel")
+    );
+    let r = c.run(&[
+        "spawn", &root, "--goal", "x", "--after", &dep, "--as", &root,
+    ]);
+    assert_eq!(r.1["error"]["details"]["depends_on_node_id"], dep);
+}
+
+#[test]
+fn note_truncation_warnings_are_emitted_on_demand() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let child = c.spawn(&root, &[]);
+    for content in ["one", "two"] {
+        c.ok(&["note", "add", &root, "--content", content, "--as", &root]);
+    }
+    for args in [
+        vec!["show", &child, "--notes-limit", "1"],
+        vec![
+            "resume",
+            &child,
+            "--attempt",
+            "0",
+            "--as",
+            &child,
+            "--notes-limit",
+            "1",
+        ],
+        vec!["note", "list", "--node", &child, "--limit", "1"],
+    ] {
+        let result = c.ok(&args);
+        assert_eq!(result["warnings"][0]["code"], "NOTES_TRUNCATED", "{args:?}");
+    }
+    assert_eq!(c.ok(&["show", &child])["warnings"], json!([]));
+}
+
+#[test]
+fn root_resume_and_pending_status_guidance_match_state() {
+    for state in ["active", "failed", "done", "cancelled"] {
+        let c = Cli::new();
+        let root = c.root(&[]);
+        match state {
+            "failed" | "done" => {
+                c.ok(&[
+                    "report",
+                    &root,
+                    "--status",
+                    state,
+                    "--summary",
+                    "result",
+                    "--as",
+                    &root,
+                ]);
+            }
+            "cancelled" => {
+                c.ok(&["cancel", &root, "--as", &root]);
+            }
+            _ => {}
+        }
+        let r = c.run(&["resume", &root, "--as", &root, "--attempt", "0"]);
+        error(&r, 3, "INVALID_STATUS");
+        let msg = r.1["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(&format!("vlv show {root}")), "{msg}");
+        if state == "failed" {
+            assert!(msg.contains(&format!("vlv retry {root}")));
+        }
+        if state == "done" || state == "cancelled" {
+            assert!(msg.contains("terminal"));
+        }
+    }
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let child = c.spawn(&root, &[]);
+    let r = c.run(&[
+        "spawn",
+        &child,
+        "--goal",
+        "x",
+        "--as",
+        &child,
+        "--attempt",
+        "0",
+    ]);
+    error(&r, 3, "INVALID_STATUS");
+    let msg = r.1["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("dispatch brief")
+            && msg.contains("--attempt <expected>")
+            && msg.contains("end this turn"),
+        "{msg}"
+    );
+    c.ok(&["cancel", &child, "--as", &root]);
+    let r = c.run(&[
+        "spawn",
+        &child,
+        "--goal",
+        "x",
+        "--as",
+        &child,
+        "--attempt",
+        "0",
+    ]);
+    assert!(r.1["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("terminal and immutable"));
 }

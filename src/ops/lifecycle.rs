@@ -16,13 +16,16 @@ use crate::{
 };
 
 fn init_contract(args: &InitArgs) -> Result<Contract, VlvError> {
+    if let Some(goal) = &args.goal {
+        required_text(goal, "--goal")?;
+    }
     let mut contract = if let Some(path) = &args.contract {
         let mut raw: Value = read_json(path, "contract")?;
         if let (Some(fields), Some(goal)) = (raw.as_object_mut(), &args.goal) {
             fields.insert("goal".into(), json!(goal));
         }
         serde_json::from_value(raw)
-            .map_err(|err| super::json_input_error(path, "contract", &err))?
+            .map_err(|err| super::json_serde_error(path, "contract", &err))?
     } else {
         let goal = args.goal.as_deref().ok_or_else(|| {
             VlvError::usage(
@@ -30,7 +33,6 @@ fn init_contract(args: &InitArgs) -> Result<Contract, VlvError> {
                 json!({"argument": "--goal"}),
             )
         })?;
-        required_text(goal, "--goal")?;
         Contract {
             goal: goal.into(),
             scope: String::new(),
@@ -113,7 +115,12 @@ pub fn cmd_init(state_dir: &Path, args: InitArgs) -> Result<CommandOutput, VlvEr
     })
 }
 
-fn spawn_output(state_dir: &Path, node: &NodeRecord, reused: bool) -> CommandOutput {
+fn spawn_output(
+    state_dir: &Path,
+    parent_id: &str,
+    node: &NodeRecord,
+    reused: bool,
+) -> CommandOutput {
     let omit_brief = reused && node.status != NodeStatus::Pending;
     let mut result = output(
         "spawn",
@@ -126,9 +133,10 @@ fn spawn_output(state_dir: &Path, node: &NodeRecord, reused: bool) -> CommandOut
         result.warnings.push(warning(
             "IDEMPOTENT_REUSE_NON_PENDING",
             format!(
-                "reused node {} is already {}; brief omitted",
+                "reused node {} is already {}; brief omitted; skip dispatch and reconcile via vlv next {parent_id} or vlv show {}",
                 node.id,
-                node.status.as_str()
+                node.status.as_str(),
+                node.id,
             ),
         ));
     }
@@ -179,10 +187,10 @@ pub fn cmd_spawn(
         if let Some(key) = &args.key {
             if let Some(node) = db::find_keyed_child(tx, &parent.id, key)? {
                 if fingerprint == node.spawn_fingerprint {
-                    return Ok(spawn_output(state_dir, &node, true));
+                    return Ok(spawn_output(state_dir, &parent.id, &node, true));
                 }
                 return Err(VlvError::conflict(
-                    format!("key {key:?} already identifies child {}; use its current contract and dependencies or choose a new key", node.id),
+                    format!("key {key:?} already identifies child {}; inspect its current contract and dependencies via vlv show {} before retrying or choosing a new key", node.id, node.id),
                     json!({"key": key, "existing_node_id": node.id}),
                 ));
             }
@@ -202,13 +210,23 @@ pub fn cmd_spawn(
             }))
             .min_by_key(|(max, _)| *max);
         if let Some((max, source)) = max_depth.filter(|(max, _)| u64::from(depth) > *max) {
+            let guidance = if run
+                .max_depth
+                .is_some_and(|ceiling| u64::from(ceiling) == max)
+            {
+                "the run max_depth ceiling is immutable; reduce nesting".into()
+            } else if actor.id == run.root_node_id {
+                format!("reduce nesting or amend the limiting node budget on {source} within the run ceiling")
+            } else {
+                format!("reduce nesting or have the limiting node's parent or root amend the budget on {source} within the run ceiling")
+            };
             return Err(budget_exceeded(
                 &parent.id,
                 "max_depth",
                 depth.into(),
                 max,
                 source,
-                "reduce nesting or amend the limiting ancestor within the run ceiling",
+                &guidance,
             ));
         }
         if let Some((max, source)) = ancestors
@@ -227,8 +245,13 @@ pub fn cmd_spawn(
                 |row| row.get(0),
             )?;
             if count >= u64::from(max) {
+                let guidance = if actor.id == run.root_node_id {
+                    format!("amend the limiting budget on {source} if more children are needed")
+                } else {
+                    format!("have the limiting node's parent or root amend the budget on {source} if more children are needed")
+                };
                 return Err(budget_exceeded(&parent.id, "max_children", count, max.into(), source,
-                    "cancel an unneeded child or ask the parent or root to amend the limiting contract"));
+                    &format!("max_children counts all non-cancelled children, including done children; {guidance}")));
             }
         }
 
@@ -259,7 +282,7 @@ pub fn cmd_spawn(
             &now,
         )?;
         let node = db::get_node(tx, &id)?;
-        Ok(spawn_output(state_dir, &node, false))
+        Ok(spawn_output(state_dir, &parent.id, &node, false))
     })
 }
 
@@ -305,11 +328,29 @@ pub fn cmd_resume(
         let schedule = db::evaluate_subtree_schedule(tx, &node.id)?;
         let entry = &schedule[&node.id];
         if !entry.own_blockers_empty() {
+            let mut blockers = Vec::new();
+            if !entry.open_ask_ids.is_empty() {
+                blockers.push(format!("open asks [{}]", entry.open_ask_ids.join(", ")));
+            }
+            if !entry.unsatisfied_deps.is_empty() {
+                blockers.push(format!(
+                    "unsatisfied dependencies [{}]",
+                    entry.unsatisfied_deps.join(", ")
+                ));
+            }
+            let guidance = if entry.has_cancelled_dep {
+                "cancelled dependencies cannot complete; end this turn so the parent can resolve them via vlv amend --drop-after or vlv cancel"
+            } else {
+                "wait for the blockers to clear"
+            };
             return Err(VlvError::rule_rejected(
                 "NOT_READY",
-                format!("cannot resume {}: open asks [{}], unsatisfied dependencies [{}]; wait for answers and completed dependencies, or ask the parent to resolve broken dependencies",
-                    node.id, entry.open_ask_ids.join(", "), entry.unsatisfied_deps.join(", ")),
-                json!({"node_id": node.id, "open_ask_ids": entry.open_ask_ids, "unsatisfied_deps": entry.unsatisfied_deps}),
+                format!(
+                    "cannot resume {}: {}; {guidance}",
+                    node.id,
+                    blockers.join(", ")
+                ),
+                json!({"node_id": node.id, "open_ask_ids": entry.open_ask_ids, "unsatisfied_deps": entry.unsatisfied_deps, "has_cancelled_dep": entry.has_cancelled_dep}),
             ));
         }
 
@@ -344,6 +385,15 @@ pub fn cmd_resume(
         if node.status == NodeStatus::Active && !(entry.just_unblocked || entry.needs_attention) {
             result.warnings.push(warning("RECLAIMED_ACTIVE_NODE",
                 format!("reclaimed active node {} at attempt {attempt}; earlier workers can no longer write to this node", node.id)));
+        }
+        if notes.omitted > 0 {
+            result.warnings.push(warning(
+                "NOTES_TRUNCATED",
+                format!(
+                    "{} older note(s) omitted; run vlv note list --node {} to inspect them",
+                    notes.omitted, node.id
+                ),
+            ));
         }
         Ok(result)
     })
