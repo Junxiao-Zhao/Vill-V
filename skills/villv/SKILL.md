@@ -70,7 +70,7 @@ Select your entry command strictly by what you received:
    - **Recovery payloads (`resume` and `show`)**:
      - `resume <id> --attempt <expected> [--notes-limit <n>] --as <id>` (default `--notes-limit 10`) returns the new `attempt`, `contract_version`, `retry_count`, `contract`, `last_report` (with `last_report_attempt`), all own answered `asks`, applicable `notes`, `omitted_notes`, direct children report summaries, and `recent_events`.
      - `show <id> [--notes-limit <n>]` (default `--notes-limit 10`) returns the full read-only node state: `contract`, `status`, `attempt`, `retry_count`, `contract_version`, full `last_report` (with `last_report_attempt`), `deps`, all own `asks` (untruncated), applicable `notes`, `omitted_notes`, non-`cancelled` subtree Q&A summary, and recent `events`.
-     - **Truncated notes (`omitted_notes > 0`)**: Whenever `resume` or `show` reports `omitted_notes > 0`, follow §7's `note list --node <id>` recovery procedure.
+     - **Truncated notes (`omitted_notes > 0` / `NOTES_TRUNCATED`)**: Whenever `resume` or `show` reports `omitted_notes > 0` (emitting warning `NOTES_TRUNCATED`), follow §7's `note list --node <id>` recovery procedure.
      - **Distinguishing prior vs. current reports**: Compare `last_report_attempt` against your current `attempt`. When `last_report_attempt < attempt` (for example after `retry` or reclaim), `last_report` is historical context from an earlier attempt rather than a report submitted by the current turn.
 3. **Fresh `root` launch (user starts directly with no node ID)**:
    - Choose `--max-depth` from the topology contract in [adapters.md](adapters.md) §1 — default to `--max-depth 1` on flat hosts (omit or raise `--max-depth` only when the active harness satisfies both `depth >= 2` nesting preconditions):
@@ -176,7 +176,7 @@ Every write command enforces these 6 axioms inside SQLite transactions:
 
 - **Omitting `<P>`**: `0` active runs → empty; `1` active run → defaults to its `root`; `>= 2` active runs → `AMBIGUOUS_ACTIVE_RUN` (exit `3`, listing `candidate_roots`).
 - **When `P.status != active`**: returns empty buckets.
-- **Top-level fields**: `parent_id`, `parent_status`, `parent_open_asks`, and `can_report_done: bool` (`true` iff `P.status == active`, `0` open asks across the entire subtree, and zero `pending | active | failed` descendants). **Never infer completion merely from empty scheduling buckets.**
+- **Top-level fields**: `parent_id`, `parent_status`, `parent_open_asks`, and `can_report_done: bool` (`true` iff `P.status == active`, `0` open asks across the entire subtree, and zero `pending | active | failed` descendants; when `parent_open_asks > 0` withholds `ready_to_start` children, `next` emits warning `PARENT_OPEN_ASKS_BLOCKING`). **Never infer completion merely from empty scheduling buckets.**
 
 ### Pure Predicates & 4 Orthogonal Buckets
 
@@ -233,7 +233,7 @@ Do not hand-write custom dispatch templates: forward `spawn`'s returned `data.br
   vlv --state <dir> ask <self> [--attempt <n>] --question "<q>" [--option "<opt>"]... [--context-ref "<ref>"]... --as <self>
   ```
   Every `ask` is a blocking gate, keeps the node `status = active`, records `attempt = node.attempt`, and fires the notification hook after commit (global default `VLV_NOTIFY` env var, overridden per run by `init --notify <cmd>`). The hook runs with a 5-second timeout (use absolute paths across worktrees) and receives 5 env vars: `VLV_ASK_ID`, `VLV_NODE_ID`, `VLV_RUN_ID`, `VLV_QUESTION`, and `VLV_STATE`. Inspect `notify_triggered` and `notify_succeeded` in `ask`'s JSON `data` plus `warnings` (`NOTIFY_HOOK_FAILED`); hook failure never rolls back the persisted ask. Because `VLV_NOTIFY` is read in the **asking worker's environment**, configure `init --notify <cmd>` whenever a host strips custom env vars from child workers. Follow-up `ask`s are allowed even while `own_open_asks > 0`.
-- **Inbox (`tree`) & zero-cost overnight suspension**: When `root` knows its run, inspect unanswered asks via `vlv --state <dir> tree --run <run_id>` (or `tree --node <root_id>`); reserve bare `vlv --state <dir> tree` for cold-restart identity recovery or inspecting all active runs (`tree --all` includes completed runs). Once no dispatchable or live work remains and only `open_asks` block progress, `root` presents the consolidated `open_asks` to the human, invites a reply in `root`, and **ends its turn cleanly at zero cost**.
+- **Inbox (`tree`) & zero-cost overnight suspension**: When `root` knows its run, inspect unanswered asks via `vlv --state <dir> tree --run <run_id>` (or `tree --node <root_id>`); reserve bare `vlv --state <dir> tree` for cold-restart identity recovery or inspecting all active runs (`tree --all` includes completed runs; bare `tree` emits warning `NO_ACTIVE_RUNS` when no active runs remain while terminal runs exist). Once no dispatchable or live work remains and only `open_asks` block progress, `root` presents the consolidated `open_asks` to the human, invites a reply in `root`, and **ends its turn cleanly at zero cost**.
 - **Answer (`root` only)**: When the human replies, `root` (`status == active`) records:
   ```sh
   vlv --state <dir> answer <ask_id> [--attempt <n>] --text "<str>" [--option "<str>"] [--artifact "<str>"]... [--rationale "<str>"] --as <root_id>
@@ -253,7 +253,7 @@ vlv --state <dir> note list [--run <run_id>] [--node <node_id>] [--scope run|sub
 - **Scope & `note list` defaults**: `note add` defaults to `run` (visible across the entire run; `root` adding a `run`-scoped note on a non-`root` node emits an informational warning), while `--scope subtree` limits visibility to `<target_node>` and its descendants. On `note list` (default `--limit 50`):
   - Omitting both `--run` and `--node` when `>= 2` active runs exist returns `AMBIGUOUS_ACTIVE_RUN` (exit `3`).
   - Omitting `--node` returns **`run`-scoped notes only** (pass `--node <node_id>` to inspect `subtree`-scoped notes; `--scope subtree` requires `--node`).
-  - Whenever `resume` or `show` reports `omitted_notes > 0`, query `vlv --state <dir> note list --node <id> [--topic "<tag>"]` (filtering by `--topic` when known; if `note list` itself still reports `omitted > 0`, re-run with `--limit <total_matching>`).
+  - Whenever `resume` or `show` reports `omitted_notes > 0`, query `vlv --state <dir> note list --node <id> [--topic "<tag>"]` (filtering by `--topic` when known; if `note list` itself reports `omitted > 0` with warning `NOTES_TRUNCATED`, re-run with `--limit <total_matching>`).
 - **Author & target**: `author_node_id` records the real `actor` (`actor == target` when `target` is `active`, OR `actor == run.root_node_id`). Target may be `pending | active | failed`.
 - **Authoritative `--supersedes` rule**: `--supersedes <old_id>` is permitted ONLY for `root` or the original `author_node_id`, in the same `run_id`, with the same `scope` and mount `node_id` (unauthorized cross-author, cross-run, or mismatched `scope` / mount `node_id` returns `GUARDRAIL_VIOLATION`, exit `3`), when `<old_id>` has not already been superseded (`CONFLICT`, exit `5`). `root` may supersede a `run`-scoped note even if its mount node is `done | cancelled`. Another worker wishing to correct or refine a peer's note MUST append a new note (never `--supersedes` another author's note) or ask `root` to supersede it.
 
@@ -274,13 +274,13 @@ vlv --state <dir> note list [--run <run_id>] [--node <node_id>] [--scope run|sub
 | | `retry` | `retry <target> [--reason "<t>"] --as <actor> [--attempt <n>]` |
 | | `cancel` | `cancel <target> [--reason "<t>"] --as <actor> [--attempt <n>]` |
 | | `amend` | `amend <target> [--contract <f\|->] [--expected-contract-version <v>] [--drop-after <id>]... [--add-after <id>]... --as <parent_or_root> [--attempt <n>]` |
-| **Human Gate & Knowledge (3)** | `ask` | `ask <self> --question "<q>" [--option "<o>"]... [--context-ref "<r>"]... --as <self> [--attempt <n>]` |
+| **Human-in-the-Loop & Knowledge (3)** | `ask` | `ask <self> --question "<q>" [--option "<o>"]... [--context-ref "<r>"]... --as <self> [--attempt <n>]` |
 | | `answer` | `answer <ask_id> [--attempt <n>] --text "<t>" [--option "<o>"] [--artifact "<r>"]... [--rationale "<r>"] --as <root>` |
 | | `note` | `note add <node> --content "<t>" [--scope run\|subtree] [--topic "<tag>"] [--supersedes <id>] --as <actor> [--attempt <n>]` / `note list [--run <run_id>] [--node <node_id>] [--scope run\|subtree] [--topic "<tag>"] [--include-superseded] [--limit <n>]` |
 
 ### Pure JSON Envelopes
 
-In default JSON mode, stdout is a single JSON object (`vlv_schema: "vlv/v0.1"`); pass `--human` only for human-readable display, never when parsing output.
+Every `vlv` command execution (success or error) outputs a single valid `vlv/v0.1` JSON object on stdout (compact single-line when piped or non-TTY; pretty-printed on interactive TTYs). Explicit informational help and version queries (`--help`, `-h`, `help`, `--version`, `-V`) output plain text; outside those informational queries, the only two non-JSON CLI outcomes are bare `vlv` on an interactive TTY (prints help text, exit `2`) and launcher binary resolution failure before invoking `vlv` (writes diagnostics to stderr, exit `1`).
 
 - **Success**:
   `{"vlv_schema": "vlv/v0.1", "ok": true, "command": "...", "data": {...}, "warnings": [...]}`
@@ -289,12 +289,12 @@ In default JSON mode, stdout is a single JSON object (`vlv_schema: "vlv/v0.1"`);
 
 ### Agent-First 3-Part Diagnostic Errors & Reactions
 
-Every non-zero failure returns `code`, an actionable `message` (naming the blocking fact and next action), and structured `details` so you do not need follow-up diagnostic queries:
+Every JSON error envelope returns `code`, an actionable `message` (naming the blocking fact and next action), and structured `details` so you do not need follow-up diagnostic queries:
 
 | Error `code` | Exit | Meaning & Agent Reaction |
 | :--- | :---: | :--- |
-| `USAGE_ERROR` | `2` | Missing/invalid CLI flags (e.g., omitted `--attempt` or `--contract-version`) or unreadable/invalid JSON input from `--contract` / `--file` (including `-` stdin). Fix invocation syntax or input and re-run. |
-| `NOT_READY` | `3` | Unanswered `open_ask_ids`, unmet `--after` dependencies, or parent not ready. Wait for `root` to answer, end turn cleanly, or follow `details.open_ask_ids`. |
+| `USAGE_ERROR` | `2` | Missing/invalid CLI flags (e.g., omitted `--attempt` or `--contract-version`) or unreadable/invalid JSON input from `--contract` / `--file` (including `-` stdin). Fix invocation syntax or input and re-run, **except** if a non-`root` worker has lost its `--attempt` credential: end turn immediately for parent recovery (never fabricate an attempt or copy one from `show`/`next`). |
+| `NOT_READY` | `3` | Unanswered `open_ask_ids`, unmet `--after` dependencies, or unready parent. For `open_ask_ids`, non-`root` workers wait for `root` and end their turn cleanly while `root` inspects `tree` and calls `answer`; for unmet `--after` dependencies or an unready parent, wait for the reported blocker (or if a dependency is `cancelled` / `broken_dep`, end turn cleanly for parent `amend --drop-after` / `cancel` recovery). |
 | `INVALID_STATUS` | `3` | Action forbidden in current node state (e.g., writing to `done`/`cancelled`, or `pending` calling anything other than `resume`). Inspect `show`/`tree` instead of retrying the invalid write. |
 | `ACTIVE_DESCENDANTS` | `3` | `report` or `fail` blocked by `pending \| active` (or `failed` on `report done`) descendants listed in `details.active_descendants`. Wait for descendants or `cancel` / `fail --cascade` first. |
 | `ACTIVE_RUN_EXISTS` | `3` | `init` called without `--new-run` while an active run already exists. Inspect existing runs via `tree` / `show`, or pass `--new-run` explicitly. |
@@ -311,6 +311,7 @@ Every non-zero failure returns `code`, an actionable `message` (naming the block
 ### Exit Codes
 
 - `0`: Success
+- `1`: Launcher binary resolution failure (stderr diagnostic, before `vlv` runs)
 - `2`: Usage error (`USAGE_ERROR`)
 - `3`: Rule or storage rejection (`NOT_READY`, `INVALID_STATUS`, `ACTIVE_DESCENDANTS`, `ACTIVE_RUN_EXISTS`, `BUDGET_EXCEEDED`, `GUARDRAIL_VIOLATION`, `DEPENDENCY_CYCLE`, `AMBIGUOUS_ACTIVE_RUN`, `UNSUPPORTED_SCHEMA_VERSION`, `DATABASE_ERROR`, `IO_ERROR`)
 - `4`: Not found (`NOT_FOUND`)

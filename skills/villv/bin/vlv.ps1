@@ -7,8 +7,8 @@ $pipelineInput = if ($hasPipelineInput) { @($input) } else { @() }
 $requiredRange = '>=0.1.0, <0.2.0'
 $workingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
 
-function Stop-Launcher([string]$Reason) {
-    [Console]::Error.WriteLine("vlv launcher: No valid vlv ($requiredRange) found: $Reason.")
+function Stop-Launcher([string]$Headline) {
+    [Console]::Error.WriteLine("vlv launcher: $Headline")
     [Console]::Error.WriteLine('Build or install locally with cargo install --path . or cargo build --release.')
     [Console]::Error.WriteLine('Or set VLV_BIN to your local binary, for example $env:VLV_BIN = "C:\path\to\vlv.exe".')
     exit 1
@@ -35,12 +35,27 @@ function Resolve-PhysicalPath([IO.FileSystemInfo]$Item, [int]$Depth = 0) {
     return [IO.Path]::Combine($physicalParent, $Item.Name)
 }
 
-function Find-CompatibleBinary([string]$Path) {
+function Test-CompatibleBinary([string]$Path) {
     try {
         $file = Get-Item -LiteralPath $Path -Force
-        if ($file -isnot [IO.FileInfo] -or ![IO.File]::Exists($file.FullName) -or
-            (Resolve-PhysicalPath $file) -eq $launcherPath) {
-            return
+    }
+    catch [System.Management.Automation.ItemNotFoundException],
+          [System.Management.Automation.DriveNotFoundException],
+          [System.Management.Automation.ProviderNotFoundException] {
+        return @{ Ok = $false; Reason = "$Path does not exist" }
+    }
+    catch [System.ArgumentException], [System.IO.IOException], [System.UnauthorizedAccessException] {
+        return @{ Ok = $false; Reason = "${Path} cannot be resolved: $($_.Exception.Message)" }
+    }
+    if ($file -isnot [IO.FileInfo]) {
+        return @{ Ok = $false; Reason = "$Path is not a regular executable file" }
+    }
+    if (![IO.File]::Exists($file.FullName)) {
+        return @{ Ok = $false; Reason = "$Path does not exist (or target cannot be resolved)" }
+    }
+    try {
+        if ((Resolve-PhysicalPath $file) -eq $launcherPath) {
+            return @{ Ok = $false; Reason = "$Path points to the launcher itself" }
         }
     }
     catch [System.ArgumentException],
@@ -49,7 +64,7 @@ function Find-CompatibleBinary([string]$Path) {
           [System.Management.Automation.ProviderNotFoundException],
           [System.IO.IOException],
           [System.UnauthorizedAccessException] {
-        return
+        return @{ Ok = $false; Reason = "${Path} cannot be resolved: $($_.Exception.Message)" }
     }
 
     $info = [System.Diagnostics.ProcessStartInfo]::new()
@@ -66,7 +81,7 @@ function Find-CompatibleBinary([string]$Path) {
         $probe = [System.Diagnostics.Process]::Start($info)
     }
     catch [System.ComponentModel.Win32Exception] {
-        return
+        return @{ Ok = $false; Reason = "${Path} could not start --version: $($_.Exception.Message)" }
     }
     try {
         $probe.StandardInput.Close()
@@ -75,7 +90,7 @@ function Find-CompatibleBinary([string]$Path) {
         $probe.WaitForExit()
         [void]$stderrDrain.GetAwaiter().GetResult()
         if ($probe.ExitCode -ne 0) {
-            return
+            return @{ Ok = $false; Reason = "$Path --version exited with status $($probe.ExitCode)" }
         }
     }
     finally {
@@ -88,8 +103,14 @@ function Find-CompatibleBinary([string]$Path) {
     if ($semver.Success -and
         !($semver.Groups['patch'].Value -eq '0' -and $prerelease) -and
         $prerelease -notmatch '(^|\.)0[0-9]+(\.|$)') {
-        return $file.FullName
+        return @{ Ok = $true; Path = $file.FullName }
     }
+    return @{ Ok = $false; Reason = "$Path --version output does not match required range ($requiredRange)" }
+}
+
+function Find-CompatibleBinary([string]$Path) {
+    $result = Test-CompatibleBinary $Path
+    if ($result.Ok) { return $result.Path }
 }
 
 function Invoke-Vlv([string]$FilePath, [string[]]$Arguments, [bool]$HasPipelineInput, [object[]]$PipelineInput) {
@@ -120,12 +141,11 @@ function Invoke-Vlv([string]$FilePath, [string[]]$Arguments, [bool]$HasPipelineI
 $launcherPath = Resolve-PhysicalPath (Get-Item -LiteralPath $PSCommandPath -Force)
 
 if ($env:VLV_BIN) {
-    $bin = Find-CompatibleBinary $env:VLV_BIN
-    if (!$bin) {
-        [Console]::Error.WriteLine("vlv launcher: VLV_BIN ($env:VLV_BIN) must point to a regular executable distinct from the launcher and pass the --version check ($requiredRange).")
-        exit 1
+    $result = Test-CompatibleBinary $env:VLV_BIN
+    if (!$result.Ok) {
+        Stop-Launcher "VLV_BIN: $($result.Reason)"
     }
-    Invoke-Vlv $bin $args $hasPipelineInput $pipelineInput
+    Invoke-Vlv $result.Path $args $hasPipelineInput $pipelineInput
 }
 
 if ($env:Path) {
@@ -172,4 +192,4 @@ if ($cargoHome) {
     }
 }
 
-Stop-Launcher 'not found in VLV_BIN, Path, target\{release,debug}, or CARGO_HOME\bin'
+Stop-Launcher "No valid vlv ($requiredRange) found: not found in VLV_BIN, Path, target\{release,debug}, or CARGO_HOME\bin."

@@ -1,6 +1,32 @@
 #!/bin/sh
 [ "${VLV_LAUNCHER_PROBING:-}" = "1" ] && exit 1
 
+path_basename() {
+    path=$1
+    while [ "${path%/}" != "$path" ] && [ "$path" != / ]; do path=${path%/}; done
+    case $path in /) printf '/\n' ;; *) printf '%s\n' "${path##*/}" ;; esac
+}
+
+path_dirname() {
+    path=$1
+    while [ "${path%/}" != "$path" ] && [ "$path" != / ]; do path=${path%/}; done
+    case $path in
+        /) printf '/\n' ;;
+        */*) path=${path%/*}; while [ "${path%/}" != "$path" ]; do path=${path%/}; done; printf '%s\n' "${path:-/}" ;;
+        *) printf '.\n' ;;
+    esac
+}
+
+run_tool() {
+    tool=$1
+    shift
+    if command -v "$tool" >/dev/null 2>&1; then
+        "$tool" "$@"
+    else
+        command -p "$tool" "$@"
+    fi
+}
+
 required_range='>=0.1.0, <0.2.0'
 case $0 in
     /*) launcher=$0 ;;
@@ -14,18 +40,18 @@ case $0 in
 esac
 
 symlink_hops=0
-while [ -L "$launcher" ] && [ "$symlink_hops" -lt 40 ] && command -v readlink >/dev/null 2>&1; do
-    symlink_target=$(readlink "$launcher") || break
+while [ -L "$launcher" ] && [ "$symlink_hops" -lt 40 ]; do
+    symlink_target=$(run_tool readlink "$launcher" 2>/dev/null) || break
     case $symlink_target in
         /*) launcher=$symlink_target ;;
-        *) launcher=$(dirname "$launcher")/$symlink_target ;;
+        *) launcher=$(path_dirname "$launcher")/$symlink_target ;;
     esac
     symlink_hops=$((symlink_hops + 1))
 done
 
-launcher_dir=$(cd -P "$(dirname "$launcher")" 2>/dev/null && pwd -P) || launcher_dir=
+launcher_dir=$(cd -P "$(path_dirname "$launcher")" 2>/dev/null && pwd -P) || launcher_dir=
 if [ -n "$launcher_dir" ]; then
-    launcher_abs=${launcher_dir%/}/$(basename "$launcher")
+    launcher_abs=${launcher_dir%/}/$(path_basename "$launcher")
 else
     launcher_abs=$launcher
 fi
@@ -34,26 +60,42 @@ diagnostic() {
     printf 'vlv launcher: %s\n' "$1" >&2
 }
 
-unavailable() {
-    diagnostic "No valid vlv ($required_range) found: $1."
+print_hint() {
     printf '%s\n' \
         'Build or install locally with cargo install --path . or cargo build --release.' \
         'Or set VLV_BIN=/path/to/vlv to use a local binary.' >&2
+}
+
+unavailable() {
+    diagnostic "No valid vlv ($required_range) found: $1."
+    print_hint
     exit 1
 }
 
 validate_candidate() {
-    if [ ! -f "$1" ] || [ ! -x "$1" ]; then
-        diagnostic "$1 is not a regular executable file"
+    if [ ! -e "$1" ]; then
+        diagnostic "$1 does not exist (or symlink target cannot be resolved)"
         return 1
     fi
-    # cmp follows symlinks and also skips byte-identical copies of this launcher.
-    if [ -r "$launcher_abs" ] && cmp -s "$launcher_abs" "$1" 2>/dev/null; then
-        diagnostic "$1 points to the launcher"
+    if [ ! -f "$1" ]; then
+        diagnostic "$1 is not a regular executable file (not a regular file)"
         return 1
     fi
-    if ! version=$(VLV_LAUNCHER_PROBING=1 "$1" --version </dev/null 2>/dev/null) ||
-        ! printf '%s\n' "$version" | LC_ALL=C awk '
+    if [ ! -x "$1" ]; then
+        diagnostic "$1 is not executable"
+        return 1
+    fi
+    if run_tool cmp -s -- "$launcher_abs" "$1" 2>/dev/null; then
+        diagnostic "$1 points to the launcher itself"
+        return 1
+    fi
+    version=$(VLV_LAUNCHER_PROBING=1 "$1" --version </dev/null 2>/dev/null)
+    probe_status=$?
+    if [ "$probe_status" -ne 0 ]; then
+        diagnostic "$1 --version exited with status $probe_status"
+        return 1
+    fi
+    printf '%s\n' "$version" | (export LC_ALL=C; run_tool awk '
             NF {
                 if (++lines > 1) exit
                 sub(/^[[:space:]]+/, "")
@@ -69,8 +111,13 @@ validate_candidate() {
                 valid = 1
             }
             END { exit !(lines == 1 && valid) }
-        '; then
-        diagnostic "$1 failed the --version check (required $required_range)"
+        ' 2>/dev/null)
+    semver_status=$?
+    if [ "$semver_status" -eq 127 ]; then
+        diagnostic "cannot validate $1 --version output (awk not found)"
+        return 1
+    elif [ "$semver_status" -ne 0 ]; then
+        diagnostic "$1 --version output does not match required range ($required_range)"
         return 1
     fi
 }
@@ -90,7 +137,7 @@ if [ -n "${VLV_BIN:-}" ]; then
     if validate_candidate "$bin"; then
         run_vlv "$bin" "$@"
     fi
-    diagnostic 'VLV_BIN must point to a compatible vlv binary'
+    print_hint
     exit 1
 fi
 

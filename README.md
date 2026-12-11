@@ -35,8 +35,9 @@ As a **Pure Task State Machine**, `vlv` separates **durable task state** (5 pure
   - **`own_open_asks` gate & `root`-only human interaction**: Blocking `ask` keeps the asking node `active`, surfaces in `vlv tree` `open_asks`, restricts non-`root` writes while open, and is answered exclusively by `root` (`answer ... --as <root_id>`). Once all open asks and blockers on the node clear (`own_blockers_empty`), `vlv next` sets `just_unblocked` until `resume` advances `attempt`.
   - **`vlv next` scheduling truth**: Returns 4 orthogonal buckets (`ready_to_start`, `active`, `needs_action` [`failed` + `broken_dep`], `waiting_deps`) plus `can_report_done: bool`.
 - **Composable Patterns (`patterns/*.md`)**: Express fan-out, `--after` DAG pipelines, note-backed review loops, best-of-N competitions, and parallel exploration without modifying `vlv` itself.
-- **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode (`synchronous = NORMAL`: survives process crashes, though it does not guarantee the very last committed transaction on sudden OS/machine power loss) with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 2` (rejects incompatible schema versions with `UNSUPPORTED_SCHEMA_VERSION`; use a fresh `--state <dir>`). Outputs a single JSON object (`vlv_schema: "vlv/v0.1"`, `ok`, `command`, `data` or `error`, `warnings`), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes:
+- **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode (`synchronous = NORMAL`: survives process crashes, though it does not guarantee the very last committed transaction on sudden OS/machine power loss) with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 2` (rejects incompatible schema versions with `UNSUPPORTED_SCHEMA_VERSION`; use a fresh `--state <dir>`). Every command execution outputs a single valid `vlv/v0.1` JSON object on stdout (`vlv_schema: "vlv/v0.1"`, `ok`, `command`, `data` or `error`, `warnings`; compact single-line when piped or non-TTY, pretty-printed on interactive TTYs), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes. Explicit informational help and version queries (`--help`, `-h`, `help`, `--version`, `-V`) return plain text; outside those queries, the only two non-JSON outcomes are bare `vlv` on an interactive TTY (prints help, exit `2`) and launcher binary resolution failure before invoking `vlv` (writes diagnostics to stderr, exit `1`):
   - `0` — Success
+  - `1` — Launcher binary resolution failure (writes diagnostics to stderr before `vlv` runs)
   - `2` — Usage error (`USAGE_ERROR`, including missing mandatory `--attempt` or `--contract-version`)
   - `3` — Rule or storage rejection (`NOT_READY`, `INVALID_STATUS`, `ACTIVE_DESCENDANTS`, `ACTIVE_RUN_EXISTS`, `BUDGET_EXCEEDED`, `GUARDRAIL_VIOLATION`, `DEPENDENCY_CYCLE`, `AMBIGUOUS_ACTIVE_RUN`, `UNSUPPORTED_SCHEMA_VERSION`, `DATABASE_ERROR`, `IO_ERROR`)
   - `4` — Not found (`NOT_FOUND`)
@@ -57,11 +58,11 @@ All commands in [skills/villv/SKILL.md](skills/villv/SKILL.md) and `patterns/*.m
 Build `vlv` locally from source:
 
 ```bash
-# Option A: build release binary and point VLV_BIN at it
+# Build release binary and point VLV_BIN at it
 cargo build --release
 export VLV_BIN=/path/to/villv/target/release/vlv
 
-# Option B: install onto PATH (~/.cargo/bin)
+# Or install onto PATH (~/.cargo/bin)
 cargo install --path . --force
 ```
 
@@ -84,7 +85,7 @@ export VLV_BIN=/path/to/villv/target/release/vlv
 
 `bin/vlv` and `bin/vlv.ps1` (PowerShell 7.3+ `pwsh` on Windows) validate semver `>=0.1.0, <0.2.0` (rejecting `0.1.0-*` pre-releases), suppress `--version` noise so stdout stays clean JSON, export `VLV_LAUNCHER` (canonical absolute path to the launcher), forward `vlv` JSON output cleanly, and preserve exit codes verbatim:
 
-1. **`VLV_BIN`**: Explicit binary path override. Must exist, be executable, not resolve to the launcher itself, and pass `--version` (`>=0.1.0, <0.2.0`); fails fast to stderr otherwise.
+1. **`VLV_BIN`**: Explicit binary path override. Must exist, be a regular executable file, not resolve to the launcher itself, and pass `--version` within `>=0.1.0, <0.2.0`; otherwise fails fast to stderr with specific diagnostics (missing/non-executable, self-reference, non-zero `--version` exit, or version outside `>=0.1.0, <0.2.0`) and exits `1`.
 2. **`PATH` scan**: First executable `vlv` (`vlv.exe` on Windows) on `PATH` (skipping the launcher itself) matching `>=0.1.0, <0.2.0`.
 3. **Local Cargo build outputs & Cargo bin**: `<repo_root>/target/release/vlv`, `<repo_root>/target/debug/vlv`, and `${CARGO_HOME:-$HOME/.cargo}/bin/vlv` (with `.exe` on Windows).
 4. **Fallback error**: Prints `cargo install --path .`, `cargo build --release`, and `VLV_BIN` instructions to stderr and exits `1`.
