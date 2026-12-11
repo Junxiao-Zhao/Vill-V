@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use rusqlite::Transaction;
 use serde_json::json;
 
@@ -5,6 +7,7 @@ use crate::{
     db::{get_node, is_ancestor, own_open_asks},
     error::VlvError,
     model::{NodeRecord, NodeStatus, RunRecord},
+    protocol::format_command,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +45,7 @@ impl WriteAction<'_> {
 
 pub fn authorize_write(
     tx: &Transaction<'_>,
+    state_dir: &Path,
     actor_opt: Option<&str>,
     attempt_opt: Option<u64>,
     target_run: &RunRecord,
@@ -126,15 +130,52 @@ pub fn authorize_write(
     };
     if !allowed_actor {
         let mut details = violation_details();
+        let show_target = format_command(state_dir, &format!("show {target_id}"));
         let message = if action == FailNode && target_is_root {
             details["reason"] = json!("root_cannot_be_failed");
             if self_target {
-                format!("cannot fail root {target_id}; root has no strict ancestor. Use vlv report {target_id} --status failed --summary \"...\" --as {target_id}. Use vlv cancel {target_id} --as {target_id} only to discard the entire run")
+                if actor.status.is_terminal() {
+                    format!(
+                        "cannot fail root {target_id}; it is terminal ({}); inspect via {show_target}",
+                        actor.status.as_str()
+                    )
+                } else if actor.status == Failed {
+                    let retry_cmd =
+                        format_command(state_dir, &format!("retry {target_id} --as {target_id}"));
+                    format!("cannot fail root {target_id}; it is already failed. Inspect via {show_target} or use {retry_cmd} to retry")
+                } else if let Some(expected) =
+                    attempt_opt.filter(|expected| *expected != actor.attempt)
+                {
+                    format!("cannot fail root {target_id}; root has no strict ancestor, and --attempt {expected} does not match current attempt {}. Inspect via {show_target}", actor.attempt)
+                } else {
+                    let report_cmd = format_command(
+                        state_dir,
+                        &format!(
+                            "report {target_id} --status failed --summary \"...\" --as {target_id}"
+                        ),
+                    );
+                    let cancel_cmd =
+                        format_command(state_dir, &format!("cancel {target_id} --as {target_id}"));
+                    format!("cannot fail root {target_id}; root has no strict ancestor. Use {report_cmd}. Use {cancel_cmd} only to discard the entire run")
+                }
             } else {
                 format!("actor {actor_id} cannot fail root {target_id}; the fail command requires a strict ancestor")
             }
         } else if action == FailNode && self_target {
-            format!("fail is for strict ancestors; to fail yourself, run vlv report {target_id} --status failed --summary \"...\" --attempt <attempt> --as {target_id}")
+            if actor.status == Active {
+                let report_cmd = format_command(
+                    state_dir,
+                    &format!("report {target_id} --status failed --summary \"...\" --attempt <attempt> --as {target_id}"),
+                );
+                format!("fail is for strict ancestors; to fail yourself, run {report_cmd}")
+            } else if actor.status == Pending {
+                format!("fail is for strict ancestors; node {target_id} is pending, so inspect via {show_target} or claim it via your dispatch brief before reporting failure")
+            } else {
+                format!(
+                    "fail is for strict ancestors; node {target_id} is already {}; inspect via {show_target}",
+                    actor.status.as_str()
+                )
+            }
         } else {
             format!(
                 "actor {actor_id} cannot {command} for {target_id}; invoke it as {}",
@@ -149,10 +190,17 @@ pub fn authorize_write(
     }
 
     if action == ResumeSelf && is_root {
+        let show_root = format_command(state_dir, &format!("show {actor_id}"));
         let guidance = match actor.status {
-            Active => format!("use vlv show {actor_id} to recover context"),
-            Failed => format!("use vlv retry {actor_id} --as {actor_id} to retry or vlv show {actor_id} to inspect it"),
-            NodeStatus::Done | NodeStatus::Cancelled => format!("it is terminal; use vlv show {actor_id} to inspect it"),
+            Active => format!("use {show_root} to recover context"),
+            Failed => {
+                let retry_root =
+                    format_command(state_dir, &format!("retry {actor_id} --as {actor_id}"));
+                format!("use {retry_root} to retry or {show_root} to inspect it")
+            }
+            NodeStatus::Done | NodeStatus::Cancelled => {
+                format!("it is terminal; use {show_root} to inspect it")
+            }
             Pending => unreachable!("a root node cannot be pending"),
         };
         return Err(VlvError::rule_rejected(
@@ -166,7 +214,7 @@ pub fn authorize_write(
         RetryNode | CancelNode if is_root && self_target => &[Active, Failed],
         _ => &[Active],
     };
-    require_status(&actor, command, allowed)?;
+    require_status(&actor, state_dir, command, allowed)?;
 
     match attempt_opt {
         Some(expected) if expected != actor.attempt => {
@@ -200,7 +248,7 @@ pub fn authorize_write(
         let open_ask_ids = own_open_asks(tx, actor_id)?;
         if !open_ask_ids.is_empty() {
             let guidance = if is_root {
-                root_open_asks_guidance(&target_run.id, root_id)
+                root_open_asks_guidance(state_dir, &target_run.id, root_id)
             } else {
                 "wait for the root node to answer or end this turn".into()
             };
@@ -218,18 +266,28 @@ pub fn authorize_write(
     Ok(actor)
 }
 
-pub(crate) fn root_open_asks_guidance(run_id: &str, root_id: &str) -> String {
-    format!("inspect open asks via vlv tree --run {run_id} and record the human's answer with vlv answer <ask_id> --text \"...\" --as {root_id}")
+pub(crate) fn root_open_asks_guidance(state_dir: &Path, run_id: &str, root_id: &str) -> String {
+    let tree_cmd = format_command(state_dir, &format!("tree --run {run_id}"));
+    let answer_cmd = format_command(
+        state_dir,
+        &format!("answer <ask_id> --text \"...\" --as {root_id}"),
+    );
+    format!("inspect open asks via {tree_cmd} and record the human's answer with {answer_cmd}")
 }
 
 pub(crate) fn require_status(
     node: &NodeRecord,
+    state_dir: &Path,
     command: &str,
     allowed: &[NodeStatus],
 ) -> Result<(), VlvError> {
     if !allowed.contains(&node.status) {
         let guidance = if node.status == NodeStatus::Pending && allowed == [NodeStatus::Active] {
-            format!("if you hold a dispatch brief for this attempt, claim it first via vlv resume {0} --attempt <expected> --as {0} (otherwise end this turn for parent recovery)", node.id)
+            let resume_cmd = format_command(
+                state_dir,
+                &format!("resume {0} --attempt <expected> --as {0}", node.id),
+            );
+            format!("if you hold a dispatch brief for this attempt, claim it first via {resume_cmd} (otherwise end this turn for parent recovery)")
         } else if node.status.is_terminal() {
             "the node is terminal and immutable; do not retry".into()
         } else {

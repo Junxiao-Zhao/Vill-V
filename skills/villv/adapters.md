@@ -106,7 +106,7 @@ A parent waking without a terminal `report` MUST distinguish two mutually exclus
 
 ### Dispatch Brief Forwarding
 
-Do not hand-write custom dispatch templates: parents MUST forward `spawn`'s returned `data.brief` verbatim when launching a child unit. Append at most one host-level wakeup line ONLY when the host execution primitive lacks native parent callbacks (per §2). If `data.brief` is `null` (an idempotent `--key` reuse of a child that has already left `pending`), reconcile the existing child via `vlv next` / `show` and skip dispatch.
+Do not hand-write custom dispatch templates: parents MUST forward `spawn`'s returned `data.brief` verbatim for the **initial dispatch** of a newly spawned `pending` child (once `vlv next` confirms it is `ready_to_start`). On re-dispatch after `retry`, unblock, or crash takeover, pass the child's verified current `attempt` from `vlv next` instead of replaying an earlier brief with a stale `--attempt`. Append at most one host-level wakeup line ONLY when the host execution primitive lacks native parent callbacks (per §2). If `data.brief` is `null` (an idempotent `--key` reuse of a child that has already left `pending`), reconcile the existing child via `vlv next` / `show` and skip dispatch.
 
 ### Compaction / Amnesia Recovery Bookmark
 

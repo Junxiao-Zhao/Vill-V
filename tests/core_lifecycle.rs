@@ -1205,10 +1205,12 @@ fn hardening_reuse_fence_guidance_and_ordered_tree() {
         reused["warnings"][0]["code"],
         "IDEMPOTENT_REUSE_NON_PENDING"
     );
-    assert!(reused["warnings"][0]["message"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("vlv next {root} or vlv show {id}")));
+    let reuse_msg = reused["warnings"][0]["message"].as_str().unwrap();
+    assert!(
+        reuse_msg.contains(&format!("vlv next {root} --state "))
+            && reuse_msg.contains(&format!("vlv show {id} --state ")),
+        "{reuse_msg}"
+    );
     let missing = c.err(
         &["ask", &id, "--as", &id, "--question", "x"],
         2,
@@ -1432,7 +1434,23 @@ fn json_input_errors_classify_io_syntax_and_schema() {
     );
     assert_eq!(code, 2);
     assert!(v["error"]["message"].as_str().unwrap().contains("--goal"));
+    let (code, v) = c.run(
+        &["init", "--contract", "-", "--goal", "cli"],
+        Some(r#"["file","scope","acceptance",{},[]]"#),
+    );
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["error"]["details"]["error_kind"], "schema");
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("JSON object"));
     let root = c.init();
+    let (code, v) = c.run(
+        &["report", &root, "--as", &root, "--file", "-"],
+        Some(r#"["done","summary",[],null,[],[]]"#),
+    );
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["error"]["details"]["error_kind"], "schema");
     let (code, v) = c.run(
         &["report", &root, "--as", &root, "--file", "-"],
         Some(r#"{"status":"done","summary":" "}"#),
@@ -1486,5 +1504,57 @@ fn tree_warning_only_when_terminal_runs_are_hidden() {
     assert_eq!(
         c.run(&["tree", "--run", run], None).1["warnings"],
         json!([])
+    );
+}
+
+#[test]
+fn empty_vlv_state_env_allows_explicit_state_and_recovery_hints_pin_state() {
+    let a = Cli::new();
+    let b = Cli::new();
+    let a_dir = a.dir.path().to_str().unwrap();
+    let b_dir = b.dir.path().to_str().unwrap();
+
+    for args in [
+        vec!["--state", a_dir, "init", "--goal", "run A"],
+        vec!["init", "--state", b_dir, "--goal", "run B"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vlv"))
+            .args(&args)
+            .env("VLV_STATE", "")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_vlv"))
+        .args(["tree"])
+        .env("VLV_STATE", "")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    let v: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(v["command"], "cli");
+    assert_eq!(v["error"]["code"], "USAGE_ERROR");
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("missing --state"));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_vlv"))
+        .args(["--state", a_dir, "resume", "n1", "--as", "n1"])
+        .env("VLV_STATE", b_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let canonical_a = a.dir.path().canonicalize().unwrap();
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains(&format!("vlv show n1 --state {}", canonical_a.display())),
+        "{msg}"
     );
 }

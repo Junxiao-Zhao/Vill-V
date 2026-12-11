@@ -36,7 +36,16 @@ fn shell_quote_str(text: &str, windows: bool) -> String {
         return text.to_owned();
     }
     if windows {
-        format!("'{}'", text.replace('\'', "''"))
+        let mut escaped = String::with_capacity(text.len() + 2);
+        escaped.push('\'');
+        for ch in text.chars() {
+            if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                escaped.push(ch);
+            }
+            escaped.push(ch);
+        }
+        escaped.push('\'');
+        escaped
     } else {
         format!("'{}'", text.replace('\'', "'\\''"))
     }
@@ -78,6 +87,19 @@ fn strip_windows_verbatim_drive(path: &str) -> &str {
     path
 }
 
+fn canonical_quoted_state(state_dir: &Path) -> String {
+    let state_path = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    #[cfg(windows)]
+    let state_path = PathBuf::from(strip_windows_verbatim_drive(&state_path.to_string_lossy()));
+    shell_quote_path(&state_path)
+}
+
+pub fn format_command(state_dir: &Path, subcommand: &str) -> String {
+    let launcher = launcher_command();
+    let state = canonical_quoted_state(state_dir);
+    format!("{launcher} {subcommand} --state {state}")
+}
+
 pub fn format_brief(node_id: &str, run_id: &str, state_dir: &Path, current_attempt: u64) -> String {
     format_brief_with_launcher(
         &launcher_command(),
@@ -95,10 +117,7 @@ fn format_brief_with_launcher(
     state_dir: &Path,
     current_attempt: u64,
 ) -> String {
-    let state_path = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
-    #[cfg(windows)]
-    let state_path = PathBuf::from(strip_windows_verbatim_drive(&state_path.to_string_lossy()));
-    let state = shell_quote_path(&state_path);
+    let state = canonical_quoted_state(state_dir);
     let actor = format!("--state {state} --as {node_id}");
     format!(
         "Load skill villv.\nYou are node {node_id} in run {run_id}. Claim with:\n\
@@ -233,6 +252,10 @@ mod tests {
         assert_eq!(
             format_launcher(Some(r"C:\Users\O'Brien\my skill\vlv.ps1"), true),
             r"& 'C:\Users\O''Brien\my skill\vlv.ps1'"
+        );
+        assert_eq!(
+            shell_quote_str(r"C:\Users\O’Brien\state", true),
+            r"'C:\Users\O’’Brien\state'"
         );
         // Argument values remain plain single-quoted without call operator.
         assert_eq!(

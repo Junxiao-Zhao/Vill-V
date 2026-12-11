@@ -150,9 +150,9 @@ if ($env:VLV_BIN) {
 
 if ($env:Path) {
     foreach ($entry in $env:Path -split ';') {
-        $directory = $entry.Trim('"')
+        $directory = $entry.Trim().Trim('"')
         if (!$directory) {
-            $directory = '.'
+            continue
         }
         try {
             $candidate = [IO.Path]::Combine($directory, 'vlv.exe')

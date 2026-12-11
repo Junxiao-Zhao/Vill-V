@@ -10,9 +10,8 @@ use super::{check_run_scope, output, warning};
 use crate::{
     db::{self, SUBTREE_CTE},
     error::VlvError,
-    guardrail::root_open_asks_guidance,
     model::{NextArgs, NodeStatus, ShowArgs, TreeArgs},
-    protocol::CommandOutput,
+    protocol::{format_command, CommandOutput},
 };
 
 pub fn cmd_show(state_dir: &Path, args: ShowArgs) -> Result<CommandOutput, VlvError> {
@@ -60,11 +59,16 @@ pub fn cmd_show(state_dir: &Path, args: ShowArgs) -> Result<CommandOutput, VlvEr
         }),
     );
     if notes.omitted > 0 {
+        let total = notes.notes.len() + notes.omitted;
+        let list_cmd = format_command(
+            state_dir,
+            &format!("note list --node {} --limit {total}", node.id),
+        );
         result.warnings.push(warning(
             "NOTES_TRUNCATED",
             format!(
-                "{} older note(s) omitted; run vlv note list --node {} to inspect them",
-                notes.omitted, node.id
+                "{} older note(s) omitted; run {list_cmd} to inspect them",
+                notes.omitted
             ),
         ));
     }
@@ -167,9 +171,13 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
                 [] => None,
                 [root] => Some(root.root_node_id.clone()),
                 _ => {
+                    let next_cmd = format_command(state_dir, "next <parent>");
                     return Err(VlvError::rule_rejected(
                         "AMBIGUOUS_ACTIVE_RUN",
-                        format!("{} runs are active; use vlv next <parent> with one of the candidate roots", roots.len()),
+                        format!(
+                            "{} runs are active; use {next_cmd} with one of the candidate roots",
+                            roots.len()
+                        ),
                         json!({"candidate_roots": roots}),
                     ));
                 }
@@ -244,13 +252,11 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
         data["waiting_deps"] = json!(waiting_deps);
 
         if suppressed_ready > 0 {
-            let mut message = format!("{suppressed_ready} ready child(ren) withheld from ready_to_start until node {}'s open asks are answered", parent.id);
-            if parent.parent_id.is_none() {
-                message.push_str(&format!(
-                    "; {}",
-                    root_open_asks_guidance(&parent.run_id, &parent.id)
-                ));
-            }
+            let tree_cmd = format_command(state_dir, &format!("tree --run {}", parent.run_id));
+            let message = format!(
+                "{suppressed_ready} ready child(ren) withheld from ready_to_start until node {}'s open asks are answered; inspect open asks via {tree_cmd} and wait for the root node to record the human's answer",
+                parent.id
+            );
             warnings.push(warning("PARENT_OPEN_ASKS_BLOCKING", message));
         }
 

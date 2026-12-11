@@ -1017,7 +1017,10 @@ fn root_asks_block_dispatch_and_guide_answering() {
     let next = c.ok(&["next", &root]);
     assert_eq!(next["warnings"][0]["code"], "PARENT_OPEN_ASKS_BLOCKING");
     let msg = next["warnings"][0]["message"].as_str().unwrap();
-    assert!(msg.contains("vlv tree --run") && msg.contains("vlv answer"));
+    assert!(
+        msg.contains("vlv tree --run") && msg.contains("--state ") && !msg.contains("vlv answer"),
+        "{msg}"
+    );
     for args in [
         vec!["spawn", &root, "--goal", "x", "--as", &root],
         vec![
@@ -1062,19 +1065,62 @@ fn failure_and_resume_diagnostics_preserve_dispatch_fences() {
         .contains("vlv next"));
     let r = c.run(&["fail", &root, "--as", &root]);
     let msg = r.1["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("--summary \"...\"") && msg.contains("discard the entire run"));
+    assert!(
+        msg.contains("--summary \"...\"")
+            && msg.contains("discard the entire run")
+            && msg.contains("--state "),
+        "{msg}"
+    );
+    let r = c.run(&["fail", &root, "--as", &root, "--attempt", "99"]);
+    error(&r, 3, "GUARDRAIL_VIOLATION");
+    let msg = r.1["error"]["message"].as_str().unwrap();
+    assert!(
+        !msg.contains("vlv report")
+            && !msg.contains("vlv cancel")
+            && msg.contains(&format!("vlv show {root}")),
+        "{msg}"
+    );
     let r = c.run(&["fail", &root, "--as", &child]);
     let msg = r.1["error"]["message"].as_str().unwrap();
     assert!(!msg.contains("vlv report") && !msg.contains("vlv cancel"));
     let r = c.run(&["fail", &child, "--as", &child]);
     let msg = r.1["error"]["message"].as_str().unwrap();
     assert!(
-        msg.contains(&format!(
-            "vlv report {child} --status failed --summary \"...\" --attempt <attempt> --as {child}"
-        )),
+        !msg.contains("vlv report") && msg.contains(&format!("vlv show {child}")),
         "{msg}"
     );
     c.claim(&child, "0");
+    let r = c.run(&["fail", &child, "--as", &child]);
+    let msg = r.1["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains(&format!(
+            "vlv report {child} --status failed --summary \"...\" --attempt <attempt> --as {child}"
+        )) && msg.contains("--state "),
+        "{msg}"
+    );
+    let done_child = c.spawn(&root, &[]);
+    c.claim(&done_child, "0");
+    c.ok(&[
+        "report",
+        &done_child,
+        "--status",
+        "done",
+        "--summary",
+        "done",
+        "--attempt",
+        "1",
+        "--contract-version",
+        "1",
+        "--as",
+        &done_child,
+    ]);
+    let r = c.run(&["fail", &done_child, "--as", &done_child]);
+    error(&r, 3, "GUARDRAIL_VIOLATION");
+    let msg = r.1["error"]["message"].as_str().unwrap();
+    assert!(
+        !msg.contains("vlv report") && msg.contains(&format!("vlv show {done_child}")),
+        "{msg}"
+    );
     c.spawn(&child, &["--attempt", "1"]);
     let r = c.run(&["fail", &child, "--as", &root]);
     error(&r, 3, "ACTIVE_DESCENDANTS");
@@ -1131,6 +1177,11 @@ fn note_truncation_warnings_are_emitted_on_demand() {
     ] {
         let result = c.ok(&args);
         assert_eq!(result["warnings"][0]["code"], "NOTES_TRUNCATED", "{args:?}");
+        let msg = result["warnings"][0]["message"].as_str().unwrap();
+        assert!(msg.contains("--limit 2"), "{args:?}: {msg}");
+        if args[0] != "note" {
+            assert!(msg.contains("--state "), "{args:?}: {msg}");
+        }
     }
     assert_eq!(c.ok(&["show", &child])["warnings"], json!([]));
 }
@@ -1161,7 +1212,10 @@ fn root_resume_and_pending_status_guidance_match_state() {
         let r = c.run(&["resume", &root, "--as", &root, "--attempt", "0"]);
         error(&r, 3, "INVALID_STATUS");
         let msg = r.1["error"]["message"].as_str().unwrap();
-        assert!(msg.contains(&format!("vlv show {root}")), "{msg}");
+        assert!(
+            msg.contains(&format!("vlv show {root}")) && msg.contains("--state "),
+            "{msg}"
+        );
         if state == "failed" {
             assert!(msg.contains(&format!("vlv retry {root}")));
         }

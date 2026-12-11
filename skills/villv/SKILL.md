@@ -17,7 +17,7 @@ description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI
 - **Environment variables**:
   - `VLV_LAUNCHER`: Automatically exported by `<SKILL_DIR>/bin/vlv` and `<SKILL_DIR>/bin/vlv.ps1` with the launcher's canonical absolute path.
   - `VLV_STATE`: Fallback state directory when `--state` is omitted (dispatch briefs MUST still pass `--state <dir>` explicitly).
-  - `VLV_BIN`: Explicit override path to the `vlv` binary (must satisfy `>=0.1.0, <0.2.0` and not be a `0.1.0-*` pre-release).
+  - `VLV_BIN`: Explicit override path to the `vlv` binary (must satisfy `>=0.1.0, <0.2.0` and not be a `0.1.0-*` pre-release; set an absolute path when dispatching child units across working directories).
   - `VLV_NOTIFY`: Global default notification command run on `vlv ask` (overridden per run by `init --notify <cmd>`). Read in the **asking worker's environment** — pass `init --notify <cmd>` at run creation if the host strips custom env vars from child workers.
 - **Explicit actor flag**: Every write command except `init` MUST pass `--as <actor>` explicitly (no actor environment variable exists). Human answers and decisions are recorded exclusively by `root` using `--as <root_node_id>`.
 
@@ -205,7 +205,7 @@ Combine the host's live child list with `vlv next` on every parent turn:
 
 ### Dispatch Brief Forwarding
 
-Do not hand-write custom dispatch templates: forward `spawn`'s returned `data.brief` verbatim when dispatching a child unit. Append at most one host-level wakeup line ONLY when the host execution primitive lacks native parent callbacks (see [adapters.md](adapters.md)). If `data.brief` is `null` (an idempotent `--key` reuse of a child that has already left `pending`, emitted with warning `IDEMPOTENT_REUSE_NON_PENDING`), reconcile the existing child via `vlv next` / `show` and skip dispatch.
+Do not hand-write custom dispatch templates: forward `spawn`'s returned `data.brief` verbatim for the **initial dispatch** of a newly spawned `pending` child (once `vlv next` confirms it is `ready_to_start`). On re-dispatch (after `retry`, unblock, or crash takeover), pass the child's verified current `attempt` from `vlv next` per the Parent Re-Dispatch Rule above rather than replaying an earlier brief with a stale `--attempt`. Append at most one host-level wakeup line ONLY when the host execution primitive lacks native parent callbacks (see [adapters.md](adapters.md)). If `data.brief` is `null` (an idempotent `--key` reuse of a child that has already left `pending`, emitted with warning `IDEMPOTENT_REUSE_NON_PENDING`), reconcile the existing child via `vlv next` / `show` and skip dispatch.
 
 ### Crash, Stale & Dependency Recovery (`fail`, `retry`, `cancel`, `amend`)
 

@@ -12,7 +12,7 @@ use crate::{
         canonical_spawn_fingerprint, AmendArgs, CancelArgs, Contract, FailArgs, NodeRecord,
         NodeStatus, ReportArgs, ReportPayload, ReportStatus, RetryArgs,
     },
-    protocol::CommandOutput,
+    protocol::{format_command, CommandOutput},
 };
 
 fn active_descendants(command: &str, node: &str, ids: &[String], guidance: &str) -> VlvError {
@@ -48,11 +48,16 @@ fn report_payload(args: &ReportArgs) -> Result<ReportPayload, VlvError> {
     })
 }
 
-fn check_contract_version(node: &NodeRecord, expected: Option<u64>) -> Result<(), VlvError> {
+fn check_contract_version(
+    state_dir: &Path,
+    node: &NodeRecord,
+    expected: Option<u64>,
+) -> Result<(), VlvError> {
     if let Some(expected) = expected {
         if expected != node.contract_version {
+            let show_cmd = format_command(state_dir, &format!("show {}", node.id));
             return Err(VlvError::conflict(
-                format!("contract version mismatch on {}: expected {expected}, current is {}; use vlv show {} to read the updated contract and re-verify your work against it before reporting done", node.id, node.contract_version, node.id),
+                format!("contract version mismatch on {}: expected {expected}, current is {}; use {show_cmd} to read the updated contract and re-verify your work against it before reporting done", node.id, node.contract_version),
                 json!({"node_id": node.id, "expected_contract_version": expected, "current_contract_version": node.contract_version}),
             ));
         }
@@ -79,15 +84,23 @@ pub fn cmd_report(
             ReportStatus::Done => WriteAction::ReportDoneSelf,
             ReportStatus::Failed => WriteAction::ReportFailedSelf,
         };
-        let actor = authorize_write(tx, actor, args.attempt, &run, Some(&node), action)?;
+        let actor = authorize_write(
+            tx,
+            state_dir,
+            actor,
+            args.attempt,
+            &run,
+            Some(&node),
+            action,
+        )?;
         let now = db::now_rfc3339();
         let cancelled_asks = match report.status {
             ReportStatus::Done => {
-                check_contract_version(&node, args.contract_version)?;
+                check_contract_version(state_dir, &node, args.contract_version)?;
                 let facts = db::subtree_completion_facts(tx, &node.id)?;
                 if !facts.open_ask_ids.is_empty() {
                     let guidance = if actor.id == run.root_node_id {
-                        root_open_asks_guidance(&run.id, &run.root_node_id)
+                        root_open_asks_guidance(state_dir, &run.id, &run.root_node_id)
                     } else {
                         "wait for root to answer the open asks".into()
                     };
@@ -166,13 +179,19 @@ pub fn cmd_fail(
         let run = db::get_run(tx, &node.run_id)?;
         let actor = authorize_write(
             tx,
+            state_dir,
             actor,
             args.attempt,
             &run,
             Some(&node),
             WriteAction::FailNode,
         )?;
-        require_status(&node, "fail", &[NodeStatus::Pending, NodeStatus::Active])?;
+        require_status(
+            &node,
+            state_dir,
+            "fail",
+            &[NodeStatus::Pending, NodeStatus::Active],
+        )?;
         if let Some(expected) = args
             .target_attempt
             .filter(|attempt| *attempt != node.attempt)
@@ -185,11 +204,13 @@ pub fn cmd_fail(
 
         let facts = db::subtree_completion_facts(tx, &node.id)?;
         if !args.cascade && !facts.pending_or_active_descendants.is_empty() {
+            let next_cmd = format_command(state_dir, &format!("next {} --explain", node.id));
+            let show_cmd = format_command(state_dir, &format!("show {}", node.id));
             return Err(active_descendants(
                 "fail",
                 &node.id,
                 &facts.pending_or_active_descendants,
-                &format!("inspect via vlv next {0} --explain or vlv show {0}; --cascade cancels all pending, active, or failed descendants and their open asks. Stop any live units first", node.id),
+                &format!("inspect via {next_cmd} or {show_cmd}; --cascade cancels all pending, active, or failed descendants and their open asks. Stop any live units first"),
             ));
         }
 
@@ -237,13 +258,14 @@ pub fn cmd_retry(
         let run = db::get_run(tx, &node.run_id)?;
         let actor = authorize_write(
             tx,
+            state_dir,
             actor,
             args.attempt,
             &run,
             Some(&node),
             WriteAction::RetryNode,
         )?;
-        require_status(&node, "retry", &[NodeStatus::Failed])?;
+        require_status(&node, state_dir, "retry", &[NodeStatus::Failed])?;
         let ancestors = db::ancestors_including_self(tx, &node.id)?;
         if let Some(ancestor) = ancestors
             .iter()
@@ -285,18 +307,18 @@ pub fn cmd_retry(
 
         db::check_mixed_cycle(tx, &run.id, &node.id).map_err(|mut error| {
             if let VlvError::RuleRejected {
-                code: "DEPENDENCY_CYCLE", message, details: Some(details),
+                code: "DEPENDENCY_CYCLE",
+                message,
+                ..
             } = &mut error
             {
-                let edges = details["dependency_edges"]
-                    .as_array()
-                    .expect("cycle details include dependency edges");
-                message.push_str("; the direct parent or root can inspect stored edges and drop an edge on a pending or failed node");
-                for edge in edges {
-                    let from = edge["from"].as_str().expect("dependency edge has an owner");
-                    let dep = edge["to"].as_str().expect("dependency edge has a target");
-                    message.push_str(&format!("; vlv show {from} and vlv amend {from} --drop-after {dep}"));
-                }
+                let amend_cmd = format_command(
+                    state_dir,
+                    "amend <node> --drop-after <dep> --as <parent_or_root>",
+                );
+                message.push_str(&format!(
+                    "; inspect details.dependency_edges and have the direct parent or root drop a cycle edge on a pending or failed node via {amend_cmd}"
+                ));
             }
             error
         })?;
@@ -340,6 +362,7 @@ pub fn cmd_cancel(
         let run = db::get_run(tx, &node.run_id)?;
         let actor = authorize_write(
             tx,
+            state_dir,
             actor,
             args.attempt,
             &run,
@@ -348,6 +371,7 @@ pub fn cmd_cancel(
         )?;
         require_status(
             &node,
+            state_dir,
             "cancel",
             &[NodeStatus::Pending, NodeStatus::Active, NodeStatus::Failed],
         )?;
@@ -405,6 +429,7 @@ pub fn cmd_amend(
         let run = db::get_run(tx, &node.run_id)?;
         let actor = authorize_write(
             tx,
+            state_dir,
             actor,
             args.attempt,
             &run,
@@ -415,12 +440,14 @@ pub fn cmd_amend(
         if changes_deps {
             require_status(
                 &node,
+                state_dir,
                 "amend dependencies",
                 &[NodeStatus::Pending, NodeStatus::Failed],
             )?;
         } else {
             require_status(
                 &node,
+                state_dir,
                 "amend contract",
                 &[NodeStatus::Pending, NodeStatus::Active, NodeStatus::Failed],
             )?;
@@ -428,10 +455,11 @@ pub fn cmd_amend(
 
         if let Some(expected) = args.expected_contract_version {
             if expected != node.contract_version {
+                let show_cmd = format_command(state_dir, &format!("show {}", node.id));
                 return Err(VlvError::conflict(
                     format!(
-                        "contract version mismatch on {}: expected {expected}, current is {}; inspect vlv show {} and merge your changes against the current contract",
-                        node.id, node.contract_version, node.id
+                        "contract version mismatch on {}: expected {expected}, current is {}; inspect {show_cmd} and merge your changes against the current contract",
+                        node.id, node.contract_version
                     ),
                     json!({"node_id": node.id, "expected_contract_version": expected, "current_contract_version": node.contract_version}),
                 ));

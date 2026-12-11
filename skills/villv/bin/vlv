@@ -1,22 +1,6 @@
 #!/bin/sh
 [ "${VLV_LAUNCHER_PROBING:-}" = "1" ] && exit 1
 
-path_basename() {
-    path=$1
-    while [ "${path%/}" != "$path" ] && [ "$path" != / ]; do path=${path%/}; done
-    case $path in /) printf '/\n' ;; *) printf '%s\n' "${path##*/}" ;; esac
-}
-
-path_dirname() {
-    path=$1
-    while [ "${path%/}" != "$path" ] && [ "$path" != / ]; do path=${path%/}; done
-    case $path in
-        /) printf '/\n' ;;
-        */*) path=${path%/*}; while [ "${path%/}" != "$path" ]; do path=${path%/}; done; printf '%s\n' "${path:-/}" ;;
-        *) printf '.\n' ;;
-    esac
-}
-
 run_tool() {
     tool=$1
     shift
@@ -44,14 +28,14 @@ while [ -L "$launcher" ] && [ "$symlink_hops" -lt 40 ]; do
     symlink_target=$(run_tool readlink "$launcher" 2>/dev/null) || break
     case $symlink_target in
         /*) launcher=$symlink_target ;;
-        *) launcher=$(path_dirname "$launcher")/$symlink_target ;;
+        *) launcher=$(run_tool dirname -- "$launcher")/$symlink_target ;;
     esac
     symlink_hops=$((symlink_hops + 1))
 done
 
-launcher_dir=$(cd -P "$(path_dirname "$launcher")" 2>/dev/null && pwd -P) || launcher_dir=
+launcher_dir=$(cd -P "$(run_tool dirname -- "$launcher")" 2>/dev/null && pwd -P) || launcher_dir=
 if [ -n "$launcher_dir" ]; then
-    launcher_abs=${launcher_dir%/}/$(path_basename "$launcher")
+    launcher_abs=${launcher_dir%/}/$(run_tool basename -- "$launcher")
 else
     launcher_abs=$launcher
 fi

@@ -15,7 +15,7 @@ use crate::{
     error::VlvError,
     guardrail::{authorize_write, require_status, WriteAction},
     model::{AnswerArgs, AskArgs, AskStatus, NodeStatus, NoteAddArgs, NoteListArgs, NoteScope},
-    protocol::CommandOutput,
+    protocol::{format_command, CommandOutput},
 };
 
 pub fn cmd_ask(
@@ -30,6 +30,7 @@ pub fn cmd_ask(
         let run = db::get_run(tx, &node.run_id)?;
         let actor = authorize_write(
             tx,
+            state_dir,
             actor,
             args.attempt,
             &run,
@@ -187,6 +188,7 @@ pub fn cmd_answer(
         let run = db::get_run(tx, &ask.run_id)?;
         let actor = authorize_write(
             tx,
+            state_dir,
             actor,
             args.attempt,
             &run,
@@ -194,12 +196,12 @@ pub fn cmd_answer(
             WriteAction::Answer(&ask.id),
         )?;
         if ask.status != AskStatus::Open {
+            let show_cmd = format_command(state_dir, &format!("show {}", ask.node_id));
             return Err(VlvError::conflict(
                 format!(
-                    "ask {} is already {}; use vlv show {} to inspect it and answer an open ask",
+                    "ask {} is already {}; use {show_cmd} to inspect it and answer an open ask",
                     ask.id,
                     ask.status.as_str(),
-                    ask.node_id
                 ),
                 json!({"ask_id": ask.id, "status": ask.status, "node_id": ask.node_id}),
             ));
@@ -242,6 +244,7 @@ pub fn cmd_note_add(
         let run = db::get_run(tx, &node.run_id)?;
         let actor = authorize_write(
             tx,
+            state_dir,
             actor,
             args.attempt,
             &run,
@@ -254,6 +257,7 @@ pub fn cmd_note_add(
         if !terminal_override {
             require_status(
                 &node,
+                state_dir,
                 "note add",
                 &[NodeStatus::Pending, NodeStatus::Active, NodeStatus::Failed],
             )?;
@@ -304,8 +308,16 @@ pub fn cmd_note_add(
                 ));
             }
             if old.superseded {
+                let list_cmd = format_command(
+                    state_dir,
+                    &format!(
+                        "note list --node {} --scope {}",
+                        old.node_id,
+                        old.scope.as_str()
+                    ),
+                );
                 return Err(VlvError::conflict(
-                    format!("note {id} has already been superseded; use vlv note list --node {} --scope {} (in run {}) to find the latest note", old.node_id, old.scope.as_str(), old.run_id),
+                    format!("note {id} has already been superseded; use {list_cmd} (in run {}) to find the latest note", old.run_id),
                     details,
                 ));
             }

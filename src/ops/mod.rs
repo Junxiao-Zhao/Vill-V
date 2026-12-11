@@ -26,6 +26,27 @@ fn json_io_error(path: &Path, label: &str, error: &io::Error) -> VlvError {
     )
 }
 
+fn json_schema_fields(label: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match label {
+        "contract" => (
+            &["goal"],
+            &["goal", "scope", "acceptance", "budget", "inputs"],
+        ),
+        "report" => (
+            &["status", "summary"],
+            &[
+                "status",
+                "summary",
+                "outputs",
+                "score",
+                "escalations",
+                "followups",
+            ],
+        ),
+        _ => unreachable!("JSON input labels must identify a contract or report"),
+    }
+}
+
 fn json_serde_error(path: &Path, label: &str, error: &serde_json::Error) -> VlvError {
     let mut details = json!({"path": path.to_string_lossy(), "input": label});
     let guidance = if error.is_syntax() || error.is_eof() {
@@ -33,24 +54,7 @@ fn json_serde_error(path: &Path, label: &str, error: &serde_json::Error) -> VlvE
         "supply valid JSON"
     } else {
         details["error_kind"] = json!("schema");
-        let (required, allowed): (&[&str], &[&str]) = match label {
-            "contract" => (
-                &["goal"],
-                &["goal", "scope", "acceptance", "budget", "inputs"],
-            ),
-            "report" => (
-                &["status", "summary"],
-                &[
-                    "status",
-                    "summary",
-                    "outputs",
-                    "score",
-                    "escalations",
-                    "followups",
-                ],
-            ),
-            _ => unreachable!("JSON input labels must identify a contract or report"),
-        };
+        let (required, allowed) = json_schema_fields(label);
         details["required_fields"] = json!(required);
         details["allowed_fields"] = json!(allowed);
         "check the required and allowed fields"
@@ -68,7 +72,7 @@ fn json_serde_error(path: &Path, label: &str, error: &serde_json::Error) -> VlvE
     )
 }
 
-pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T, VlvError> {
+pub(crate) fn read_json_object(path: &Path, label: &str) -> Result<Value, VlvError> {
     let bytes = if path == Path::new("-") {
         let mut buf = Vec::new();
         io::stdin().read_to_end(&mut buf).map(|_| buf)
@@ -76,7 +80,30 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result
         std::fs::read(path)
     }
     .map_err(|err| json_io_error(path, label, &err))?;
-    serde_json::from_slice(&bytes).map_err(|err| json_serde_error(path, label, &err))
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|err| json_serde_error(path, label, &err))?;
+    if !value.is_object() {
+        let (required, allowed) = json_schema_fields(label);
+        return Err(VlvError::usage(
+            format!(
+                "cannot parse {label} from {}: expected a JSON object; check the required and allowed fields",
+                path.display()
+            ),
+            json!({
+                "path": path.to_string_lossy(),
+                "input": label,
+                "error_kind": "schema",
+                "required_fields": required,
+                "allowed_fields": allowed,
+            }),
+        ));
+    }
+    Ok(value)
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T, VlvError> {
+    let raw = read_json_object(path, label)?;
+    serde_json::from_value(raw).map_err(|err| json_serde_error(path, label, &err))
 }
 
 fn required_text(text: &str, argument: &str) -> Result<(), VlvError> {

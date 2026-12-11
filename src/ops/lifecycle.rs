@@ -3,7 +3,10 @@ use std::path::Path;
 use rusqlite::params;
 use serde_json::{json, Value};
 
-use super::{budget_exceeded, output, read_json, required_text, validate_dependency, warning};
+use super::{
+    budget_exceeded, output, read_json, read_json_object, required_text, validate_dependency,
+    warning,
+};
 use crate::{
     db,
     error::VlvError,
@@ -12,7 +15,7 @@ use crate::{
         canonical_spawn_fingerprint, Contract, InitArgs, NodeRecord, NodeStatus, ResumeArgs,
         SpawnArgs,
     },
-    protocol::{format_brief, resolve_state_dir, CommandOutput},
+    protocol::{format_brief, format_command, resolve_state_dir, CommandOutput},
 };
 
 fn init_contract(args: &InitArgs) -> Result<Contract, VlvError> {
@@ -20,7 +23,7 @@ fn init_contract(args: &InitArgs) -> Result<Contract, VlvError> {
         required_text(goal, "--goal")?;
     }
     let mut contract = if let Some(path) = &args.contract {
-        let mut raw: Value = read_json(path, "contract")?;
+        let mut raw: Value = read_json_object(path, "contract")?;
         if let (Some(fields), Some(goal)) = (raw.as_object_mut(), &args.goal) {
             fields.insert("goal".into(), json!(goal));
         }
@@ -70,9 +73,12 @@ pub fn cmd_init(state_dir: &Path, args: InitArgs) -> Result<CommandOutput, VlvEr
         if !args.new_run {
             let candidate_roots = db::list_run_roots(tx, false, None)?;
             if !candidate_roots.is_empty() {
+                let tree_cmd = format_command(state_dir, "tree");
                 return Err(VlvError::rule_rejected(
                     "ACTIVE_RUN_EXISTS",
-                    "the state database already has an active run; use vlv tree to recover it or pass --new-run to start another",
+                    format!(
+                        "the state database already has an active run; use {tree_cmd} to recover it or pass --new-run to start another"
+                    ),
                     json!({"candidate_roots": candidate_roots}),
                 ));
             }
@@ -130,13 +136,14 @@ fn spawn_output(
         }),
     );
     if omit_brief {
+        let next_cmd = format_command(state_dir, &format!("next {parent_id}"));
+        let show_cmd = format_command(state_dir, &format!("show {}", node.id));
         result.warnings.push(warning(
             "IDEMPOTENT_REUSE_NON_PENDING",
             format!(
-                "reused node {} is already {}; brief omitted; skip dispatch and reconcile via vlv next {parent_id} or vlv show {}",
+                "reused node {} is already {}; brief omitted; skip dispatch and reconcile via {next_cmd} or {show_cmd}",
                 node.id,
                 node.status.as_str(),
-                node.id,
             ),
         ));
     }
@@ -177,6 +184,7 @@ pub fn cmd_spawn(
         let run = db::get_run(tx, &parent.run_id)?;
         let actor = authorize_write(
             tx,
+            state_dir,
             actor,
             args.attempt,
             &run,
@@ -189,8 +197,9 @@ pub fn cmd_spawn(
                 if fingerprint == node.spawn_fingerprint {
                     return Ok(spawn_output(state_dir, &parent.id, &node, true));
                 }
+                let show_cmd = format_command(state_dir, &format!("show {}", node.id));
                 return Err(VlvError::conflict(
-                    format!("key {key:?} already identifies child {}; inspect its current contract and dependencies via vlv show {} before retrying or choosing a new key", node.id, node.id),
+                    format!("key {key:?} already identifies child {}; inspect its current contract and dependencies via {show_cmd} before retrying or choosing a new key", node.id),
                     json!({"key": key, "existing_node_id": node.id}),
                 ));
             }
@@ -297,6 +306,7 @@ pub fn cmd_resume(
         let run = db::get_run(tx, &node.run_id)?;
         authorize_write(
             tx,
+            state_dir,
             actor,
             args.attempt,
             &run,
@@ -387,11 +397,16 @@ pub fn cmd_resume(
                 format!("reclaimed active node {} at attempt {attempt}; earlier workers can no longer write to this node", node.id)));
         }
         if notes.omitted > 0 {
+            let total = notes.notes.len() + notes.omitted;
+            let list_cmd = format_command(
+                state_dir,
+                &format!("note list --node {} --limit {total}", node.id),
+            );
             result.warnings.push(warning(
                 "NOTES_TRUNCATED",
                 format!(
-                    "{} older note(s) omitted; run vlv note list --node {} to inspect them",
-                    notes.omitted, node.id
+                    "{} older note(s) omitted; run {list_cmd} to inspect them",
+                    notes.omitted
                 ),
             ));
         }

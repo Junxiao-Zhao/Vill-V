@@ -31,10 +31,9 @@ Read-only recovery: vlv --state <dir> show <node_id> (or tree to find active run
 Run vlv <command> --help for flags and JSON input fields."#
 )]
 struct Cli {
-    /// Directory containing the shared state database
+    /// Directory containing the shared state database [env: VLV_STATE]
     #[arg(
         long,
-        env = "VLV_STATE",
         global = true,
         value_name = "DIR",
         help_heading = "Global Options"
@@ -161,7 +160,10 @@ fn invoked_subcommand(args: &[OsString]) -> String {
 
 fn clap_usage_error(args: &[OsString], error: &clap::Error) -> (String, VlvError) {
     let command = invoked_subcommand(args);
-    let invalid_arg = error.get(ContextKind::InvalidArg).map(ToString::to_string);
+    let invalid_arg = error
+        .get(ContextKind::InvalidArg)
+        .or_else(|| error.get(ContextKind::InvalidSubcommand))
+        .map(ToString::to_string);
     let mut details = json!({"kind": format!("{:?}", error.kind()), "argument": invalid_arg});
     let help = if command == "cli" {
         "vlv --help".to_owned()
@@ -195,18 +197,22 @@ fn clap_usage_error(args: &[OsString], error: &clap::Error) -> (String, VlvError
     }
 
     match error.get(ContextKind::ValidValue) {
-        Some(ContextValue::Strings(values)) => details["valid_values"] = json!(values),
-        Some(ContextValue::String(value)) => details["valid_values"] = json!([value]),
+        Some(ContextValue::Strings(values)) if !values.is_empty() => {
+            details["valid_values"] = json!(values);
+        }
+        Some(ContextValue::String(value)) if !value.is_empty() => {
+            details["valid_values"] = json!([value]);
+        }
         _ => {}
     }
     match error.get(ContextKind::PriorArg) {
         Some(ContextValue::Strings(args)) => details["conflicts_with"] = json!(args),
-        Some(ContextValue::String(arg)) => details["conflicts_with"] = json!(arg),
+        Some(ContextValue::String(arg)) => details["conflicts_with"] = json!([arg]),
         _ => {}
     }
 
     let raw = error.to_string();
-    let diagnostic = raw
+    let mut diagnostic = raw
         .strip_prefix("error: ")
         .unwrap_or(&raw)
         .split("\n\nUsage:")
@@ -215,20 +221,42 @@ fn clap_usage_error(args: &[OsString], error: &clap::Error) -> (String, VlvError
         .split("\n\nFor more information,")
         .next()
         .unwrap()
-        .trim_end();
-    let alternative = if error.kind() == ErrorKind::MissingRequiredArgument {
-        let missing = invalid_arg.as_deref().unwrap_or_default();
+        .trim_end()
+        .to_owned();
+    if error.kind() == ErrorKind::MissingRequiredArgument {
         match command.as_str() {
-            "init" | "spawn" if missing.contains("--goal") => " (or pass --contract <FILE|->)",
-            "report" if missing.contains("--status") => " (or pass --file <FILE|->)",
-            _ => "",
+            "init" | "spawn" if diagnostic.contains("--goal <GOAL>") => {
+                diagnostic = diagnostic.replacen(
+                    "--goal <GOAL>",
+                    "--goal <GOAL> (or --contract <FILE|->)",
+                    1,
+                );
+            }
+            "report" if diagnostic.contains("--status <STATUS>") => {
+                let has_inline_report_flag = args
+                    .iter()
+                    .skip(1)
+                    .take_while(|arg| *arg != "--")
+                    .filter_map(|arg| arg.to_str())
+                    .any(|arg| {
+                        matches!(arg, "--summary" | "--output")
+                            || arg.starts_with("--summary=")
+                            || arg.starts_with("--output=")
+                    });
+                if !has_inline_report_flag {
+                    diagnostic = diagnostic.replacen(
+                        "--status <STATUS>",
+                        "--status <STATUS> (or --file <FILE|->)",
+                        1,
+                    );
+                }
+            }
+            _ => {}
         }
-    } else {
-        ""
-    };
+    }
     (
         command,
-        VlvError::usage(format!("{diagnostic}{alternative}; run {help}"), details),
+        VlvError::usage(format!("{diagnostic}; run {help}"), details),
     )
 }
 
@@ -255,8 +283,12 @@ where
             return print_error(&command, &error, is_tty);
         }
     };
-    let state = match cli
-        .state
+    let raw_state = cli.state.or_else(|| {
+        std::env::var_os("VLV_STATE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+    let state = match raw_state
         .as_deref()
         .ok_or_else(|| {
             VlvError::usage(
@@ -349,8 +381,32 @@ mod tests {
             .ends_with("run vlv report --help"));
 
         let conflict = parse_error(&["vlv", "spawn", "n1", "--contract", "-", "--goal", "work"]);
-        let conflicts = &conflict["error"]["details"]["conflicts_with"];
-        assert!(conflicts.is_string() || conflicts.is_array());
+        assert_eq!(
+            conflict["error"]["details"]["conflicts_with"],
+            json!(["--goal <GOAL>"])
+        );
+
+        let missing_value = parse_error(&["vlv", "spawn", "n1", "--goal"]);
+        assert!(missing_value["error"]["details"]
+            .get("valid_values")
+            .is_none());
+
+        let unknown_sub = parse_error(&["vlv", "spwan"]);
+        assert_eq!(unknown_sub["error"]["details"]["argument"], "spwan");
+
+        let report_with_summary = parse_error(&["vlv", "report", "n1", "--summary", "done"]);
+        assert!(!report_with_summary["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--file <FILE|->"));
+
+        let spawn_bare = parse_error(&["vlv", "spawn"]);
+        let spawn_msg = spawn_bare["error"]["message"].as_str().unwrap();
+        assert!(
+            spawn_msg.contains("--goal <GOAL> (or --contract <FILE|->)")
+                && !spawn_msg.contains("<PARENT> (or"),
+            "{spawn_msg}"
+        );
 
         for (args, alternative) in [
             (&["vlv", "init"][..], "--contract <FILE|->"),
