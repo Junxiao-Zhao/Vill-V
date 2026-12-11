@@ -93,7 +93,7 @@ A parent waking without a terminal `report` MUST distinguish two mutually exclus
 - **Normal turn-end callback (NOT a crash)**:
   1. Reconcile task state via `vlv --state <dir> next <parent>` (checking `own_open_asks` on the child's `active` direct-child row) or `vlv --state <dir> show <c>` (checking `data.asks` for any entry with `status == "open"`).
   2. If an open ask exists: keep the ask open, leave `c` `active`, and notify/escalate to `root` (`vlv --state <dir> tree --run <run_id>`). **Never** call `fail` on a normal turn-end waiting on an open ask (which would cancel the ask).
-  3. **Parent-adjudication handoff**: Check for an **unadjudicated** parent-adjudication handoff note on `c` (e.g., the latest non-superseded `breaker:<review_id>` note from [`patterns/review-loop.md`](patterns/review-loop.md) §4 with no matching `ruling:<review_id>` note citing its `breaker_note_id`). If one exists:
+  3. **Parent-adjudication handoff**: Check for an **unadjudicated** parent-adjudication handoff note on `c` matching `c`'s current `attempt` (e.g., the latest non-superseded `breaker:<review_id>` note from [`patterns/review-loop.md`](patterns/review-loop.md) §4 whose recorded `attempt` equals `c.attempt` and has no matching `ruling:<review_id>` note citing its `breaker_note_id`). If one exists:
      1. Do **not** treat the turn end as a crash or missing-report failure.
      2. **Verify continuation path & eligibility BEFORE recording `ruling:<review_id>`**:
         - Confirm `c` has no live host unit and `own_open_asks(parent) == 0`.

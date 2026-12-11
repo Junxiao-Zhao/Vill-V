@@ -130,11 +130,11 @@ Whenever any §6 circuit breaker trips, **default to Parent Adjudication** unles
 - **Non-`root` container handoff** (without `vlv ask` or `report --status failed`):
   - **Verify handback availability first**: Confirm a parent handback path is available per [`../adapters.md`](../adapters.md) §2 & Flow C (host-level in-place continuation, or fresh dispatch once eligible under [`../SKILL.md`](../SKILL.md) §6's Parent Re-Dispatch Rule). If no handback path is available (for example, a childless node hitting `budget.max_children` before spawning its first reviewer on a fresh-dispatch-only host), do **not** yield on an unclaimable `breaker:<review_id>` note: apply §4's Human Escalation rules if an authorized escalation condition holds, or otherwise close unsealed (`close_unsealed`).
   - Keep `$SELF` `status = active` (never call `vlv ask` for routine breaker handoffs — avoids false human notification hooks; never call `vlv report --status failed` on handoff — preserves `retry_count` budget).
-  - Record full breaker context in a `subtree`-scoped note on `$SELF` (if a prior `breaker:<review_id>` note exists on `$SELF`, pass `--supersedes "$PREV_BREAKER_NOTE_ID"` so only the active handoff remains un-superseded):
+  - Record full breaker context (including the yielding `attempt`) in a `subtree`-scoped note on `$SELF` (if a prior `breaker:<review_id>` note exists on `$SELF`, pass `--supersedes "$PREV_BREAKER_NOTE_ID"` so only the active handoff remains un-superseded):
     ```sh
     vlv --state "$STATE" note add "$SELF" --attempt "$ATTEMPT" \
       --scope subtree --topic "breaker:<review_id>" \
-      --content '{"breaker":"round_cap","round":3,"ledger_note_id":"note_12","unresolved":["R3-M1"],"rebuttals":[],"options":["prune_and_verify","grant_one_round","close_unsealed"]}' \
+      --content '{"attempt":1,"breaker":"round_cap","round":3,"ledger_note_id":"note_12","unresolved":["R3-M1"],"rebuttals":[],"options":["prune_and_verify","grant_one_round","close_unsealed"]}' \
       --as "$SELF"
     ```
   - End the turn cleanly so the parent reconciles eligibility and hands control back per [`../adapters.md`](../adapters.md) §2 & Flow C.
