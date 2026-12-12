@@ -27,7 +27,7 @@ explore_container (active, target: up to k winners)
 
 ## 3. Shared Knowledge Board (`--scope run` vs. `--scope subtree`)
 
-1. **Branch reporting**: Spawn branches without `--after` between them; require `score`, `outputs`, and `followups` in `report done`, tracking up to `k` qualifiers in `vlv next "$CONTAINER"`.
+1. **Branch reporting**: Spawn branches without `--after` between them. Monitor progress via `vlv next "$CONTAINER"` (omits `done`) and inspect each finished branch's `last_report` (`score`, `outputs`, `followups` from `report done`) via `vlv --state "$STATE" show <branch>` to track up to `k` qualifying winners.
 2. **Real-time dead-end sharing (`--scope run`)**:
    Branches share validated data quirks, environment constraints, and failed paths using `--scope run` (default) so sibling branches receive them:
    ```sh
@@ -47,7 +47,7 @@ explore_container (active, target: up to k winners)
    - Purely `pending` subtrees (zero live units): call `vlv cancel` directly.
    - Any branch with live units: **FIRST stop EVERY live host execution unit across `<branch>`'s entire subtree** and confirm all jobs exited, **THEN** run `vlv cancel "$BRANCH_ID" ... --as "$CONTAINER"`.
    - Cancel ALL remaining dispensable `pending`, `active`, AND permanently `failed` branches (required for `can_report_done: true`), leaving `done` non-selected branches intact (`INVALID_STATUS` on `done`), and inspect `affected_dependents`.
-   - Follow [Dedicated vs. Inline Lifecycle](../SKILL.md#dedicated-container-vs-inline-coordinator-lifecycle) for dedicated `report done` vs. keeping an inline coordinator `active`.
+   - Follow [Dedicated vs. Inline Lifecycle](../SKILL.md#dedicated-container-vs-inline-coordinator-lifecycle): pass selected winner IDs and outputs in `report done` (dedicated container) or downstream to the enclosing workflow (`active` inline coordinator).
 3. **Mandatory zero-selection negative-result path**:
    If **`0`** hypotheses qualify, **never** lower the threshold or force-select a weak branch:
    - **Dedicated container**: Settle or stop-and-`cancel` `pending | active` descendants (`ACTIVE_DESCENDANTS` otherwise) and submit `vlv report "$CONTAINER" --status failed ...` (locking `--after "$CONTAINER"` and citing dead-end notes in `outputs`/`followups`). Because a `failed` node cannot call `vlv ask` (`INVALID_STATUS`), `$CONTAINER`'s **`active` parent** reads `vlv show` and calls `vlv ask`.

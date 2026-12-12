@@ -40,7 +40,7 @@ stage_b ──┘
    - **Negative-result downstream lock**: an upstream `best-of-n` / `explore` container that reported `failed` (zero qualifiers) locks downstream `--after` stages out of `ready_to_start`.
 3. **Artifact handoff (`outputs` -> `inputs`) & dynamic `amend`**:
    Read upstream `report.outputs` via `vlv show "$STAGE_A"` into downstream `contract.inputs`; share cross-stage caveats via `note add ... --scope run`. Only `target.parent_id` or `root` may call `amend`:
-   - **Contract amendment (`pending | active | failed`)**: `--contract` bumps `contract_version += 1` and logs an `events` snapshot (cannot relax `runs.max_depth`; see [cli-reference.md §2](../references/cli-reference.md#2-all-14-commands--flags)). If an `active` stage hits `CONFLICT` on `report done`, it MUST inspect `vlv show` and verify/update work against amended criteria before re-reporting with the new `contract_version` ([SKILL.md §3](../SKILL.md#3-core-task-model--worker-loop)).
+   - **Contract amendment (`pending | active | failed`)**: `--contract` bumps `contract_version += 1` and logs an `events` snapshot (cannot relax `runs.max_depth`; see [cli-reference.md §2](../references/cli-reference.md#2-all-14-commands--flags)). If an `active` stage hits `CONFLICT` on `report done` from a `contract_version` mismatch (`expected_contract_version` after `amend`), it MUST inspect `vlv show` and verify/update work against amended criteria before re-reporting with the new `contract_version`; for other `CONFLICT` causes (`expected_attempt` lease loss -> stop turn immediately; `sqlite_error` -> retry with backoff), follow [SKILL.md §3](../SKILL.md#3-core-task-model--worker-loop)'s `CONFLICT` classification.
    - **Pure dependency repair (`pending | failed` only)**: `--drop-after` / `--add-after` without `--contract` runs drops then idempotent adds + `DEPENDENCY_CYCLE` check **without** bumping `contract_version`:
      ```sh
      vlv --state "$STATE" amend "$STAGE_C" --attempt "$PARENT_ATTEMPT" \
@@ -60,7 +60,7 @@ stage_b ──┘
 ## 5. Human Asks, Verification & Circuit Breakers
 
 - **Human asks**: Coordinator calls `vlv ask` (while `active`) between stages, or inserts a gate stage (`ask`, stays `active` until `root` `answer`); independent DAG branches continue without deadlock.
-- **Verification & negative-result locks**: Attach an independent verifier (`--after` upstream stages, heterogeneous model) before irreversible actions. When an upstream stage or container finishes `failed`, downstream `--after` stages remain locked; the coordinator inspects `show` to `retry`, `amend`, spawn recovery, or `ask`.
+- **Verification & negative-result locks**: Attach an independent verifier (`--after` upstream stages, heterogeneous model) prior to irreversible actions or final synthesis. When an upstream stage or container finishes `failed`, downstream `--after` stages remain locked; the coordinator inspects `show` to `retry`, `amend`, spawn recovery, or `ask`.
 - **Circuit breakers**: `vlv` enforces `max_depth`, `max_children`, `max_retries`, and `DEPENDENCY_CYCLE` across `spawn`, `amend`, and `retry` ([cli-reference.md §4](../references/cli-reference.md#4-budgets--scheduling-predicates)). Cap retries by failure class; workers request topology changes via `escalations` or `ask` rather than mutating the DAG directly.
 
 ## 6. Composability

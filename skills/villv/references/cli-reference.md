@@ -1,16 +1,16 @@
 # Vill-V CLI & Protocol Reference
 
-Authoritative reference for `vlv` flags, env/hook vars, write-fence axioms, scheduling predicates, JSON envelopes, warnings, error codes, and exit codes. Routine workflows: [../SKILL.md](../SKILL.md); host topology and Flows A–D: [../adapters.md](../adapters.md).
+Reference for `vlv` flags, env/hook vars, write-fence axioms, predicates, JSON envelopes, warnings, errors, and exit codes. Routine workflows: [../SKILL.md](../SKILL.md); topology & Flows A–D: [../adapters.md](../adapters.md).
 
 ## 1. Version, Launcher & Environment Variables
 
 - **CLI version**: `>=0.1.0, <0.2.0` (`0.1.0-*` pre-releases rejected).
-- **Launcher & `--as`**: Run via `<SKILL_DIR>/bin/vlv --state <dir> ...` (POSIX) or `<SKILL_DIR>/bin/vlv.ps1 --state <dir> ...` (`pwsh` 7.3+); pass `--state <dir>` explicitly (`VLV_STATE` is fallback only). Pass `--as <actor>` on all writes except `init` (no actor env var exists). Only `root` records human answers (`--as <root_node_id>`).
+- **Launcher & `--as`**: Run via `<SKILL_DIR>/bin/vlv --state <dir> ...` (POSIX) or `<SKILL_DIR>/bin/vlv.ps1 --state <dir> ...` (`pwsh` 7.3+); pass `--state <dir>` explicitly (`VLV_STATE` fallback only). Pass `--as <actor>` on writes except `init` (no actor env var). Only `root` answers asks (`--as <root_node_id>`).
 - **Environment variables**:
   - `VLV_LAUNCHER`: Exported by `bin/vlv` / `bin/vlv.ps1` with the launcher's canonical absolute path.
-  - `VLV_STATE`: Fallback `--state` dir when omitted (briefs MUST still pass `--state <dir>` explicitly).
+  - `VLV_STATE`: Fallback `--state` dir when omitted (briefs MUST pass `--state <dir>`).
   - `VLV_BIN`: Override binary path (`>=0.1.0, <0.2.0`, non-`0.1.0-*`; use absolute path across working dirs).
-  - `VLV_NOTIFY`: Global default `vlv ask` notify command (overridden per run by `init --notify <cmd>`). Read in the **asking worker's environment** — pass `init --notify <cmd>` if the host strips child env vars.
+  - `VLV_NOTIFY`: Global `vlv ask` notify cmd (overridden by `init --notify <cmd>`). Read in **asking worker's env** — pass `init --notify <cmd>` if host strips child env vars.
 - **Notify hook (`vlv ask`)**: Fires post-commit with a **5s timeout** (use absolute paths across worktrees) and 5 env vars: `VLV_ASK_ID`, `VLV_NODE_ID`, `VLV_RUN_ID`, `VLV_QUESTION`, `VLV_STATE`. Check `notify_triggered`, `notify_succeeded`, and `warnings` (`NOTIFY_HOOK_FAILED`); hook failure never rolls back the ask.
 
 ## 2. All 14 Commands & Flags
@@ -74,7 +74,7 @@ Authoritative reference for `vlv` flags, env/hook vars, write-fence axioms, sche
 
 ## 5. JSON Envelopes, Warnings, Error Codes & Exit Codes
 
-Commands emit one `vlv/v0.1` JSON object on stdout (compact when piped/non-TTY; pretty on TTY). Plain text occurs only for `--help`, `-h`, `help`, `--version`, `-V`, and **two non-JSON outcomes**: bare `vlv` on interactive TTY (help text, exit `2`) and launcher resolution failure (stderr diagnostic, exit `1`).
+Commands emit one `vlv/v0.1` JSON object on stdout (compact piped/non-TTY; pretty TTY). Plain text occurs only on `--help`/`-h`/`help`/`--version`/`-V`, bare `vlv` on TTY (help, exit `2`), and launcher resolution failure (stderr, exit `1`).
 
 - **Success**: `{"vlv_schema": "vlv/v0.1", "ok": true, "command": "...", "data": {...}, "warnings": [...]}`
 - **Failure**: `{"vlv_schema": "vlv/v0.1", "ok": false, "command": "...", "error": {"code": "...", "message": "...", "exit_code": N, "details": {...}}}`
@@ -83,7 +83,7 @@ Commands emit one `vlv/v0.1` JSON object on stdout (compact when piped/non-TTY; 
 | Error `code` | Exit | Meaning & Agent Reaction |
 | :--- | :---: | :--- |
 | `USAGE_ERROR` | `2` | Missing/invalid flags or `--contract`/`--file` JSON (`-` stdin). Fix syntax/input, **except** if non-`root` lost `--attempt`: end turn for parent recovery (never copy from `show`/`next`). |
-| `NOT_READY` | `3` | `open_ask_ids`, unmet `--after`, or unready parent. End turn for asks (`root` answers via `tree`) or `broken_dep` (`amend --drop-after`/`cancel`). |
+| `NOT_READY` | `3` | `open_ask_ids`, unmet `--after`, or unready parent. End turn for asks (`root` inspects `tree` and records `vlv answer`) or `broken_dep` (`amend --drop-after`/`cancel`). |
 | `INVALID_STATUS` | `3` | Forbidden in current state (`done`/`cancelled`, or `pending` outside `resume`). Inspect `show`/`tree`. |
 | `ACTIVE_DESCENDANTS` | `3` | `report`/`fail` blocked by `pending \| active` (or `failed` on `report done`) descendants in `details.active_descendants`. Wait, `cancel`, or `fail --cascade`. |
 | `ACTIVE_RUN_EXISTS` | `3` | `init` without `--new-run` while active run exists. Inspect via `tree`/`show` or pass `--new-run`. |
@@ -99,4 +99,4 @@ Commands emit one `vlv/v0.1` JSON object on stdout (compact when piped/non-TTY; 
 
 ### Exit Codes
 
-`0`: Success · `1`: Launcher resolution failure · `2`: Usage error (`USAGE_ERROR` / bare TTY `vlv`) · `3`: Rule/storage rejection (all `exit=3` codes above) · `4`: `NOT_FOUND` · `5`: `CONFLICT`
+`0`: Success · `1`: Launcher failure · `2`: Usage error (`USAGE_ERROR` / bare TTY `vlv`) · `3`: Rule/storage rejection (`exit=3` codes above) · `4`: `NOT_FOUND` · `5`: `CONFLICT`

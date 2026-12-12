@@ -9,10 +9,10 @@ description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI
 
 ## 1. Quick Start & Entry Routing
 
-- **CLI & Launcher**: Requires `vlv >=0.1.0, <0.2.0` (`0.1.0-*` rejected). Invoke every command via the skill's launcher with explicit `--state <dir>` (`VLV_STATE` is fallback only):
+- **CLI & Launcher**: Requires `vlv >=0.1.0, <0.2.0` (`0.1.0-*` rejected). Invoke commands via the skill launcher with explicit `--state <dir>` (`VLV_STATE` fallback only):
   - **POSIX**: `<SKILL_DIR>/bin/vlv --state <dir> <command> ...`
   - **Windows (`pwsh` 7.3+)**: `<SKILL_DIR>/bin/vlv.ps1 --state <dir> <command> ...`
-  - Below, `vlv ...` means that launcher invocation. Pass `--as <actor>` on all writes except `init`. Only `root` records human answers (`--as <root_id>`).
+  - Below, `vlv ...` uses that launcher. Pass `--as <actor>` on writes except `init`. Only `root` answers asks (`--as <root_id>`).
 
 Select your entry strictly by what you received:
 
@@ -27,13 +27,13 @@ Select your entry strictly by what you received:
    - **Non-`root`**: write ONLY with your own `resume` `attempt`. If lost or different from `show`'s `attempt`, end turn without writing.
    - **`root`**: omits `--attempt` on writes and continues after `show` / `tree`. If `<id>` or `<run_id>` was lost, inspect `vlv tree` (`--run <run_id>`, `--all`, or `--node <root_id>`), then `show <id>`. **NEVER call `init`.**
 3. **Fresh `root` launch (no node ID)**:
-   - Read [`adapters.md`](adapters.md#1-topology-contract) first for `--max-depth` (default `1` unless both nesting preconditions hold), then run:
+   - Read [`adapters.md`](adapters.md#1-topology-contract) for `--max-depth` (default `1` unless both nesting preconditions hold), then run:
      `vlv init --goal "<g>" --max-depth 1 [--workspace <dir>] [--max-children <n>] [--max-retries <n>] [--notify <cmd>] [--new-run] [--contract <f|->]`
-   - Without `--new-run`, `init` rejects with `ACTIVE_RUN_EXISTS` if any active run exists.
+   - Without `--new-run`, `init` rejects with `ACTIVE_RUN_EXISTS` if any active run exists; inspect existing runs via `tree` / `show` and pass `--new-run` ONLY when explicitly starting an additional run.
 
 ## 2. Reference Routing (Load on Demand)
 
-Routine worker operations (`resume`, `report`, `ask`, `note add`, `omitted_notes` `note list`, `amend` `CONFLICT` recovery on `report done`) and own-ledger `--supersedes` in [`patterns/review-loop.md`](patterns/review-loop.md) do NOT trigger [`references/cli-reference.md`](references/cli-reference.md).
+Routine worker ops (`resume`, `report`, `ask`, `note add`, `omitted_notes` `note list`, `amend` `CONFLICT` on `report done`) and own-ledger `--supersedes` in [`patterns/review-loop.md`](patterns/review-loop.md) do NOT trigger [`references/cli-reference.md`](references/cli-reference.md).
 
 | Role & Trigger | Load Reference |
 | :--- | :--- |
@@ -44,7 +44,7 @@ Routine worker operations (`resume`, `report`, `ask`, `note add`, `omitted_notes
 
 ## 3. Core Task Model & Worker Loop
 
-- **Boundary**: `vlv` owns SQLite task state (zero host handles); host owns execution units, liveness, termination, isolation, and callbacks.
+- **Boundary**: `vlv` owns SQLite task state (zero host handles); host owns execution units, liveness, termination, isolation, callbacks.
 - **5 states**: `pending` (unclaimed), `active` (working, waiting on children, or paused on `open` ask), `done` (terminal), `failed` (ancestor `retry` -> `pending`; failed `root` self-`retry` -> `active`), `cancelled` (terminal).
 
 ```text
@@ -55,9 +55,9 @@ pending ──(resume --attempt <expected>)──▶ active ──▶ done | can
 ```
 
 - **5-field `Contract`** (`deny_unknown_fields`): `goal` (required), `scope`, `acceptance`, `budget` (`max_depth`, `max_children`, `max_retries`), `inputs`.
-- **Payloads (`resume` / `show`)**: Return `contract`, `contract_version`, `last_report`, `last_report_attempt` (`< attempt` = prior attempt), `asks`, `notes`, `omitted_notes` (default `--notes-limit 10`). If `omitted_notes > 0` (`NOTES_TRUNCATED`), run `vlv note list --node <id> [--topic "<tag>"]` (raise `--limit` if truncated).
+- **Payloads** (default `--notes-limit 10`): `resume` returns `attempt`, `contract`, `contract_version`, `answered_asks`, `notes`, `omitted_notes`, `last_report` (`last_report_attempt < attempt` = prior attempt). `show` returns `node` (`node.contract`, `node.contract_version`, `node.last_report`, `node.attempt`, `node.status`), `asks`, `notes`, `omitted_notes`. If `omitted_notes > 0` (`NOTES_TRUNCATED`), run `vlv note list --node <id> [--topic "<tag>"]` (raise `--limit` if truncated).
 - **`report`**: `vlv report <self> (--file <path|-> | --status <done|failed> --summary "<t>" [--output <s>]...) --as <self> [--attempt <n>] [--contract-version <v>]`
-  - **Non-`root` `done`**: requires `--attempt <n>` + `--contract-version <v>`. On `CONFLICT` after `amend`, run `show <self>`, verify/update work against amended criteria, and re-report with the new `contract_version`. Blocked by subtree open asks or `pending | active | failed` descendants.
+  - **Non-`root` `done`**: requires `--attempt <n>` + `--contract-version <v>`. On `CONFLICT` after `amend`, run `show <self>`, verify/update work against amended criteria, re-report with new `contract_version`. Blocked by subtree open asks or `pending | active | failed` descendants.
   - **Non-`root` `failed`**: requires `--attempt <n>` (`--contract-version` ignored). Allowed with `own_open_asks > 0` (auto-cancels own open asks); blocked by `pending | active` descendants.
   - **`root`**: `--attempt` optional; `--contract-version` not required on `done`.
 - **`ask`**: `vlv ask <self> [--attempt <n>] --question "<q>" [--option "<o>"]... [--context-ref "<r>"]... --as <self>`. Keeps `active` (follow-up asks allowed when `own_open_asks > 0`), ends turn cleanly. **NEVER `report failed` when awaiting human input.**
@@ -65,13 +65,13 @@ pending ──(resume --attempt <expected>)──▶ active ──▶ done | can
   `vlv note add <node> [--attempt <n>] --content "<t>" [--scope run|subtree] [--topic "<tag>"] [--supersedes <old_id>] --as <actor>`
   `vlv note list [--run <run_id>] [--node <node_id>] [--scope run|subtree] [--topic "<tag>"] [--include-superseded] [--limit <n>]`
   `--scope run` (default) is run-wide; `--scope subtree` limits to `<node>` + descendants (`note list` without `--node` returns `run` notes only). Only `root` or original author may `--supersedes` on same `run_id`, `scope`, and mount `node_id`; peers append new notes.
-- **Write fences & `CONFLICT`**: `done | cancelled` reject writes; `pending` non-`root` allows only `resume`; non-`root` writes require `active` + `--attempt <n>`; when `own_open_asks > 0`, non-`root` may run only `ask`, `note add <self>`, or `report <self> --status failed`. On `CONFLICT` (exit `5`), check `details`: `expected_attempt` -> stop turn; `expected_target_attempt` -> discard stale `fail` callback; `sqlite_error` -> retry with short backoff; `contract_version` mismatch -> inspect `show`, align work, re-report. All 14 errors: [`references/cli-reference.md`](references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
+- **Write fences & `CONFLICT`**: `done | cancelled` reject writes; `pending` non-`root` allows only `resume`; non-`root` writes require `active` + `--attempt <n>`; when `own_open_asks > 0`, non-`root` may run only `ask`, `note add <self>`, or `report <self> --status failed`. On `CONFLICT` (exit `5`), check `details`: `expected_attempt` -> stop turn; `expected_target_attempt` -> discard stale `fail`; `sqlite_error` -> retry with backoff; `contract_version` mismatch -> `show`, align work, re-report. All 14 errors: [`references/cli-reference.md`](references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
 
 ## 4. Parent & Root Scheduling Loop
 
 - **`spawn`**: `vlv spawn <parent> [--attempt <n>] (--contract <f|-> | --goal "<g>" [--scope "<s>"] [--acceptance "<a>"] [--max-depth <n>] [--max-children <n>] [--max-retries <n>]) [--after <id>]... [--key <idem>] --as <parent>`
   Requires `parent.status == active && own_open_asks(parent) == 0`. Child starts `pending` (`attempt = 0`, `contract_version = 1`). On `IDEMPOTENT_REUSE_NON_PENDING` (`data.brief == null`), reconcile via `next`/`show` and skip dispatch.
-- **`vlv next [<parent>] [--explain]`**: Single scheduling truth returning `parent_id`, `parent_status`, `parent_open_asks`, `can_report_done` (`parent.status == active`, 0 subtree open asks, 0 `pending | active | failed` descendants), and 4 direct-child buckets:
+- **`vlv next [<parent>] [--explain]`**: Single scheduling truth returning `parent_id`, `parent_status`, `parent_open_asks`, `can_report_done` (`active` parent, 0 subtree open asks, 0 `pending | active | failed` descendants), and 4 direct-child buckets:
   - `ready_to_start`: `pending`, empty blockers (withheld with `PARENT_OPEN_ASKS_BLOCKING` if `parent_open_asks > 0`).
   - `active`: `attempt`, `contract_version`, `has_children`, `own_open_asks`, `subtree_open_asks`, `resumable`, `just_unblocked`, `needs_attention`.
   - `needs_action`: `failed` and `broken_dep` (`pending` with `cancelled` dep).
@@ -88,17 +88,17 @@ Reconcile live host units with `vlv next` every parent turn:
 
 ### Dispatch Brief Forwarding
 
-Do not hand-write dispatch templates: forward `spawn`'s `data.brief` verbatim for initial dispatch once `vlv next` shows `ready_to_start`. On re-dispatch (after `retry`, unblock, or crash takeover), pass the verified current `attempt` from `vlv next` rather than a stale brief. Append at most one wakeup line ONLY on hosts without native callbacks ([`adapters.md`](adapters.md#2-statehost-boundary--continuation-modes)). Skip if `data.brief` is `null`.
+Forward `spawn`'s `data.brief` verbatim for initial dispatch once `vlv next` shows `ready_to_start` (never hand-write templates). On re-dispatch (`retry`, unblock, crash takeover), pass the verified current `attempt` from `vlv next` rather than a stale brief. Append <=1 wakeup line ONLY on hosts without native callbacks ([`adapters.md`](adapters.md#2-statehost-boundary--continuation-modes)). Skip if `data.brief` is `null`.
 
 ### Dedicated Container vs. Inline Coordinator Lifecycle
 
-Whole-node gates (`can_report_done: true`, `report done`, `report failed`) apply ONLY when closing the reporting node itself:
+Whole-node gates (`can_report_done: true`, `report done`/`failed`) apply ONLY when closing the reporting node itself:
 - **Dedicated container / `root` closing run**: check `can_report_done: true` before `report done`; on terminal failure, settle/stop live units and `vlv cancel` non-terminal descendants ([`adapters.md`](adapters.md#flow-d-safe-early-pruning)) before `report failed`.
-- **Inline coordinator (`root` or parent hosting a pattern alongside other stages)**: do NOT wait on whole-parent `can_report_done` or call `report` on the enclosing parent; converge only the pattern's children, keep parent `active`, pass outcomes forward, and record state via `note add` if needed.
+- **Inline coordinator (`root` or parent hosting a pattern alongside other stages)**: do NOT wait on whole-parent `can_report_done` or call `report` on the enclosing parent; converge only pattern children, keep parent `active`, pass outcomes forward, record state via `note add` if needed.
 
 ### Human Escalation & Mutation Triggers
 
-- **`root`-Only Human Escalation (`tree` & `answer`)**: Inspect `vlv tree --run <run_id>`. When only `open_asks` block progress, present `open_asks` to the human, invite a reply in `root`, and **end turn cleanly at zero cost**. Record replies in `root` only: `vlv answer <ask_id> [--attempt <n>] --text "<t>" [--option "<o>"] [--artifact "<r>"]... [--rationale "<r>"] --as <root_id>` (`root` never calls `resume` on itself).
+- **`root`-Only Human Escalation (`tree` & `answer`)**: Inspect `vlv tree --run <run_id>`. When only `open_asks` block progress, present them to the human, invite a reply in `root`, and **end turn cleanly at zero cost**. Record replies in `root` only: `vlv answer <ask_id> [--attempt <n>] --text "<t>" [--option "<o>"] [--artifact "<r>"]... [--rationale "<r>"] --as <root_id>` (`root` never calls `resume` on itself).
 - **Recovery & Mutation Triggers**:
   - `amend`: update `contract` (`contract_version += 1`) or repair `broken_dep` (`--drop-after` / `--add-after`); [`references/cli-reference.md`](references/cli-reference.md#2-all-14-commands--flags).
   - `fail --target-attempt <failed_attempt>` + `retry`: recover leaf crash (`retry` bumps `retry_count += 1`, `attempt += 1`; crashed containers with `pending | active` descendants use replacement `resume`); [`adapters.md`](adapters.md#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover).
