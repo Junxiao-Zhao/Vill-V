@@ -157,6 +157,7 @@ pub struct NodeRecord {
 
 #[derive(Debug, Serialize)]
 pub struct AskRecord {
+    #[serde(rename = "ask_id")]
     pub id: String,
     pub run_id: String,
     pub node_id: String,
@@ -175,6 +176,7 @@ pub struct AskRecord {
 
 #[derive(Debug, Serialize)]
 pub struct NoteRecord {
+    #[serde(rename = "note_id")]
     pub id: String,
     pub run_id: String,
     pub node_id: String,
@@ -182,6 +184,19 @@ pub struct NoteRecord {
     pub scope: NoteScope,
     pub topic: Option<String>,
     pub content: String,
+    pub supersedes_note_id: Option<String>,
+    pub created_at: String,
+    pub superseded: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NoteIndex {
+    pub note_id: String,
+    pub run_id: String,
+    pub node_id: String,
+    pub author_node_id: String,
+    pub scope: NoteScope,
+    pub topic: Option<String>,
     pub supersedes_note_id: Option<String>,
     pub created_at: String,
     pub superseded: bool,
@@ -260,6 +275,9 @@ pub struct ResumeArgs {
 pub struct ShowArgs {
     /// Node ID to inspect
     pub node: String,
+    /// Include full note content, child reports, recent events, and subtree asks summary
+    #[arg(long)]
+    pub full: bool,
     /// Maximum applicable notes to include
     #[arg(long, default_value_t = 10)]
     pub notes_limit: usize,

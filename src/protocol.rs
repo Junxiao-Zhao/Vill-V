@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::error::VlvError;
 
-pub const VLV_SCHEMA: &str = "vlv/v0.1";
+pub const VLV_SCHEMA: &str = "vlv/v0.1.0-beta.1";
 
 #[derive(Debug, Serialize)]
 pub struct WarningItem {
@@ -190,7 +190,7 @@ mod tests {
             let compact_value: Value = serde_json::from_str(&compact).unwrap();
             let pretty_value: Value = serde_json::from_str(&pretty).unwrap();
             assert_eq!(compact_value, pretty_value);
-            assert_eq!(compact_value["vlv_schema"], VLV_SCHEMA);
+            assert_eq!(compact_value["vlv_schema"], "vlv/v0.1.0-beta.1");
             assert_eq!(compact.lines().count(), 1);
             assert!(pretty.lines().count() > 1);
         }

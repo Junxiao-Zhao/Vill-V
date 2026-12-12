@@ -113,10 +113,9 @@ pub fn cmd_init(state_dir: &Path, args: InitArgs) -> Result<CommandOutput, VlvEr
             &json!({"workspace": workspace, "contract_version": 1, "contract": contract}),
             &now,
         )?;
-        let node = db::get_node(tx, &root_id)?;
         Ok(output(
             "init",
-            json!({"run_id": run_id, "root_node_id": root_id, "node": node}),
+            json!({"node_id": root_id, "run_id": run_id, "parent_id": null, "status": NodeStatus::Active, "attempt": 1, "contract_version": 1, "contract": contract}),
         ))
     })
 }
@@ -131,7 +130,8 @@ fn spawn_output(
     let mut result = output(
         "spawn",
         json!({
-            "node_id": node.id, "node": node, "idempotent_reused": reused,
+            "node_id": node.id, "run_id": node.run_id, "parent_id": parent_id, "status": node.status,
+            "attempt": node.attempt, "contract_version": node.contract_version, "idempotent_reused": reused,
             "brief": if omit_brief { None } else { Some(format_brief(&node.id, &node.run_id, state_dir, node.attempt)) },
         }),
     );
@@ -381,15 +381,15 @@ pub fn cmd_resume(
             &now,
         )?;
 
-        let notes = db::applicable_notes_for_node(tx, &node, None, None, false, args.notes_limit)?;
+        let notes = db::applicable_note_indices_for_node(tx, &node, args.notes_limit)?;
         let mut result = output(
             "resume",
             json!({
                 "node_id": node.id, "run_id": node.run_id, "parent_id": parent_id, "status": NodeStatus::Active,
                 "attempt": attempt, "contract_version": node.contract_version, "retry_count": node.retry_count,
                 "contract": node.contract, "last_report": node.last_report, "last_report_attempt": node.last_report_attempt,
-                "answered_asks": db::own_asks(tx, &node.id, true)?, "notes": notes.notes, "omitted_notes": notes.omitted,
-                "direct_children": db::direct_children(tx, &node.id)?, "recent_events": db::recent_events(tx, &node.id, 5)?,
+                "asks": db::own_asks(tx, &node.id, true)?, "notes": notes.notes, "omitted_notes": notes.omitted,
+                "direct_children": db::direct_children(tx, &node.id)?, "latest_external_note_id": db::latest_external_note_id(tx, &node)?,
             }),
         );
         if node.status == NodeStatus::Active && !(entry.just_unblocked || entry.needs_attention) {

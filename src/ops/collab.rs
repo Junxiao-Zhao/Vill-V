@@ -425,7 +425,7 @@ pub fn cmd_note_list(state_dir: &Path, args: NoteListArgs) -> Result<CommandOutp
     let mut result = output(
         "note list",
         json!({
-            "total_matching": total_matching, "notes": page.notes, "omitted": page.omitted,
+            "total_matching": total_matching, "notes": page.notes, "omitted_notes": page.omitted,
         }),
     );
     if page.omitted > 0 {

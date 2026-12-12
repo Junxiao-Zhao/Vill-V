@@ -20,46 +20,55 @@ pub fn cmd_show(state_dir: &Path, args: ShowArgs) -> Result<CommandOutput, VlvEr
     let node = db::get_node(&tx, &args.node)?;
     let asks = db::own_asks(&tx, &node.id, false)?;
     let deps = db::dependencies(&tx, &node.id)?;
-    let notes = db::applicable_notes_for_node(&tx, &node, None, None, false, args.notes_limit)?;
-    let direct_children = db::direct_children(&tx, &node.id)?;
-    let recent_events = db::recent_events(&tx, &node.id, 5)?;
-    let subtree_asks = db::query(
-        &tx,
-        &format!(
-            "{SUBTREE_CTE}
-          SELECT a.status, json_object('id', a.id, 'node_id', a.node_id, 'attempt', a.attempt,
-                 'question', a.question, 'answer_text', a.answer_text) AS entry
-          FROM subtree s JOIN nodes n ON n.id = s.id JOIN asks a ON a.node_id = n.id
-          WHERE n.id <> ?1 AND n.status <> 'cancelled' AND a.status IN ('open','answered')
-          ORDER BY a.rowid"
-        ),
-        [&node.id],
-        |row| {
-            Ok((
-                row.get::<_, String>("status")?,
-                db::json_column::<Value>(row, "entry")?,
-            ))
-        },
-    )?;
-    let (mut open, mut answered) = (Vec::new(), Vec::new());
-    for (status, entry) in subtree_asks {
-        if status == "open" {
-            open.push(entry);
-        } else {
-            answered.push(entry);
+    let latest_external_note_id = db::latest_external_note_id(&tx, &node)?;
+    let mut data = json!({
+        "node_id": node.id, "run_id": node.run_id, "parent_id": node.parent_id,
+        "depth": node.depth, "status": node.status, "attempt": node.attempt,
+        "retry_count": node.retry_count, "contract_version": node.contract_version,
+        "contract": node.contract, "last_report": node.last_report,
+        "last_report_attempt": node.last_report_attempt, "claimed_at": node.claimed_at,
+        "created_at": node.created_at, "updated_at": node.updated_at,
+        "deps": deps, "asks": asks, "latest_external_note_id": latest_external_note_id,
+    });
+    let (omitted, count) = if args.full {
+        let notes = db::applicable_notes_for_node(&tx, &node, None, None, false, args.notes_limit)?;
+        let count = notes.notes.len();
+        data["notes"] = json!(notes.notes);
+        data["direct_children"] = json!(db::direct_children_full(&tx, &node.id)?);
+        data["recent_events"] = json!(db::recent_events(&tx, &node.id, 5)?);
+        let subtree_asks = db::query(
+            &tx,
+            &format!("{SUBTREE_CTE}
+              SELECT a.status, json_object('ask_id', a.id, 'node_id', a.node_id, 'attempt', a.attempt,
+                     'question', a.question, 'answer_text', a.answer_text) AS entry
+              FROM subtree s JOIN nodes n ON n.id = s.id JOIN asks a ON a.node_id = n.id
+              WHERE n.id <> ?1 AND n.status <> 'cancelled' AND a.status IN ('open','answered')
+              ORDER BY a.rowid"),
+            [&node.id],
+            |row| Ok((row.get::<_, String>("status")?, db::json_column::<Value>(row, "entry")?)),
+        )?;
+        let (mut open, mut answered) = (Vec::new(), Vec::new());
+        for (status, entry) in subtree_asks {
+            if status == "open" {
+                open.push(entry);
+            } else {
+                answered.push(entry);
+            }
         }
-    }
+        data["subtree_asks_summary"] = json!({"open": open, "answered": answered});
+        (notes.omitted, count)
+    } else {
+        let notes = db::applicable_note_indices_for_node(&tx, &node, args.notes_limit)?;
+        let count = notes.notes.len();
+        data["notes"] = json!(notes.notes);
+        data["direct_children"] = json!(db::direct_children(&tx, &node.id)?);
+        (notes.omitted, count)
+    };
+    data["omitted_notes"] = json!(omitted);
     tx.commit()?;
-    let mut result = output(
-        "show",
-        json!({
-            "node": node, "deps": deps, "asks": asks, "notes": notes.notes, "omitted_notes": notes.omitted,
-            "subtree_asks_summary": {"open": open, "answered": answered},
-            "direct_children": direct_children, "recent_events": recent_events,
-        }),
-    );
-    if notes.omitted > 0 {
-        let total = notes.notes.len() + notes.omitted;
+    let mut result = output("show", data);
+    if omitted > 0 {
+        let total = count + omitted;
         let list_cmd = format_command(
             state_dir,
             &format!("note list --node {} --limit {total}", node.id),
@@ -68,7 +77,7 @@ pub fn cmd_show(state_dir: &Path, args: ShowArgs) -> Result<CommandOutput, VlvEr
             "NOTES_TRUNCATED",
             format!(
                 "{} older note(s) omitted; run {list_cmd} to inspect them",
-                notes.omitted
+                omitted
             ),
         ));
     }
@@ -108,12 +117,12 @@ pub fn cmd_tree(state_dir: &Path, args: TreeArgs) -> Result<CommandOutput, VlvEr
     let rows = db::query(&tx,
         &format!("{selection}
          SELECT n.id, n.parent_id, n.status, json_object(
-            'id', n.id, 'run_id', n.run_id, 'parent_id', n.parent_id, 'status', n.status,
+            'node_id', n.id, 'run_id', n.run_id, 'parent_id', n.parent_id, 'status', n.status,
             'depth', n.depth, 'goal', json_extract(n.contract_json, '$.goal'), 'attempt', n.attempt,
             'contract_version', n.contract_version,
-            'deps', (SELECT json_group_array(d.depends_on_node_id ORDER BY d.depends_on_node_id)
+            'dep_ids', (SELECT json_group_array(d.depends_on_node_id ORDER BY d.depends_on_node_id)
                      FROM node_deps d WHERE d.node_id = n.id),
-            'open_asks_count', (SELECT COUNT(*) FROM asks a WHERE a.node_id = n.id AND a.status = 'open')
+            'own_open_asks', (SELECT COUNT(*) FROM asks a WHERE a.node_id = n.id AND a.status = 'open')
          ) AS entry FROM selected n ORDER BY n.depth DESC, n.node_rowid"),
         params![args.node, scope],
         |row| Ok((
@@ -188,8 +197,16 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
         .as_deref()
         .map(|id| db::get_node(&tx, id))
         .transpose()?;
+    let latest_external_note_id = parent
+        .as_ref()
+        .map(|node| db::latest_external_note_id(&tx, node))
+        .transpose()?
+        .flatten();
     let mut data = json!({
         "parent_id": parent_id, "parent_status": parent.as_ref().map(|n| n.status),
+        "parent_attempt": parent.as_ref().map(|n| n.attempt),
+        "parent_contract_version": parent.as_ref().map(|n| n.contract_version),
+        "parent_latest_external_note_id": latest_external_note_id,
         "parent_open_asks": 0,
         "can_report_done": false, "ready_to_start": [], "active": [], "needs_action": [], "waiting_deps": [],
     });

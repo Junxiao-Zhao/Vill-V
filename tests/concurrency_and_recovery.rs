@@ -28,7 +28,7 @@ impl Cli {
     fn root(&self, extra: &[&str]) -> String {
         let mut a = vec!["init", "--goal", "root"];
         a.extend(extra);
-        self.ok(&a)["data"]["root_node_id"].as_str().unwrap().into()
+        self.ok(&a)["data"]["node_id"].as_str().unwrap().into()
     }
     fn spawn(&self, parent: &str, actor: &str, extra: &[&str]) -> String {
         let mut a = vec!["spawn", parent, "--goal", "child", "--as", actor];
@@ -108,8 +108,8 @@ fn concurrent_resume_claims_only_once() {
     assert_eq!(bad.1["error"]["details"]["current_attempt"], 1);
     assert!(bad.1["error"]["message"].as_str().unwrap().contains("stop"));
     let show = cli.ok(&["show", &n]);
-    assert_eq!(show["data"]["node"]["status"], "active");
-    assert_eq!(show["data"]["node"]["attempt"], 1);
+    assert_eq!(show["data"]["status"], "active");
+    assert_eq!(show["data"]["attempt"], 1);
 }
 
 #[test]
@@ -264,4 +264,41 @@ fn concurrent_answer_and_supersede_each_have_one_winner() {
     for r in results.iter().filter(|r| r.0 != 0) {
         error(r, 5, "CONFLICT");
     }
+}
+
+#[test]
+fn amended_contract_rejects_old_version_and_accepts_new_version() {
+    let cli = Cli::new();
+    let root = cli.root(&[]);
+    let node = cli.spawn(&root, &root, &[]);
+    cli.ok(&["resume", &node, "--as", &node, "--attempt", "0"]);
+    let contract = cli.0.path().join("contract.json");
+    std::fs::write(&contract, r#"{"goal":"revised"}"#).unwrap();
+    cli.ok(&[
+        "amend",
+        &node,
+        "--as",
+        &root,
+        "--contract",
+        contract.to_str().unwrap(),
+    ]);
+    let base = [
+        "report",
+        &node,
+        "--as",
+        &node,
+        "--attempt",
+        "1",
+        "--status",
+        "done",
+        "--summary",
+        "done",
+        "--contract-version",
+    ];
+    let mut stale = base.to_vec();
+    stale.push("1");
+    error(&cli.run(&stale), 5, "CONFLICT");
+    let mut current = base.to_vec();
+    current.push("2");
+    cli.ok(&current);
 }

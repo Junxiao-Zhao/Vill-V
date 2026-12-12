@@ -45,7 +45,7 @@ impl Cli {
         let text = String::from_utf8(out.stdout).unwrap();
         let value: Value =
             serde_json::from_str(&text).unwrap_or_else(|e| panic!("{args:?}: {e}: {text}"));
-        assert_eq!(value["vlv_schema"], "vlv/v0.1");
+        assert_eq!(value["vlv_schema"], "vlv/v0.1.0-beta.1");
         assert!(value.get("next_actions").is_none() && value.get("wake").is_none());
         let code = out.status.code().unwrap();
         if code == 0 {
@@ -74,7 +74,7 @@ impl Cli {
         v["error"].clone()
     }
     fn init(&self) -> String {
-        self.ok(&["init", "--goal", "root"])["root_node_id"]
+        self.ok(&["init", "--goal", "root"])["node_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -175,7 +175,7 @@ fn init_spawn_contracts_and_idempotency() {
         Some(r#"{"goal":"root"}"#),
     );
     assert_eq!(exit, 0, "{v}");
-    let root = v["data"]["root_node_id"].as_str().unwrap();
+    let root = v["data"]["node_id"].as_str().unwrap();
     let db = c.db();
     let (depth, notify): (i64, String) = db
         .query_row("SELECT max_depth, notify_cmd FROM runs", [], |r| {
@@ -183,9 +183,10 @@ fn init_spawn_contracts_and_idempotency() {
         })
         .unwrap();
     assert_eq!((depth, notify), (4, "true".to_owned()));
-    assert_eq!(v["data"]["node"]["status"], "active");
-    assert_eq!(v["data"]["node"]["attempt"], 1);
-    assert!(v["data"]["node"]["claimed_at"].is_string());
+    assert_eq!(v["data"]["status"], "active");
+    assert_eq!(v["data"]["attempt"], 1);
+    assert!(v["data"].get("node").is_none());
+    assert!(v["data"].get("root_node_id").is_none());
     let event: String = db
         .query_row(
             "SELECT data_json FROM events WHERE event_type='run_initialized'",
@@ -230,6 +231,7 @@ fn init_spawn_contracts_and_idempotency() {
         "--key",
         "k",
     ]);
+    assert!(d.get("node").is_none());
     let id = d["node_id"].as_str().unwrap();
     let brief = d["brief"].as_str().unwrap();
     for part in [
@@ -379,14 +381,16 @@ fn report_retry_and_tree_history() {
         "b",
     ]);
     let show = c.ok(&["show", &child]);
-    assert_eq!(show["node"]["status"], "failed");
-    assert_eq!(show["node"]["last_report_attempt"], 1);
-    assert_eq!(show["node"]["last_report"]["outputs"], json!(["a", "b"]));
+    assert_eq!(show["status"], "failed");
+    assert_eq!(show["last_report_attempt"], 1);
+    assert_eq!(show["last_report"]["outputs"], json!(["a", "b"]));
     assert_eq!(show["asks"][0]["status"], "cancelled");
     let retry = c.ok(&["retry", &child, "--as", &root]);
     assert_eq!(retry["attempt"], 2);
     assert_eq!(retry["retry_count"], 1);
-    c.resume(&child, "2");
+    let resumed = c.ok(&["resume", &child, "--as", &child, "--attempt", "2"]);
+    assert_eq!(resumed["last_report_attempt"], 1);
+    assert_eq!(resumed["attempt"], 3);
     let (code, v) = c.run(
         &[
             "report",
@@ -485,9 +489,9 @@ fn mixed_cycles_amend_and_retry_rollback() {
         .is_empty());
     assert!(e["message"].as_str().unwrap().contains("--drop-after"));
     let show = c.ok(&["show", &p]);
-    assert_eq!(show["node"]["status"], "failed");
-    assert_eq!(show["node"]["retry_count"], 0);
-    assert_eq!(show["node"]["attempt"], 1);
+    assert_eq!(show["status"], "failed");
+    assert_eq!(show["retry_count"], 0);
+    assert_eq!(show["attempt"], 1);
     let db = c.db();
     db.execute("UPDATE nodes SET status='cancelled' WHERE id=?1", [&x])
         .unwrap();
@@ -498,7 +502,7 @@ fn mixed_cycles_amend_and_retry_rollback() {
 #[test]
 fn amend_contract_and_dependency_changes_preserve_versions_and_ceiling() {
     let c = Cli::new();
-    let root = c.ok(&["init", "--goal", "root", "--max-depth", "2"])["root_node_id"]
+    let root = c.ok(&["init", "--goal", "root", "--max-depth", "2"])["node_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -525,10 +529,11 @@ fn amend_contract_and_dependency_changes_preserve_versions_and_ceiling() {
         "--drop-after",
         &b,
     ]);
-    let show = c.ok(&["show", &a]);
-    assert_eq!(show["node"]["contract_version"], 1);
+    let show = c.ok(&["show", &a, "--full"]);
+    assert_eq!(show["contract_version"], 1);
     assert!(show["deps"].as_array().unwrap().is_empty());
     assert_eq!(show["recent_events"][0]["event_type"], "deps_amended");
+    assert!(show["recent_events"][0]["event_seq"].is_number());
     let file = c.dir.path().join("contract.json");
     std::fs::write(&file, r#"{"goal":"revised","budget":{"max_depth":1}}"#).unwrap();
     c.ok(&[
@@ -539,8 +544,8 @@ fn amend_contract_and_dependency_changes_preserve_versions_and_ceiling() {
         "--contract",
         file.to_str().unwrap(),
     ]);
-    let show = c.ok(&["show", &a]);
-    assert_eq!(show["node"]["contract_version"], 2);
+    let show = c.ok(&["show", &a, "--full"]);
+    assert_eq!(show["contract_version"], 2);
     assert_eq!(show["recent_events"][0]["event_type"], "contract_amended");
     assert_eq!(
         show["recent_events"][0]["data"]["contract"]["goal"],
@@ -639,7 +644,7 @@ fn inherited_budgets_and_root_rescue() {
         "1",
         "--max-retries",
         "1",
-    ])["root_node_id"]
+    ])["node_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -679,7 +684,7 @@ fn inherited_budgets_and_root_rescue() {
         .unwrap()
         .contains("run max_depth ceiling is immutable"));
     let amendable = Cli::new();
-    let ar = amendable.ok(&["init", "--goal", "root", "--max-depth", "3"])["root_node_id"]
+    let ar = amendable.ok(&["init", "--goal", "root", "--max-depth", "3"])["node_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -773,7 +778,8 @@ fn show_recovery_context_and_tree_inbox() {
             &format!("question {i}"),
         ]);
     }
-    let show = c.ok(&["show", &p]);
+    let show = c.ok(&["show", &p, "--full"]);
+    assert!(show.get("node").is_none());
     for key in [
         "status",
         "attempt",
@@ -783,7 +789,7 @@ fn show_recovery_context_and_tree_inbox() {
         "last_report",
         "last_report_attempt",
     ] {
-        assert!(show["node"].get(key).is_some(), "{key}");
+        assert!(show.get(key).is_some(), "{key}");
     }
     assert_eq!(show["asks"].as_array().unwrap().len(), 12);
     assert_eq!(show["notes"].as_array().unwrap().len(), 1);
@@ -907,13 +913,13 @@ fn show_subtree_summary_excludes_cancelled_descendants() {
         .to_owned();
     c.ok(&["ask", &b, "--as", &b, "--attempt", "1", "--question", "b"]);
     c.ok(&["cancel", &b, "--as", &r]);
-    let show = c.ok(&["show", &r]);
+    let show = c.ok(&["show", &r, "--full"]);
     let open = show["subtree_asks_summary"]["open"].as_array().unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0]["id"], ask_a);
+    assert_eq!(open[0]["ask_id"], ask_a);
     c.ok(&["answer", &ask_a, "--as", &r, "--text", "yes"]);
-    let show = c.ok(&["show", &r]);
-    assert_eq!(show["subtree_asks_summary"]["answered"][0]["id"], ask_a);
+    let show = c.ok(&["show", &r, "--full"]);
+    assert_eq!(show["subtree_asks_summary"]["answered"][0]["ask_id"], ask_a);
 }
 
 #[test]
@@ -1005,7 +1011,7 @@ fn brief_honors_vlv_launcher_and_root_fail_and_cancelled_ask_diagnostics() {
         .unwrap();
     assert_eq!(init_spaced.status.code(), Some(0));
     let spaced_root = serde_json::from_slice::<Value>(&init_spaced.stdout).unwrap()["data"]
-        ["root_node_id"]
+        ["node_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1054,7 +1060,7 @@ fn brief_honors_vlv_launcher_and_root_fail_and_cancelled_ask_diagnostics() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|item| item["id"] == ask_id)
+        .find(|item| item["ask_id"] == ask_id)
         .unwrap();
     assert_eq!(ask["status"], "cancelled");
     assert!(ask["answered_at"].is_null());
@@ -1260,8 +1266,10 @@ fn hardening_reuse_fence_guidance_and_ordered_tree() {
     }
     let tree = c.ok(&["tree"]);
     let children = tree["tree"][0]["children"].as_array().unwrap();
-    assert_eq!(children[0]["id"], "n2");
-    assert_eq!(children[8]["id"], "n10");
+    assert_eq!(children[0]["node_id"], "n2");
+    assert!(children[0]["dep_ids"].is_array());
+    assert!(children[0]["own_open_asks"].is_number());
+    assert_eq!(children[8]["node_id"], "n10");
     let out = Command::new(env!("CARGO_BIN_EXE_vlv"))
         .args(["--state", c.dir.path().to_str().unwrap(), "note"])
         .output()
@@ -1310,8 +1318,9 @@ fn hardening_failed_child_contributes_cycle_and_resume_history() {
         &x,
     ]);
     c.ok(&["retry", &child, "--as", &p, "--attempt", "1"]);
-    let resumed = c.ok(&["resume", &child, "--as", &child, "--attempt", "2"]);
-    assert!(resumed["recent_events"]
+    c.ok(&["resume", &child, "--as", &child, "--attempt", "2"]);
+    let show = c.ok(&["show", &child, "--full"]);
+    assert!(show["recent_events"]
         .as_array()
         .unwrap()
         .iter()
@@ -1390,6 +1399,9 @@ fn cli_help_and_missing_subcommands_are_concise() {
                     && text.contains("Dispatched worker:")
                     && text.contains("Read-only recovery:")
             );
+        }
+        if args == ["show", "--help"] {
+            assert!(text.contains("--full"));
         }
         if args[0] == "tree" || args == ["note", "list", "--help"] {
             assert!(text.contains("non-terminal"), "{text}");
@@ -1493,7 +1505,7 @@ fn non_utf8_paths_return_json_errors() {
 fn tree_warning_only_when_terminal_runs_are_hidden() {
     let c = Cli::new();
     let init = c.ok(&["init", "--goal", "root"]);
-    let root = init["root_node_id"].as_str().unwrap();
+    let root = init["node_id"].as_str().unwrap();
     let run = init["run_id"].as_str().unwrap();
     assert_eq!(c.run(&["tree"], None).1["warnings"], json!([]));
     c.ok(&["cancel", root, "--as", root]);
@@ -1557,4 +1569,56 @@ fn empty_vlv_state_env_allows_explicit_state_and_recovery_hints_pin_state() {
         msg.contains(&format!("vlv show n1 --state {}", canonical_a.display())),
         "{msg}"
     );
+}
+
+#[test]
+fn resume_answers_notes_and_opaque_payloads() {
+    let c = Cli::new();
+    let (code, init) = c.run(
+        &["init", "--contract", "-"],
+        Some(r#"{"goal":"root","inputs":[{"id":"user-1"}]}"#),
+    );
+    assert_eq!(code, 0, "{init}");
+    let root = init["data"]["node_id"].as_str().unwrap();
+    assert_eq!(init["data"]["contract"]["inputs"][0]["id"], "user-1");
+    let child = c.spawn(root, root, &[]);
+    c.resume(&child, "0");
+    let note_body = r#"{"id":"user-1"}"#;
+    let note = c.ok(&["note", "add", root, "--as", root, "--content", note_body]);
+    let ask = c.ok(&[
+        "ask",
+        &child,
+        "--as",
+        &child,
+        "--attempt",
+        "1",
+        "--question",
+        "help",
+    ]);
+    let ask_id = ask["ask_id"].as_str().unwrap();
+    c.ok(&["answer", ask_id, "--as", root, "--text", "yes"]);
+    let resumed = c.ok(&["resume", &child, "--as", &child, "--attempt", "1"]);
+    assert_eq!(resumed["asks"][0]["ask_id"], ask_id);
+    assert_eq!(resumed["asks"][0]["answer_text"], "yes");
+    assert!(resumed.get("answered_asks").is_none());
+    assert!(resumed.get("recent_events").is_none());
+    assert_eq!(resumed["notes"][0]["note_id"], note["note_id"]);
+    assert!(resumed["notes"][0].get("content").is_none());
+    let list = c.ok(&["note", "list", "--node", &child]);
+    assert_eq!(list["notes"][0]["content"], note_body);
+    assert_eq!(list["omitted_notes"], 0);
+    assert!(list.get("omitted").is_none());
+    let (code, report) = c.run(&["report", &child, "--as", &child, "--attempt", "2", "--contract-version", "1", "--file", "-"], Some(r#"{"status":"done","summary":"done","outputs":[{"id":"user-1"}],"score":{"id":"user-1"}}"#));
+    assert_eq!(code, 0, "{report}");
+    let show = c.ok(&["show", &child, "--full"]);
+    assert_eq!(show["last_report"]["outputs"][0]["id"], "user-1");
+    assert_eq!(show["last_report"]["score"]["id"], "user-1");
+    let event = show["recent_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_type"] == "node_reported")
+        .unwrap();
+    assert!(event["event_seq"].is_number());
+    assert_eq!(event["data"]["report"]["outputs"][0]["id"], "user-1");
 }

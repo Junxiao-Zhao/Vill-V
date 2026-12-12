@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::{
     error::VlvError,
-    model::{AskRecord, NodeRecord, NodeStatus, NoteRecord, NoteScope, RunRecord},
+    model::{AskRecord, NodeRecord, NodeStatus, NoteIndex, NoteRecord, NoteScope, RunRecord},
 };
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 2;
@@ -377,7 +377,7 @@ pub(crate) fn recent_events(
     node_id: &str,
     limit: usize,
 ) -> Result<Vec<Value>, VlvError> {
-    query(conn, "SELECT json_object('seq', seq, 'run_id', run_id, 'node_id', node_id, 'event_type', event_type, 'actor_node_id', actor_node_id, 'data', json(data_json), 'created_at', created_at) AS entry FROM events WHERE node_id = ?1 ORDER BY seq DESC LIMIT ?2", params![node_id, limit], |row| json_column(row, "entry"))
+    query(conn, "SELECT json_object('event_seq', seq, 'run_id', run_id, 'node_id', node_id, 'event_type', event_type, 'actor_node_id', actor_node_id, 'data', json(data_json), 'created_at', created_at) AS entry FROM events WHERE node_id = ?1 ORDER BY seq DESC LIMIT ?2", params![node_id, limit], |row| json_column(row, "entry"))
 }
 
 pub fn next_id(tx: &Transaction<'_>, prefix: &str) -> Result<String, VlvError> {
@@ -424,7 +424,7 @@ fn missing_id(kind: &str, id: &str) -> VlvError {
     };
     VlvError::not_found(
         format!("{kind} {id} does not exist; use {command} to find the correct ID"),
-        json!({"entity": kind, "id": id}),
+        json!({"entity": kind, format!("{kind}_id"): id}),
     )
 }
 
@@ -576,29 +576,46 @@ pub(crate) struct ChildSummary {
     status: NodeStatus,
     attempt: u64,
     contract_version: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct FullChildSummary {
+    node_id: String,
+    goal: String,
+    status: NodeStatus,
+    attempt: u64,
+    contract_version: u64,
     last_report: Option<crate::model::ReportPayload>,
     last_report_attempt: Option<u64>,
 }
 
+fn child_from_row(row: &Row<'_>) -> rusqlite::Result<ChildSummary> {
+    Ok(ChildSummary {
+        node_id: row.get("id")?,
+        goal: row.get("goal")?,
+        status: parse_column(row, "status", str::parse)?,
+        attempt: row.get("attempt")?,
+        contract_version: row.get("contract_version")?,
+    })
+}
+
 pub(crate) fn direct_children(conn: &Connection, id: &str) -> Result<Vec<ChildSummary>, VlvError> {
-    query(
-        conn,
-        "SELECT id, json_extract(contract_json, '$.goal') AS goal, status, attempt,
-                contract_version, last_report_json, last_report_attempt
-         FROM nodes WHERE parent_id = ?1 ORDER BY rowid",
-        [id],
-        |row| {
-            Ok(ChildSummary {
-                node_id: row.get("id")?,
-                goal: row.get("goal")?,
-                status: parse_column(row, "status", str::parse)?,
-                attempt: row.get("attempt")?,
-                contract_version: row.get("contract_version")?,
-                last_report: optional_json_column(row, "last_report_json")?,
-                last_report_attempt: row.get("last_report_attempt")?,
-            })
-        },
-    )
+    query(conn, "SELECT id, json_extract(contract_json, '$.goal') AS goal, status, attempt, contract_version FROM nodes WHERE parent_id = ?1 ORDER BY rowid", [id], child_from_row)
+}
+
+pub(crate) fn direct_children_full(
+    conn: &Connection,
+    id: &str,
+) -> Result<Vec<FullChildSummary>, VlvError> {
+    query(conn, "SELECT id, json_extract(contract_json, '$.goal') AS goal, status, attempt, contract_version, last_report_json, last_report_attempt FROM nodes WHERE parent_id = ?1 ORDER BY rowid", [id], |row| Ok(FullChildSummary {
+        node_id: row.get("id")?,
+        goal: row.get("goal")?,
+        status: parse_column(row, "status", str::parse)?,
+        attempt: row.get("attempt")?,
+        contract_version: row.get("contract_version")?,
+        last_report: optional_json_column(row, "last_report_json")?,
+        last_report_attempt: row.get("last_report_attempt")?,
+    }))
 }
 
 pub(crate) fn ask_from_row(row: &Row<'_>) -> rusqlite::Result<AskRecord> {
@@ -663,6 +680,8 @@ fn note_from_row(row: &Row<'_>) -> rusqlite::Result<NoteRecord> {
     })
 }
 
+const VISIBLE_NOTES_PREDICATE_SQL: &str = "n.run_id = ?2 AND (n.scope = 'run' OR (?1 IS NOT NULL AND n.scope = 'subtree' AND n.node_id IN (SELECT id FROM ancestors)))";
+
 const NOTE_SUPERSEDED_SQL: &str = "EXISTS(SELECT 1 FROM notes s WHERE s.supersedes_note_id = n.id)";
 
 pub(crate) fn get_note(conn: &Connection, id: &str) -> Result<NoteRecord, VlvError> {
@@ -712,8 +731,7 @@ pub(crate) fn list_notes(
         "{ANCESTORS_CTE}, candidates AS (
             SELECT n.*, n.rowid AS position, {NOTE_SUPERSEDED_SQL} AS superseded
             FROM notes n
-            WHERE n.run_id = ?2
-              AND (n.scope = 'run' OR (?1 IS NOT NULL AND n.scope = 'subtree' AND n.node_id IN (SELECT id FROM ancestors)))
+            WHERE {VISIBLE_NOTES_PREDICATE_SQL}
               AND (?3 IS NULL OR n.scope = ?3) AND (?4 IS NULL OR n.topic = ?4)
          )
          SELECT * FROM candidates WHERE (?5 OR NOT superseded) ORDER BY position DESC"
@@ -737,6 +755,36 @@ pub(crate) fn list_notes(
         }
     }
     Ok(page)
+}
+
+pub(crate) struct NoteIndicesPage {
+    pub notes: Vec<NoteIndex>,
+    pub omitted: usize,
+}
+
+pub(crate) fn applicable_note_indices_for_node(
+    conn: &Connection,
+    node: &NodeRecord,
+    limit: usize,
+) -> Result<NoteIndicesPage, VlvError> {
+    let notes = query(conn, &format!("{ANCESTORS_CTE} SELECT n.id, n.run_id, n.node_id, n.author_node_id, n.scope, n.topic, n.supersedes_note_id, n.created_at, {NOTE_SUPERSEDED_SQL} AS superseded FROM notes n WHERE {VISIBLE_NOTES_PREDICATE_SQL} AND NOT ({NOTE_SUPERSEDED_SQL}) ORDER BY n.rowid DESC"), params![node.id, node.run_id], |row| Ok(NoteIndex {
+        note_id: row.get("id")?, run_id: row.get("run_id")?, node_id: row.get("node_id")?,
+        author_node_id: row.get("author_node_id")?, scope: parse_column(row, "scope", str::parse)?,
+        topic: row.get("topic")?, supersedes_note_id: row.get("supersedes_note_id")?,
+        created_at: row.get("created_at")?, superseded: row.get("superseded")?,
+    }))?;
+    let omitted = notes.len().saturating_sub(limit);
+    Ok(NoteIndicesPage {
+        notes: notes.into_iter().take(limit).collect(),
+        omitted,
+    })
+}
+
+pub(crate) fn latest_external_note_id(
+    conn: &Connection,
+    node: &NodeRecord,
+) -> Result<Option<String>, VlvError> {
+    Ok(conn.query_row(&format!("{ANCESTORS_CTE} SELECT n.id FROM notes n WHERE {VISIBLE_NOTES_PREDICATE_SQL} AND NOT ({NOTE_SUPERSEDED_SQL}) AND n.author_node_id <> ?1 ORDER BY n.rowid DESC LIMIT 1"), params![node.id, node.run_id], |row| row.get(0)).optional()?)
 }
 
 #[derive(Default)]

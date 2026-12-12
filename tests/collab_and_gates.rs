@@ -25,7 +25,7 @@ impl Cli {
     fn root(&self, extra: &[&str]) -> String {
         let mut a = vec!["init", "--goal", "root"];
         a.extend(extra);
-        self.ok(&a)["data"]["root_node_id"].as_str().unwrap().into()
+        self.ok(&a)["data"]["node_id"].as_str().unwrap().into()
     }
     fn spawn(&self, parent: &str, extra: &[&str]) -> String {
         let mut a = vec!["spawn", parent, "--goal", "child", "--as", parent];
@@ -298,7 +298,7 @@ fn open_asks_gate_writes_but_allow_self_notes_asks_and_failed_reports() {
         assert_eq!(r.1["error"]["details"]["open_ask_ids"], json!([own]));
     }
     c.answer(&root, &own);
-    assert_eq!(c.ok(&["show", &root])["data"]["node"]["status"], "active");
+    assert_eq!(c.ok(&["show", &root])["data"]["status"], "active");
 }
 
 #[test]
@@ -1259,4 +1259,153 @@ fn root_resume_and_pending_status_guidance_match_state() {
         .as_str()
         .unwrap()
         .contains("terminal and immutable"));
+}
+
+#[test]
+fn query_views_show_flattened_details_and_note_visibility() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let a = c.spawn(&root, &[]);
+    let b = c.spawn(&root, &[]);
+    c.claim(&a, "0");
+    c.claim(&b, "0");
+    let child = c.spawn(&b, &["--attempt", "1"]);
+    c.claim(&child, "0");
+    let add = |node: &str, actor: &str, content: &str, extra: &[&str]| {
+        let mut args = vec!["note", "add", node, "--content", content, "--as", actor];
+        args.extend_from_slice(extra);
+        c.ok(&args)["data"]["note_id"].as_str().unwrap().to_owned()
+    };
+    let first = add(&a, &a, "first", &["--topic", "a", "--attempt", "1"]);
+    let second = add(&b, &b, "second", &["--topic", "b", "--attempt", "1"]);
+    add(&a, &a, "sibling", &["--scope", "subtree", "--attempt", "1"]);
+    add(
+        &child,
+        &child,
+        "descendant",
+        &["--scope", "subtree", "--attempt", "1"],
+    );
+    assert_eq!(c.next(&b)["parent_latest_external_note_id"], first);
+    add(&root, &root, "self", &[]);
+    let show = c.ok(&["show", &root, "--notes-limit", "1"])["data"].clone();
+    assert_eq!(show["latest_external_note_id"], second);
+    assert_eq!(show["notes"].as_array().unwrap().len(), 1);
+    assert!(show["omitted_notes"].as_u64().unwrap() >= 2);
+    assert!(show.get("node").is_none());
+    assert!(show.get("recent_events").is_none());
+    assert!(show.get("subtree_asks_summary").is_none());
+    assert!(show["notes"][0].get("content").is_none());
+    assert!(show["direct_children"][0].get("last_report").is_none());
+    let full = c.ok(&["show", &root, "--full"])["data"].clone();
+    assert!(full.get("node").is_none());
+    assert!(full["notes"][0].get("content").is_some());
+    assert!(full["direct_children"][0].get("last_report").is_some());
+    assert!(full["direct_children"][0]
+        .get("last_report_attempt")
+        .is_some());
+    assert!(full["recent_events"].is_array());
+    assert!(full["subtree_asks_summary"].is_object());
+    let ask = c.ask(&root, "1");
+    c.answer(&root, &ask);
+    assert_eq!(c.next(&root)["parent_latest_external_note_id"], second);
+    add(
+        &b,
+        &root,
+        "replace b",
+        &["--topic", "different", "--supersedes", &second],
+    );
+    assert_eq!(c.next(&root)["parent_latest_external_note_id"], first);
+    add(&a, &root, "replace a", &["--supersedes", &first]);
+    assert!(c.next(&root)["parent_latest_external_note_id"].is_null());
+}
+
+#[test]
+fn next_reports_parent_versions_and_absence() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    let child = c.spawn(&root, &[]);
+    c.claim(&child, "0");
+    let before = c.next(&child);
+    let contract_path = c.0.path().join("contract.json");
+    std::fs::write(&contract_path, r#"{"goal":"changed"}"#).unwrap();
+    c.ok(&[
+        "amend",
+        &child,
+        "--contract",
+        contract_path.to_str().unwrap(),
+        "--as",
+        &root,
+    ]);
+    let after = c.next(&child);
+    assert_eq!(before["parent_attempt"], after["parent_attempt"]);
+    assert_eq!(after["parent_contract_version"], 2);
+    let mut report = vec![
+        "report",
+        &child,
+        "--status",
+        "done",
+        "--summary",
+        "ok",
+        "--attempt",
+        "1",
+        "--contract-version",
+        "1",
+        "--as",
+        &child,
+    ];
+    error(&c.run(&report), 5, "CONFLICT");
+    report[9] = "2";
+    c.ok(&report);
+    let inactive = c.next(&child);
+    assert_eq!(inactive["parent_status"], "done");
+    assert_eq!(inactive["parent_attempt"], 1);
+    assert_eq!(inactive["parent_contract_version"], 2);
+    c.ok(&["cancel", &root, "--as", &root]);
+    let empty = c.ok(&["next"])["data"].clone();
+    for field in [
+        "parent_id",
+        "parent_status",
+        "parent_attempt",
+        "parent_contract_version",
+        "parent_latest_external_note_id",
+    ] {
+        assert!(empty[field].is_null(), "{field}");
+    }
+}
+
+#[test]
+fn missing_entities_use_specific_id_keys() {
+    let c = Cli::new();
+    let root = c.root(&[]);
+    for (args, entity, key) in [
+        (vec!["tree", "--run", "missing"], "run", "run_id"),
+        (vec!["show", "missing"], "node", "node_id"),
+        (
+            vec!["answer", "missing", "--text", "x", "--as", &root],
+            "ask",
+            "ask_id",
+        ),
+        (
+            vec![
+                "note",
+                "add",
+                &root,
+                "--content",
+                "x",
+                "--supersedes",
+                "missing",
+                "--as",
+                &root,
+            ],
+            "note",
+            "note_id",
+        ),
+    ] {
+        let result = c.run(&args);
+        error(&result, 4, "NOT_FOUND");
+        assert_eq!(
+            result.1["error"]["details"],
+            json!({"entity": entity, key: "missing"})
+        );
+    }
 }

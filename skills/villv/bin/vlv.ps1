@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 if ($env:VLV_LAUNCHER_PROBING -eq '1') { exit 1 }
 $hasPipelineInput = $MyInvocation.ExpectingInput
 $pipelineInput = if ($hasPipelineInput) { @($input) } else { @() }
-$requiredRange = '>=0.1.0, <0.2.0'
+$requiredVersion = '0.1.0-beta.1'
 $workingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
 
 function Stop-Launcher([string]$Headline) {
@@ -98,14 +98,10 @@ function Test-CompatibleBinary([string]$Path) {
     }
 
     $identifier = '[0-9A-Za-z-]+'
-    $semver = [regex]::Match($version, "\A\s*(?:(?:vlv|villv)[^\S\r\n]+)?0\.1\.(?<patch>0|[1-9][0-9]*)(?:-(?<pre>$identifier(?:\.$identifier)*))?(?:\+$identifier(?:\.$identifier)*)?\s*\z")
-    $prerelease = $semver.Groups['pre'].Value
-    if ($semver.Success -and
-        !($semver.Groups['patch'].Value -eq '0' -and $prerelease) -and
-        $prerelease -notmatch '(^|\.)0[0-9]+(\.|$)') {
+    if ($version -cmatch "\A[^\S\r\n]*(?:(?:vlv|villv)[^\S\r\n]+)?0\.1\.0-beta\.1(?:\+$identifier(?:\.$identifier)*)?[^\S\r\n]*(?:\r?\n)?\z") {
         return @{ Ok = $true; Path = $file.FullName }
     }
-    return @{ Ok = $false; Reason = "$Path --version output does not match required range ($requiredRange)" }
+    return @{ Ok = $false; Reason = "$Path --version output does not match required version ($requiredVersion)" }
 }
 
 function Find-CompatibleBinary([string]$Path) {
@@ -192,4 +188,4 @@ if ($cargoHome) {
     }
 }
 
-Stop-Launcher "No valid vlv ($requiredRange) found: not found in VLV_BIN, Path, target\{release,debug}, or CARGO_HOME\bin."
+Stop-Launcher "No valid vlv ($requiredVersion) found: not found in VLV_BIN, Path, target\{release,debug}, or CARGO_HOME\bin."

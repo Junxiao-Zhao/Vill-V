@@ -11,7 +11,7 @@ run_tool() {
     fi
 }
 
-required_range='>=0.1.0, <0.2.0'
+required_version='0.1.0-beta.1'
 case $0 in
     /*) launcher=$0 ;;
     */*) launcher=./$0 ;;
@@ -51,7 +51,7 @@ print_hint() {
 }
 
 unavailable() {
-    diagnostic "No valid vlv ($required_range) found: $1."
+    diagnostic "No valid vlv ($required_version) found: $1."
     print_hint
     exit 1
 }
@@ -73,35 +73,28 @@ validate_candidate() {
         diagnostic "$1 points to the launcher itself"
         return 1
     fi
-    version=$(VLV_LAUNCHER_PROBING=1 "$1" --version </dev/null 2>/dev/null)
+    version=$(VLV_LAUNCHER_PROBING=1 "$1" --version </dev/null 2>/dev/null; status=$?; printf "."; exit "$status")
     probe_status=$?
+    version=${version%.}
     if [ "$probe_status" -ne 0 ]; then
         diagnostic "$1 --version exited with status $probe_status"
         return 1
     fi
-    printf '%s\n' "$version" | (export LC_ALL=C; run_tool awk '
-            NF {
-                if (++lines > 1) exit
+    printf '%s' "$version" | (export LC_ALL=C; run_tool awk '
+            NR == 1 {
                 sub(/^[[:space:]]+/, "")
                 sub(/[[:space:]]+$/, "")
                 sub(/^(vlv|villv)[[:space:]]+/, "")
-                if ($0 !~ /^0\.1\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/) next
-                sub(/\+.*/, "")
-                if ($0 ~ /^0\.1\.0-/) next
-                sub(/^0\.1\.[0-9]+-?/, "")
-                count = split($0, identifiers, /\./)
-                for (i = 1; i <= count; i++)
-                    if (identifiers[i] ~ /^0[0-9]+$/) next
-                valid = 1
+                valid = ($0 ~ /^0\.1\.0-beta\.1(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/)
             }
-            END { exit !(lines == 1 && valid) }
+            END { exit !(NR == 1 && valid) }
         ' 2>/dev/null)
     semver_status=$?
     if [ "$semver_status" -eq 127 ]; then
         diagnostic "cannot validate $1 --version output (awk not found)"
         return 1
     elif [ "$semver_status" -ne 0 ]; then
-        diagnostic "$1 --version output does not match required range ($required_range)"
+        diagnostic "$1 --version output does not match required version ($required_version)"
         return 1
     fi
 }
