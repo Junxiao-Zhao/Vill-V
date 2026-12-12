@@ -1,26 +1,31 @@
 # Vill-V CLI & Protocol Reference
 
-Reference for `vlv` flags, env/hook vars, write-fence axioms, predicates, JSON envelopes, warnings, errors, and exit codes. Routine workflows: [../SKILL.md](../SKILL.md); topology & Flows A–D: [../adapters.md](../adapters.md).
+Reference for `vlv` `0.1.0-beta.1` (`vlv_schema: "vlv/v0.1.0-beta.1"`): flags, launcher lookup, 15 command output shapes, `NoteIndex` & `latest_external_note_id` rules, write-fence axioms, scheduling predicates, warnings, errors, and exit codes. Routine workflows: [../SKILL.md](../SKILL.md); topology & Flows A–D: [../adapters.md](../adapters.md).
 
 ## 1. Version, Launcher & Environment Variables
 
-- **CLI version**: `>=0.1.0, <0.2.0` (`0.1.0-*` pre-releases rejected).
-- **Launcher & `--as`**: Run via `<SKILL_DIR>/bin/vlv --state <dir> ...` (POSIX) or `<SKILL_DIR>/bin/vlv.ps1 --state <dir> ...` (`pwsh` 7.3+); pass `--state <dir>` explicitly (`VLV_STATE` fallback only). Pass `--as <actor>` on writes except `init` (no actor env var). Only `root` answers asks (`--as <root_node_id>`).
+- **CLI version & schema**: Exact CLI version **`0.1.0-beta.1`** (`vlv --version` prints `vlv 0.1.0-beta.1`). Both success and failure JSON envelopes emit `"vlv_schema": "vlv/v0.1.0-beta.1"`. SQLite `user_version = 2` is unchanged (reads existing v2 databases in place without migration).
+- **Launcher (`bin/vlv`, `bin/vlv.ps1`)**: Run via `<SKILL_DIR>/bin/vlv --state <dir> ...` (POSIX) or `<SKILL_DIR>/bin/vlv.ps1 --state <dir> ...` (Windows `pwsh` 7.3+). Pass `--state <dir>` explicitly (`VLV_STATE` fallback only) and `--as <actor>` on writes except `init` (no actor env var). Only `root` answers asks (`--as <root_node_id>`). Both launchers accept **exact version `0.1.0-beta.1`** (preserving valid SemVer build metadata and `vlv ` / `villv ` prefix; rejecting `0.1.0` and all other versions), suppress `--version` noise, export `VLV_LAUNCHER`, and resolve in order:
+  1. `VLV_BIN`: Explicit override; fails fast to stderr (exit `1`) if missing, non-executable, self-referential, or not exact `0.1.0-beta.1`.
+  2. `PATH` scan: Skips non-matching binaries (including `0.1.0`) and falls back.
+  3. Local Cargo & Cargo bin: `<repo_root>/target/release/vlv`, `<repo_root>/target/debug/vlv`, and `${CARGO_HOME:-$HOME/.cargo}/bin/vlv` (`.exe` on Windows).
 - **Environment variables**:
   - `VLV_LAUNCHER`: Exported by `bin/vlv` / `bin/vlv.ps1` with the launcher's canonical absolute path.
   - `VLV_STATE`: Fallback `--state` dir when omitted (briefs MUST pass `--state <dir>`).
-  - `VLV_BIN`: Override binary path (`>=0.1.0, <0.2.0`, non-`0.1.0-*`; use absolute path across working dirs).
+  - `VLV_BIN`: Explicit binary path override (exact `0.1.0-beta.1`; use an absolute path across working dirs).
   - `VLV_NOTIFY`: Global `vlv ask` notify cmd (overridden by `init --notify <cmd>`). Read in **asking worker's env** — pass `init --notify <cmd>` if host strips child env vars.
 - **Notify hook (`vlv ask`)**: Fires post-commit with a **5s timeout** (use absolute paths across worktrees) and 5 env vars: `VLV_ASK_ID`, `VLV_NODE_ID`, `VLV_RUN_ID`, `VLV_QUESTION`, `VLV_STATE`. Check `notify_triggered`, `notify_succeeded`, and `warnings` (`NOTIFY_HOOK_FAILED`); hook failure never rolls back the ask.
 
 ## 2. All 14 Commands & Flags
+
+14 top-level commands yield 15 `command` output names (`note` splits into `note add` and `note list`). `show --full` is the sole new CLI flag in `0.1.0-beta.1`.
 
 | Group | Command | Exact Flags |
 | :--- | :--- | :--- |
 | **Lifecycle & Views (5)** | `init` | `init --goal "<g>" [--workspace <dir>] [--max-depth <n>] [--max-children <n>] [--max-retries <n>] [--notify <cmd>] [--new-run] [--contract <file\|->]` |
 | | `spawn` | `spawn <parent> (--contract <f\|-> \| --goal "<g>" [--scope "<s>"] [--acceptance "<a>"] [--max-depth <n>] [--max-children <n>] [--max-retries <n>]) [--after <id>]... [--key <idem>] --as <parent> [--attempt <n>]` |
 | | `resume` | `resume <id> --attempt <expected> [--notes-limit <n>] --as <id>` |
-| | `show` | `show <id> [--notes-limit <n>]` |
+| | `show` | `show <id> [--full] [--notes-limit <n>]` |
 | | `tree` | `tree [--run <run_id>] [--node <node_id>] [--all]` |
 | **Scheduling & Transitions (6)** | `next` | `next [<parent>] [--explain]` |
 | | `report` | `report <self> (--file <path\|-> \| --status <done\|failed> --summary "<t>" [--output <s>]...) --as <self> [--attempt <n>] [--contract-version <v>]` |
@@ -32,18 +37,61 @@ Reference for `vlv` flags, env/hook vars, write-fence axioms, predicates, JSON e
 | | `answer` | `answer <ask_id> [--attempt <n>] --text "<t>" [--option "<o>"] [--artifact "<r>"]... [--rationale "<r>"] --as <root>` |
 | | `note` | `note add <node> --content "<t>" [--scope run\|subtree] [--topic "<tag>"] [--supersedes <id>] --as <actor> [--attempt <n>]` / `note list [--run <run_id>] [--node <node_id>] [--scope run\|subtree] [--topic "<tag>"] [--include-superseded] [--limit <n>]` |
 
-### Command Behavioral Specifics
+### Unified Primary Keys & Input Schemas
 
-- **Schemas (`deny_unknown_fields`)**: `Contract`: `goal` (non-blank), `scope` (`""`), `acceptance` (`""`), `budget` (`{max_depth, max_children, max_retries}` `u32 | null`), `inputs` (`Vec<Value>`). `init` `--goal`/`--max-*` override `--contract`; `spawn` `--contract` conflicts with inline flags. `ReportPayload`: `status` (`"done" | "failed"`), `summary` (non-blank), `outputs` (`Vec<Value>`), optional `score`, `escalations`, `followups`.
-- **`init`**: Fixes `runs.max_depth` if `--max-depth` is set; creates `root` (`active`, `attempt = 1`, `contract_version = 1`). Rejects `ACTIVE_RUN_EXISTS` without `--new-run` if any non-terminal run exists.
-- **`spawn`**: Needs `active` parent + `own_open_asks(parent) == 0`. Repeatable `--after <id>`: same run, non-`cancelled`, acyclic. `--key <idem>`: idempotent among non-`cancelled` children of same parent (`CONFLICT` on fingerprint mismatch; `data.brief: null` + `IDEMPOTENT_REUSE_NON_PENDING` if past `pending`). Child starts `pending`, `attempt = 0`, `contract_version = 1`.
-- **`resume` & `show`** (default `--notes-limit 10`): `resume` (non-`root` only; CAS `attempt += 1`; warns `RECLAIMED_ACTIVE_NODE` on active node unless `just_unblocked || needs_attention`) returns `attempt`, `contract_version`, `retry_count`, `contract`, `last_report` (`last_report_attempt`), own answered `asks`, `notes`, `omitted_notes`, direct children report summaries, and `recent_events`. Pure read-only `show` adds `status`, `deps`, untruncated own `asks`, non-`cancelled` subtree Q&A summary, and `events`.
-- **`tree` & `next`**: `tree` shows non-terminal runs (`active`/`failed` roots) + top-level `open_asks` inbox; `--all` includes terminal runs; bare `tree` warns `NO_ACTIVE_RUNS` when only terminal runs exist. `next` defaults to sole active run's `root` (`0` -> empty; `>= 2` -> `AMBIGUOUS_ACTIVE_RUN`); if `P.status != active`, buckets are empty while `--explain` still returns `explain` (`in_subtree: bool` per step).
-- **`report`**: Persists `last_report_json` and `last_report_attempt = node.attempt`. Non-`root` `done` needs `--attempt` + `--contract-version` (rejects subtree open asks or `pending | active | failed` descendants). Non-`root` `failed` needs `--attempt`, allows `own_open_asks > 0` (auto-cancels own open asks), and rejects `pending | active` descendants. `root` omits `--contract-version` and optional `--attempt`.
-- **`fail`, `retry`, `cancel`**: `fail` (strict ancestor) marks `pending | active` non-`root` `failed`, cancels own `open` asks, and checks `--target-attempt <n>`; `--cascade` cancels `pending | active | failed` strict descendants + open asks and returns `affected_dependents` (else `ACTIVE_DESCENDANTS`). `retry` resets `failed` non-`root` -> `pending` (or `failed` `root` -> `active`), checks `max_retries`, bumps `retry_count += 1` & `attempt += 1` (never `0`), checks active ancestors and cycles. `cancel` (strict ancestor or `root` on self) cascades `cancelled` + closes subtree asks, returning `affected_dependents` (rejects `done | cancelled`).
-- **`amend`**: Actor MUST be `target.parent_id` or `run.root_node_id`; needs >=1 of `--contract`, `--drop-after`, `--add-after`. `--contract` (`pending | active | failed`) bumps `contract_version += 1` + snapshots `events`; `--expected-contract-version <v>` is optimistic lock. `--drop-after` / `--add-after` (`pending | failed` only; idempotent; `--add-after` same run, non-self-loop, non-`cancelled`) run drop (`DEPENDENCY_NOT_FOUND` warning if absent) -> add -> cycle check, logging `deps_amended` **without** bumping `contract_version`. If `runs.max_depth == Some(M)`, setting `root` `max_depth` to `null` or `target.depth + new_max_depth > M` raises `BUDGET_EXCEEDED`.
-- **`ask` & `answer`**: `ask` keeps `active`, sets `attempt = node.attempt`, allowed when `own_open_asks > 0`. `answer` (`root`, `active`, optional `--attempt`) rejects non-`open` asks (`CONFLICT`), leaving node statuses unchanged.
-- **`note add` & `note list`**: `note add` defaults `--scope run` (`root` on non-`root` warns `ROOT_RUN_NOTE_ON_CHILD`); `--scope subtree` limits to `<target_node>` + descendants. `author_node_id` = `actor` (`actor == target` if `active`, or `actor == root`); target `pending | active | failed`. `--supersedes <old_id>` allowed ONLY for `root` or original `author_node_id`, same `run_id`, `scope`, and mount `node_id` (mismatch -> `GUARDRAIL_VIOLATION`, NOT `CONFLICT`; already superseded -> `CONFLICT`). `root` may supersede a `run`-scoped note on a `done | cancelled` mount. `note list` (default `--limit 50`): omitting `--run` and `--node` with `>= 2` active runs -> `AMBIGUOUS_ACTIVE_RUN`; omitting `--node` returns `run` notes only (`--scope subtree` requires `--node`); on `NOTES_TRUNCATED`, raise `--limit` or filter `--topic`.
+- **Canonical keys & opaque data**: Output primary keys are `node_id`, `run_id`, `ask_id`, `note_id`, and `event_seq` (`root_node_id`, `parent_id`, `author_node_id`, `supersedes_note_id` preserved). User-submitted `inputs`, `outputs`, `score`, note `content`, and raw event `data` are opaque and never recursively renamed. No legacy aliases or nested `node` wrappers exist.
+- **Input schemas (`deny_unknown_fields`)**:
+  - `Contract`: `goal` (non-blank string per `trim()`), `scope` (`""`), `acceptance` (`""`), `budget` (`{max_depth, max_children, max_retries}` `u32 | null`), `inputs` (`array`). `init` `--goal`/`--max-*` override `--contract`; `spawn` `--contract` conflicts with inline flags.
+  - `ReportPayload`: `status` (`"done" | "failed"`), `summary` (non-blank string per `trim()`), `outputs` (`array`, optional on input, defaults `[]`), optional `score` (`null`), `escalations` (`[]`), `followups` (`[]`). Output `last_report` always materializes all 6 keys.
+  - **Single-body artifact input**: Write long reports once to an assigned persistent path per attempt (e.g., `$STATE/artifacts/$RUN_ID/$NODE_ID/$ATTEMPT/<file>.md`, skill convention only — CLI does not create dirs, copy, scan, or manage retention), then pass a concise `summary` and the persistent path in `report --file`:
+
+```json
+{
+  "status": "done",
+  "summary": "Round 2 review complete; 2 Medium items remain.",
+  "outputs": ["/state/artifacts/run1/n17/1/review.md"]
+}
+```
+
+### Exact `data` Output Shapes (All 15 `command` Values)
+
+Let field sets **`N`** = `node_id, run_id, parent_id, status, attempt, contract_version`, **`R`** = `N + retry_count, contract, last_report, last_report_attempt, asks[], direct_children[], notes[], omitted_notes, latest_external_note_id`, and **`W`** = `node_id, event_seq, status` (expanded flat into `data`, never nested as `N`/`R`/`W` objects):
+
+| `command` | Exact `data` Fields | Value Constraints & Behavioral Specifics |
+| :--- | :--- | :--- |
+| `init` | `N, contract` | Flat (`parent_id: null`, `status: "active"`, `attempt: 1`, `contract_version: 1`, merged `contract`); no `root_node_id` or `node` wrapper. Fixes `runs.max_depth` if `--max-depth` is set. Rejects `ACTIVE_RUN_EXISTS` without `--new-run`. |
+| `spawn` | `N, idempotent_reused, brief` | Flat (no `contract` or `node` echo). Requires `active` parent + `own_open_asks(parent) == 0`; repeatable `--after <id>` (same run, non-`cancelled`, acyclic). Child starts `pending` (`attempt: 0`, `contract_version: 1`). `--key <idem>` reuses non-`cancelled` child of same parent (`CONFLICT` on fingerprint mismatch; when `status != "pending"`, `idempotent_reused: true`, `brief: null`, warning `IDEMPOTENT_REUSE_NON_PENDING`). |
+| `resume` | `R` | Non-`root` CAS claim (`attempt += 1`; warns `RECLAIMED_ACTIVE_NODE` if `active` and neither `just_unblocked` nor `needs_attention`). Constraints: `parent_id` non-null, `status: "active"`, `attempt >= 1`, `asks[]` has **own `answered` asks only** (retaining `ask.attempt`), `direct_children[]` is `Child[]`, `notes[]` is `NoteIndex[]` (no `content`, `superseded: false`, `--notes-limit` default `10`). Omits `recent_events`, `subtree_asks_summary`, `deps`, timestamps. |
+| `show` | Default: `R, depth, created_at, updated_at, claimed_at, deps[]` · `--full`: `+ recent_events[], subtree_asks_summary` | Pure read-only (all 5 statuses, `attempt >= 0`, `parent_id` nullable for `root`, own `asks[]` of all statuses `open\|answered\|cancelled`). `deps[]` is `Dependency[]` (`{node_id, status, goal}`). **Default**: `Child[]` (`{node_id, status, goal, attempt, contract_version}`) and `NoteIndex[]` (no `content`), omits `recent_events` & `subtree_asks_summary`. **`--full`**: upgrades `direct_children[]` to `FullChild[]` (`Child + last_report, last_report_attempt`), upgrades `notes[]` to `Note[]` (`+ content`, still `superseded: false` & `--notes-limit` default `10`), adds `recent_events[]` (max `5`, `{event_seq, run_id, node_id, event_type, actor_node_id, created_at, data}`) and `subtree_asks_summary` (`{open: AskSummary[], answered: AskSummary[]}` using `ask_id`, excluding self & `cancelled` nodes). Never reads external files or dumps the DB. |
+| `tree` | `runs[], tree[], open_asks[], status_counts` | `runs[]`: `{run_id, root_node_id, workspace, status}`. `tree[]`: `TreeNode` (`{node_id, run_id, parent_id, status, attempt, contract_version, depth, goal, dep_ids[], own_open_asks, children[]}`). `open_asks[]`: full `Ask[]` (`ask_id`, `status: "open"`). `status_counts`: `{}` when empty, else only present `NodeStatus` counts (`>= 1`). `--all` includes terminal runs; bare `tree` warns `NO_ACTIVE_RUNS` when only terminal runs exist. |
+| `next` | `parent_id, parent_status, parent_attempt, parent_contract_version, parent_latest_external_note_id, parent_open_asks, can_report_done, ready_to_start[], active[], needs_action[], waiting_deps[]` (`+ explain` if `--explain`) | Defaults to sole active run's `root` (`>= 2` -> `AMBIGUOUS_ACTIVE_RUN`; `0` active runs -> 5 nullable `parent_*` fields `null`, `parent_open_asks: 0`, `can_report_done: false`, all 4 buckets `[]`, and `explain: {blockers: []}` if `--explain`). Non-`active` existing `<parent>` returns actual `parent_*` fields, `parent_open_asks: 0`, `can_report_done: false`, empty buckets, and `explain: {blockers: []}` if `--explain`. `ready_to_start[]`: `{node_id, status: "pending", goal, attempt, contract_version}` (withheld with `PARENT_OPEN_ASKS_BLOCKING` if `parent_open_asks > 0`). `active[]`: `{node_id, status: "active", goal, attempt, contract_version, has_children, own_open_asks, subtree_open_asks, resumable, just_unblocked, needs_attention}`. `needs_action[]`: `failed` (`{node_id, status: "failed", goal, attempt, contract_version, reason: "failed"}`, no `unsatisfied_deps`) or `broken_dep` (`{node_id, status: "pending", goal, attempt, contract_version, reason: "broken_dep", unsatisfied_deps[]}`). `waiting_deps[]`: `{node_id, status: "pending", goal, attempt, contract_version, unsatisfied_deps[]}`. `explain.blockers[]` (`{node_id, status, open_ask_ids[], unsatisfied_deps[], has_cancelled_dep, in_subtree}`) is emitted **only** when `--explain` is passed. |
+| `report` | `W, attempt, last_report_attempt, cancelled_asks[]` | Persists `last_report` and sets `last_report_attempt` to the node's current `attempt` (`>= 1`). Non-`root` `done` needs `--attempt` + `--contract-version` (blocked by subtree open asks or `pending \| active \| failed` descendants). Non-`root` `failed` needs `--attempt`, auto-cancels own open asks (`cancelled_asks[]`), and rejects `pending \| active` descendants. `root` omits `--contract-version` and optional `--attempt`. |
+| `fail` | `W, cancelled_descendants[], cancelled_asks[], affected_dependents[]` | Strict ancestor sets `pending \| active` non-`root` to `failed`, cancels own open asks (`cancelled_asks[]`), and checks `--target-attempt <n>` against the target's current attempt (actor `--attempt` checks actor only). `--cascade` cancels `pending \| active \| failed` strict descendants (`cancelled_descendants[]`, excluding target) + their open asks; else `ACTIVE_DESCENDANTS`. `affected_dependents[]` lists non-terminal nodes directly depending on newly cancelled nodes. |
+| `retry` | `W, attempt, retry_count` | Resets `failed` non-`root` -> `pending` (or `failed` `root` -> `active`), checks `max_retries`, increments `retry_count += 1` (`>= 1`) & `attempt += 1` (`>= 1`), verifies active ancestors & acyclicity. `--attempt <n>` checks actor only. |
+| `cancel` | `W, cancelled_nodes[], cancelled_asks[], affected_dependents[]` | Strict ancestor or `root` on self cancels target + non-terminal subtree (`cancelled_nodes[]` min `1`, includes target) + subtree open asks; rejects `done \| cancelled`. `--attempt <n>` checks actor only. |
+| `amend` | `W, contract_version` | Actor MUST be `target.parent_id` or `run.root_node_id`; needs `>= 1` of `--contract`, `--drop-after`, `--add-after`. `--attempt <n>` checks actor only. `--contract` (`pending \| active \| failed`) increments `contract_version += 1` + logs snapshot (`--expected-contract-version <v>` is optimistic lock; setting `root` `max_depth` to `null` or `target.depth + new_max_depth > runs.max_depth` raises `BUDGET_EXCEEDED`). `--drop-after`/`--add-after` (`pending \| failed` only) run drop (`DEPENDENCY_NOT_FOUND` warning if absent) -> add (same run, non-self-loop, non-`cancelled`) -> cycle check without bumping `contract_version`. |
+| `ask` | `node_id, event_seq, ask_id, status, attempt, notify_triggered, notify_succeeded` | Keeps `active`, `status: "open"`, and sets `attempt` to the node's current `attempt` (`>= 1`); allowed when `own_open_asks > 0`. If `notify_triggered == false`, `notify_succeeded == false`. |
+| `answer` | `node_id, event_seq, ask_id, status` | `root` (`active`, optional `--attempt`) sets ask `status: "answered"`; `node_id` is the asking node. Rejects non-`open` asks (`CONFLICT`). Does not mutate node statuses or create a Note. |
+| `note add` | `note_id, run_id, node_id, author_node_id, scope, topic, supersedes_note_id, event_seq` | Defaults `--scope run` (`root` on non-`root` warns `ROOT_RUN_NOTE_ON_CHILD`); `--scope subtree` limits to mount `node_id` + descendants. Target `pending \| active \| failed`; `author_node_id = actor` (`actor == target` if `active`, or `actor == root`). `--supersedes <old_id>` allowed ONLY for `root` or original `author_node_id`, same `run_id`, `scope`, and mount `node_id` (mismatch -> `GUARDRAIL_VIOLATION`, NOT `CONFLICT`; already superseded -> `CONFLICT`). `root` may supersede a `run`-scoped note on a `done \| cancelled` mount. No `content` echo. |
+| `note list` | `notes[], total_matching, omitted_notes` | `notes[]` is `Note[]` (each with `note_id` & `content`; default `--limit 50`). Omitting `--run` and `--node` with `>= 2` active runs -> `AMBIGUOUS_ACTIVE_RUN`; omitting `--node` returns `run` notes only (`--scope subtree` requires `--node`). On `NOTES_TRUNCATED`, raise `--limit` to `total_matching` or filter `--topic`. |
+
+### `NoteIndex` vs. Bodies & `latest_external_note_id`
+
+- **`NoteIndex` rule**: Default `show` and `resume` return `NoteIndex` (`{note_id, run_id, node_id, author_node_id, scope, topic, supersedes_note_id, created_at, superseded: false}`) **without `content` — even when `omitted_notes == 0`**. Always read contract-required topics via `vlv note list --node <self> --topic "<tag>"` (raise `--limit` if `omitted_notes > 0`; pass `--include-superseded` for superseded history).
+- **Exact definition (`latest_external_note_id` on `show X` / `resume X`, `parent_latest_external_note_id` on `next X`)**:
+  Computed relative to node `X` (independent of caller, host, or `--as`) within the same `run_id`:
+  1. Take `scope == "run"` notes plus `scope == "subtree"` notes mounted on `X` or `X`'s ancestors.
+  2. Exclude any note targeted by a later `supersedes_note_id` (unfiltered by author or topic; the superseding note itself stays eligible).
+  3. Exclude notes authored by `X` (`author_node_id == X`).
+  4. Select the newest remaining `note_id` by insertion order (`rowid DESC`), or `null` if none — never sorted by timestamp or ID string, across all topics regardless of `--notes-limit`.
+- **All 6 edge cases & capability boundaries**:
+  1. *No external notes + `X` self-writes twice*: stays `null`.
+  2. *Ancestor posts `run` note A, then `X` posts note B*: points to A, even if A falls outside `--notes-limit`.
+  3. *Sibling posts `subtree` note, or descendant posts `breaker:*` on itself*: `X`'s hint does not change (parent reads `note list --node <child>` on callback).
+  4. *External author supersedes A with C, or `root` legitimately supersedes across author/topic*: points to C (existing same `run_id`, mount `node_id`, `scope`, and author rules apply).
+  5. *`X` is `root` with external `run` notes A then B on different mounts; `root` supersedes B then A*: hint falls back from B to A, then `null` (`root`'s own superseding notes are excluded).
+  6. *`root` answers an `ask`*: changes Ask state only; note hint is unchanged until a new note is written.
+  - **Capability boundaries**: Session-local equality hint only — no persisted read cursor, no ACK, no wakeup, and no effect on `can_report_done`, `needs_attention`, or write admission. If an external note appears and is legitimately superseded by `X` between two queries, or if a non-latest note is superseded, the hint can revert or remain unchanged. Authoritative requirement changes use `amend --contract`; human decisions use `ask`/`answer`.
 
 ## 3. Actor Admission, Write Fences & Open-Ask Axioms
 
@@ -51,7 +99,7 @@ Reference for `vlv` flags, env/hook vars, write-fence axioms, predicates, JSON e
 2. **`done | cancelled`**: Terminal actors reject writes (`INVALID_STATUS`), except `root` calling `note add <mount> --supersedes <old_id>` on a `done | cancelled` mount for an existing `run`-scoped note.
 3. **`pending` (non-`root`)**: Allows ONLY `resume <self> --attempt <expected> --as <self>` (`INVALID_STATUS` otherwise).
 4. **`failed`**: Non-`root` `failed` actors reject writes; `failed` `root` allows ONLY `retry <root> --as <root>` and `cancel <root> --as <root>`.
-5. **Unified write fence**: Outside `init`/`resume`, non-`root` writes require `actor.status == active` + `--attempt <n>` (missing -> `USAGE_ERROR`; mismatch -> `CONFLICT`). `root` may omit `--attempt` (validated if passed). `resume` (non-`root` only) enforces CAS `--attempt <expected>` (`USAGE_ERROR`/`CONFLICT`; match -> `attempt += 1`).
+5. **Unified write fence (actor vs. target)**: Outside `init`/`resume`, non-`root` writes require `actor.status == active` + `--attempt <n>` (missing -> `USAGE_ERROR`; mismatch -> `CONFLICT`). `root` may omit `--attempt` (validated if passed). `resume` (non-`root` only) enforces CAS `--attempt <expected>` (`USAGE_ERROR`/`CONFLICT`; match -> `attempt += 1`). Note that `fail --target-attempt <n>` fences the **target's** attempt against stale callbacks, whereas `--attempt <n>` on `cancel`, `retry`, and `amend` validates the **actor** only.
 6. **Open-ask gates**:
    - **Non-`root`**: With `own_open_asks(actor) > 0`, allow ONLY `ask`, `note add <self>`, or `report <self> --status failed`; others fail `NOT_READY` (`details.open_ask_ids`).
    - **`root` self-unblock**: `root` is NOT blocked from `answer` on its own `open` ask (or `note add` / `cancel` / etc. per state rules).
@@ -66,18 +114,51 @@ Reference for `vlv` flags, env/hook vars, write-fence axioms, predicates, JSON e
 | `max_retries` | Before `retry` increments, `retry_count < min(a.budget.max_retries)` across ancestors incl. target. |
 
 - **`own_blockers_empty(x)`**: `own_open_asks(x) == 0` AND all `--after` deps of `x` are `done`.
-- **`just_unblocked(x)`**: `x.status == active && own_blockers_empty(x)` and `EXISTS` an `answered` ask with `(node_id = x.id, attempt = x.attempt)` (resets to `false` when `resume x` increments `x.attempt += 1`).
-- **`needs_attention(x)`** (bottom-up over direct children `ch` of `x`): `true` iff **`own_blockers_empty(x)`**, `x` has `>= 1` direct child, AND: (1) `∃ ch` in `ready_to_start` (`pending && own_blockers_empty(ch)`), (2) `∃ ch` in `failed` or `broken_dep` (`pending && has_cancelled_dep(ch)`), (3) `∃ ch`: `ch.status == active && (just_unblocked(ch) || needs_attention(ch))`, or (4) `∀ ch`: `ch.status IN ('done', 'cancelled')`. Gated by `own_blockers_empty(x)` to avoid false alarms; unlike `just_unblocked`, not cleared merely by `resume` advancing `attempt`.
+- **`just_unblocked(x)`**: `x.status == active && own_blockers_empty(x)` and `EXISTS` an `answered` ask with `(node_id = x.node_id, attempt = x.attempt)` (resets to `false` when `resume x` increments `x.attempt += 1`).
+- **`needs_attention(x)`** (bottom-up over direct children `ch` of `x`): `true` iff **`own_blockers_empty(x)`**, `x` has `>= 1` direct child, AND: (1) `∃ ch` in `ready_to_start` (`pending && own_blockers_empty(ch)`), (2) `∃ ch` in `failed` or `broken_dep` (`pending && has_cancelled_dep(ch)`), (3) `∃ ch`: `ch.status == active && (just_unblocked(ch) || needs_attention(ch))`, or (4) `∀ ch`: `ch.status IN ('done', 'cancelled')`. Gated by `own_blockers_empty(x)`; unlike `just_unblocked`, not cleared merely by `resume` advancing `attempt`.
 - **`can_report_done`**: `true` iff `P.status == active`, `0` subtree open asks, and zero `pending | active | failed` descendants.
-- **4 `next` buckets**: `ready_to_start` (`pending && own_blockers_empty(c)` when `parent_open_asks == 0`; includes `attempt`), `active` (`attempt`, `contract_version`, `has_children`, `own_open_asks`, `subtree_open_asks`, `resumable`, `just_unblocked`, `needs_attention`), `needs_action` (`failed`, `broken_dep` [`pending && has_cancelled_dep`]), `waiting_deps` (`pending && !own_blockers_empty && !has_cancelled_dep`).
 - **Historical reports**: `last_report_attempt < attempt` means `last_report` is from a prior attempt.
 
 ## 5. JSON Envelopes, Warnings, Error Codes & Exit Codes
 
-Commands emit one `vlv/v0.1` JSON object on stdout (compact piped/non-TTY; pretty TTY). Plain text occurs only on `--help`/`-h`/`help`/`--version`/`-V`, bare `vlv` on TTY (help, exit `2`), and launcher resolution failure (stderr, exit `1`).
+Commands emit one `vlv/v0.1.0-beta.1` JSON object on stdout (compact piped/non-TTY; pretty TTY). Plain text occurs only on `--help`/`-h`/`help`/`--version`/`-V`, bare `vlv` on TTY (help, exit `2`), and launcher resolution failure (stderr, exit `1`).
 
-- **Success**: `{"vlv_schema": "vlv/v0.1", "ok": true, "command": "...", "data": {...}, "warnings": [...]}`
-- **Failure**: `{"vlv_schema": "vlv/v0.1", "ok": false, "command": "...", "error": {"code": "...", "message": "...", "exit_code": N, "details": {...}}}`
+```json
+{
+  "vlv_schema": "vlv/v0.1.0-beta.1",
+  "ok": true,
+  "command": "next",
+  "data": {
+    "parent_id": "n3",
+    "parent_status": "active",
+    "parent_attempt": 1,
+    "parent_contract_version": 2,
+    "parent_latest_external_note_id": "note1",
+    "parent_open_asks": 0,
+    "can_report_done": true,
+    "ready_to_start": [],
+    "active": [],
+    "needs_action": [],
+    "waiting_deps": []
+  },
+  "warnings": []
+}
+```
+
+```json
+{
+  "vlv_schema": "vlv/v0.1.0-beta.1",
+  "ok": false,
+  "command": "show",
+  "error": {
+    "code": "NOT_FOUND",
+    "message": "node `n99` not found",
+    "exit_code": 4,
+    "details": {"entity": "node", "node_id": "n99"}
+  }
+}
+```
+
 - **Warnings**: `NOTIFY_HOOK_FAILED` (`ask`), `ROOT_RUN_NOTE_ON_CHILD` (`note add`), `NOTES_TRUNCATED` (`resume`/`show`/`note list`), `IDEMPOTENT_REUSE_NON_PENDING` (`spawn`), `RECLAIMED_ACTIVE_NODE` (`resume`), `NO_ACTIVE_RUNS` (`tree`), `PARENT_OPEN_ASKS_BLOCKING` (`next`), `DEPENDENCY_NOT_FOUND` (`amend --drop-after`).
 
 | Error `code` | Exit | Meaning & Agent Reaction |
@@ -90,12 +171,12 @@ Commands emit one `vlv/v0.1` JSON object on stdout (compact piped/non-TTY; prett
 | `BUDGET_EXCEEDED` | `3` | `max_depth`, `max_children`, `max_retries`, or `runs.max_depth` hit. Stop expanding, `cancel`, or escalate. |
 | `GUARDRAIL_VIOLATION` | `3` | Actor/same-run admission failed, unauthorized `amend`/`note`, or unauthorized `--supersedes` (wrong author, cross-run, or mismatched `scope`/mount `node_id` — NOT `CONFLICT`). |
 | `DEPENDENCY_CYCLE` | `3` | Cycle in `--after`/`--add-after`/`retry` (`details.cycle_nodes`). Fix flags or repair edge via `amend`. |
-| `AMBIGUOUS_ACTIVE_RUN` | `3` | `next` (no `<P>`) or `note list` (no `--run`/`--node`) with `>= 2` active runs. Pass `<root_node_id>` from `details.candidate_roots` (or `--run`/`--node`). |
+| `AMBIGUOUS_ACTIVE_RUN` | `3` | `next` (no `<P>`) or `note list` (no `--run`/`--node`) with `>= 2` active runs. Pass `root_node_id` from `details.candidate_roots` (or `--run`/`--node`). |
 | `UNSUPPORTED_SCHEMA_VERSION` | `3` | Incompatible DB schema (`user_version != 2`). Use fresh `--state <dir>`. |
 | `DATABASE_ERROR` | `3` | SQLite storage failure. Check path/disk health and `details`. |
 | `IO_ERROR` | `3` | Filesystem error outside JSON parsing (`--state <dir>` or cwd). Fix path/permissions. |
-| `NOT_FOUND` | `4` | Missing run, node, ask, or note ID. Verify via `tree`/`show`/`note list`. |
-| `CONFLICT` | `5` | `details.expected_attempt` -> lease changed, **stop turn**; `details.expected_target_attempt` -> stale `fail`, **discard callback**; `details.sqlite_error` -> DB busy, **retry with backoff**. Also `--expected-contract-version`/`--contract-version` mismatch, non-`open` ask, already-superseded `<old_id>`, and `--key` collision. |
+| `NOT_FOUND` | `4` | Missing DB (`details.path`) or missing entity (`details.entity` = `"run"\|"node"\|"ask"\|"note"` with corresponding `run_id` / `node_id` / `ask_id` / `note_id`). Verify via `tree`/`show`/`note list`. |
+| `CONFLICT` | `5` | `details.expected_attempt` -> lease changed, **stop turn**; `details.expected_target_attempt` -> stale `fail`, **discard callback**; `details.expected_contract_version` -> `amend`/`report done` version mismatch, inspect `show`, align work, re-submit; `details.sqlite_error` -> DB busy, **retry with backoff**. Also non-`open` ask, already-superseded note, and `--key` collision. |
 
 ### Exit Codes
 

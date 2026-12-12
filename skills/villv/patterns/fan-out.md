@@ -42,7 +42,7 @@ container / root (active)
    - Pass stable references in `contract.inputs`.
    - **Parent-mounted `--scope subtree` notes** set local conventions for that container and its descendants without leaking to sibling containers (`note add "$CONTAINER" ... --scope subtree --topic "conventions"`).
    - **Worker-mounted `--scope run` notes** (default) broadcast cross-slice interface discoveries and environment quirks to all siblings (`note add "$SELF" ... --scope run --topic "interface"`).
-   - Workers receive applicable notes on `resume`; if `omitted_notes > 0`, recover via `vlv note list --node "$SELF"` per [SKILL.md §3](../SKILL.md#3-core-task-model--worker-loop).
+   - On `resume` (and default `show`), `notes[]` returns `NoteIndex` entries **without `content`** even when `omitted_notes == 0`: fetch required note bodies via `vlv note list --node "$SELF" [--topic "<tag>"]` (raising `--limit` to `total_matching` if `omitted_notes > 0`) per [SKILL.md §3](../SKILL.md#3-core-task-model--worker-loop), and observe `latest_external_note_id` for newly visible external notes across turns.
 
 ## 4. Scheduling, Recovery & Single-Owner Convergence
 
@@ -51,7 +51,7 @@ container / root (active)
    - `needs_action` (`broken_dep`): run `amend --drop-after <cancelled_id>` or `cancel`.
    - Hung/crashed live slice: stop host unit first, `vlv fail "$CHILD" --target-attempt "$CHILD_ATTEMPT"`, then `retry` or `cancel`.
 2. **Single-owner convergence**:
-   - Audit every `done` slice's `last_report` (`summary`, `outputs`) via `vlv show "$CHILD"` against `scope` and `acceptance`.
+   - Inspect every `done` slice via `vlv show "$CHILD"` (`last_report.summary`, `last_report.outputs`, and referenced persistent artifact files read on demand; `vlv show "$CONTAINER" --full` is optional for batch audit) and verify actual artifacts against `scope` and `acceptance` (**never** treat `status: "done"` alone as acceptance).
    - Run shared schema/index/snapshot generators and integrated build/test checks once in the parent (never in parallel workers).
    - Follow [Dedicated vs. Inline Lifecycle](../SKILL.md#dedicated-container-vs-inline-coordinator-lifecycle): a dedicated container (or `root` closing the run) verifies `can_report_done: true` in `vlv next` before `report done`; an inline coordinator converges only its slices, keeps the parent `active`, and passes the integrated result downstream.
 
