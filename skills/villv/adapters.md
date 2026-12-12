@@ -1,144 +1,88 @@
 # Vill-V Harness Adapters & Topology Rules
 
-`villv` keeps [SKILL.md](SKILL.md) and `patterns/*.md` independent of specific agent runtimes. Use this reference to choose a valid topology (`depth=1` vs `depth>=2`), map `vlv` scheduling to host execution tools, recover crashed units, and prune subtrees safely.
+`villv` keeps [SKILL.md](SKILL.md) and `patterns/*.md` runtime-agnostic. Use [SKILL.md](SKILL.md#1-quick-start--entry-routing)'s launcher (`--state <dir>`, `--as <actor>` except `init`); see [Dispatch Brief Forwarding](SKILL.md#dispatch-brief-forwarding) and [Quick Start](SKILL.md#1-quick-start--entry-routing) for `[villv recovery]`.
 
-All `vlv` commands below assume the platform launcher from [SKILL.md](SKILL.md) (`<SKILL_DIR>/bin/vlv` on POSIX, `<SKILL_DIR>/bin/vlv.ps1` via PowerShell 7.3+ (`pwsh`) on Windows) with explicit `--state <dir>`.
+## 1. Topology Contract
 
-## 1. Topology Contract (`depth=1` Flat Planner vs `depth>=2` Nesting)
+- **Default `depth=1` Flat Planner (`init --max-depth 1`)**: `root` is sole `spawn` caller. For decomposition, `root` spawns a depth-1 planner (`spawn <root> --goal "..." --as <root>`), which runs `report <planner> --file <plan.json>` (`"status":"done"`) or `--status done --summary "..."` (`--attempt`/`--contract-version`) and exits `done`. `root` reads `show <planner>` and spawns depth-1 children (`--after <planner>` if needed).
+- **Opt-in `depth>=2` Nesting Preconditions** (BOTH required; else `depth=1`):
+  1. **Capacity yield**: Waiting containers end turn cleanly while `active` so descendants run without slot deadlock.
+  2. **Deep-ask surfacing & parent re-scan**: Deep `ask`s never raise `needs_attention` on ancestors (`root` checks `tree --run <run_id>`/`tree` `open_asks`), **AND** branch completion or `root` `answer` triggers parents to re-run `next` (`just_unblocked`/`needs_attention` -> `resume`).
 
-### Default: `depth=1` Flat Planner (`init --max-depth 1`)
+## 2. State/Host Boundary & Continuation Modes
 
-Use `depth=1` as the default topology unless the active harness satisfies both nesting preconditions below:
+`vlv` stores **zero host handles** (blind to processes, streams, external edits):
 
-- `root` is the **sole** `spawn` caller (`init --max-depth 1` enforces the hard ceiling).
-- When work needs decomposition, `root` spawns a depth-1 planning worker (`spawn <root> --goal "Decompose ..." --as <root>`).
-- The planner reports its decomposition via `report <planner> --file <plan.json> --attempt <n> --contract-version <v> --as <planner>` (with `"status": "done"` inside `<plan.json>`) or inline `report <planner> --status done --summary "..." [--output ...] --attempt <n> --contract-version <v> --as <planner>` and exits terminal `done`.
-- `root` wakes natively on the planner's completion, reads the decomposition via pure read-only `vlv --state <dir> show <planner>`, and directly spawns the depth-1 execution children under `root` (passing `--after <planner>` when useful).
-
-### Opt-In: `depth>=2` Nesting Preconditions
-
-Intermediate containers (`depth >= 1` calling `spawn`) are safe ONLY when the active harness satisfies **BOTH** preconditions:
-
-1. **Capacity yield**: Waiting intermediate containers yield host execution capacity (ending their turn cleanly while `status == active`) so descendant execution units can run without starving or deadlocking concurrency slots.
-2. **Deep-ask surfacing & relevant parent re-scan**:
-   - Newly opened deep `ask`s surface up to `root` — because unanswered deep `ask`s do **not** raise `needs_attention` on ancestor containers, `root` discovers them via `vlv --state <dir> tree --run <run_id>` (or bare `vlv --state <dir> tree` when discovering active runs; top-level `open_asks`).
-   - **AND** cross-branch completion or `root` answering a deep `ask` triggers the relevant parent scheduler(s) to re-run `vlv next` (observing `just_unblocked` / `needs_attention` propagation and dispatching `resume <container> --attempt <n>`).
-
-**Fallback rule**: If either precondition is absent or unverified on the active harness, fall back to `depth=1` (`init --max-depth 1`).
-
-## 2. State & Host Boundary
-
-`vlv` stores **zero host handles** and has no visibility into host processes, token streams, or external file edits:
-
-- **Host harness owns**: launching execution units, tracking live unit handles/IDs, enforcing concurrency limits, forcefully stopping/killing live units, isolating workspaces/worktrees, and delivering parent callbacks/wakeup on completion or abnormal exit.
-- **`vlv` owns**: SQLite WAL task state (`user_version = 2`), DAG edges, `--attempt` CAS fences (blocking stale callbacks and concurrent duplicate claims), `--contract-version` fences, and `vlv next` objective scheduling facts.
-- **Execution-unit equivalence & wakeup selection**: `vlv` treats all execution units identically (subagent workers, independent top-level threads, or standalone CLI/tmux sessions) and allows mixing them freely in the same tree with zero `vlv`-side special casing. Decide whether to specify a wakeup convention strictly by whether the host execution primitive delivers native parent callbacks:
-  - **With native parent callback** (e.g., managed subagent/worker primitives): zero extra wakeup convention — wait for the host's native callback on turn end, completion, or failure.
-  - **Without native parent callback** (e.g., independent top-level threads or standalone CLI sessions): agree on a host-level wakeup convention in the dispatch brief (such as a proactive child-to-parent notification on completion/blocker, paired with an optional low-frequency scheduled fallback check) while keeping all `vlv` commands identical.
-  - **In-place session continuation vs. fresh unit dispatch**:
-    - **In-place session continuation**: When a host continues a finished `active` execution unit in the same session/thread, that unit keeps its held `attempt` (never calling `vlv resume` or copying `attempt` from `show`) and runs pure read-only `vlv --state <dir> show <node>` (plus `vlv --state <dir> note list --node <node>` if `omitted_notes > 0`) to pick up new notes and any amended `contract` / `contract_version` before writing or calling `report done`.
-    - **Fresh unit dispatch**: When a parent instead dispatches a new execution unit to resume or take over the node, that fresh unit claims the node via CAS `vlv --state <dir> --as <node> resume <node> --attempt <current_attempt>` (per [SKILL.md](SKILL.md) §3 and §6).
-- **Parent reconciliation rule**: Before dispatching any child in `vlv next`, the parent MUST:
-  1. Reconcile the host's live child list with `vlv --state <dir> next <parent>` (if a child is still live in the host, wait for its callback/wakeup rather than re-dispatching).
-  2. Verify `own_open_asks(parent) == 0` before dispatching `resume <child> --attempt <c.attempt>` (the DB also enforces `own_open_asks(parent) == 0` on `spawn` and `resume`).
+- **Host owns**: launch, live IDs, concurrency caps, kill/stop, workspace isolation, parent callbacks.
+- **`vlv` owns**: SQLite WAL (`user_version=2`), DAG edges, `--attempt`/`--contract-version` CAS fences, `vlv next`.
+- **Equivalence & wakeup**: Subagents, top-level threads, and CLI sessions mix freely. **Native callback**: await wakeup. **No native callback**: agree in brief on proactive notify + optional low-frequency fallback.
+- **Continuation modes**:
+  - *In-place*: `active` unit continues in same session/thread, keeps `attempt` (never calls `resume` or copies `attempt` from `show`), runs `show <node>` (`note list --node <node>` if `omitted_notes>0`) for new notes & amended `contract`/`contract_version`.
+  - *Fresh dispatch*: New unit claims via CAS `resume <node> --attempt <current_attempt>` ([Parent Re-Dispatch Rule](SKILL.md#parent-re-dispatch-rule)).
+- **Parent reconciliation**: Before dispatching from `next <parent>`, wait if live in host and check `own_open_asks(parent)==0` (DB-enforced on `spawn`/`resume`).
 
 ## 3. Harness Capability Matrix & Mappings
 
-| Harness | Spawn Child Unit | Default `max-depth` | Native Completion Callback | Stop / Kill Live Unit | Human Channel (`root` only) | Operational Notes |
-| :--- | :--- | :---: | :--- | :--- | :--- | :--- |
-| **T3 Code** | `delegate_task` (`mode: "async"`; `isolation: "worktree"` for isolated checkouts, `"shared"` for nested workers) | `1` (`>=2` supported via nested `delegate_task`) | Automatic parent wakeup on child completion, error, or turn end (tracks `waiting_for_children`) | `task_cancel` (`t3_thread_interrupt` for top-level `t3_thread_launch` fallback only) | `root` conversation only | See **T3 Code operational notes** below (`orchestrator_capabilities`, `isolation: "worktree"` / `"shared"`, `t3_thread_send` continuation, and `t3_thread_launch` / `t3_thread_handoff`). |
-| **Claude Code** | `Agent` (`run_in_background: true` / fg) | `1` (flat default) | Background completion notification / fg return | Host task stop / interrupt | `root` conversation only | Subagents lack direct human chat; `Agent` workers execute leaf tasks or planning reports under `depth=1`. Use `SendMessage` (`to`) only if reusing an existing live agent. |
-| **Codex CLI** | `spawn_agent` + `wait_agent` | `1` (flat default) | `wait_agent` completion return | Host agent close / interrupt | `root` conversation only | Keep `max-depth 1` so `root` remains sole scheduler and avoids waiting-container slot deadlock. |
-| **Antigravity** | `invoke_subagent` | `1` (or `>=2` if verified) | Automatic message back to parent | `manage_subagents` (`kill` / `kill_all`) | `root` conversation only | Subagents launch asynchronously in background and notify parent on completion or turn end. Never poll in a loop; end turn cleanly when awaiting callbacks or `open_asks`. |
+| Harness | Spawn Unit | `max-depth` | Native Callback | Stop / Kill | Human | Notes |
+|:---|:---|:---:|:---|:---|:---|:---|
+| **T3 Code** | `delegate_task` (`mode:"async"`; `isolation:"worktree"\|"shared"`) | `1` (`>=2` nested) | Auto wakeup on done/error/turn end (`waiting_for_children`) | `task_cancel` (`t3_thread_interrupt` for `t3_thread_launch`) | `root` | See T3 notes below. |
+| **Claude Code** | `Agent` (`run_in_background:true`/fg) | `1` | Background notice / fg return | Host stop/interrupt | `root` | No subagent chat; `Agent` under `depth=1`. `SendMessage` (`to`) live reuse only. |
+| **Codex CLI** | `spawn_agent` + `wait_agent` | `1` | `wait_agent` return | Host close/interrupt | `root` | Keep `max-depth 1` to avoid slot deadlock. |
+| **Antigravity** | `invoke_subagent` | `1` (`>=2` if verified) | Auto message to parent | `manage_subagents` (`kill`/`kill_all`) | `root` | Async notify; never poll; end turn on `open_asks`. |
 
 *T3 Code operational notes*:
-1. Call `orchestrator_capabilities` once per thread before the first `delegate_task`; rely on automatic async notifications and do not poll `task_status`.
-2. **Isolated-checkout containers (default)**: Use `delegate_task(mode: "async", isolation: "worktree")` — supports cross-repo worktrees via `target.projectId` (discovered with `t3_project_list`) and cross-machine delegation via `target.environmentId`, with native automatic parent wakeup (no manual `t3_thread_send` callback or `schedule_task` fallback monitor needed).
-3. **Base `HEAD` precondition & branch naming**: `isolation: "worktree"` branches from the target project's current `HEAD` on an auto-named branch; ensure the target project is on a clean desired base commit before delegating, and have the container switch/rename to its agreed branch (e.g., `git checkout -b <branch>`).
-4. **Nested delegation (`depth >= 2`)**: The container's brief MUST explicitly authorize calling `orchestrator_capabilities` once and launching nested `delegate_task(mode: "async", isolation: "shared")` children inside the same worktree; T3 natively tracks `waiting_for_children`.
-5. **In-place continuation**: A parent can continue a finished `childThreadId` in the same worktree/branch via `t3_thread_send(mode: "auto")` (e.g., after parent adjudication or a post-merge rebase), returning a new `taskId` with native completion wakeup (retaining the worker's existing `attempt` and refreshing state via `show` per §2).
-6. **Authorized top-level fallback (`t3_thread_launch`)**: Use `t3_thread_launch` ONLY when the user explicitly requests or authorizes independent top-level threads — including when user-authorized top-level worktree threads need `workspaceStrategy` options such as an explicit `baseRef != HEAD` (`origin/main`, `startFromOrigin: true`) or multi-repo `workspaceStrategy.repositories`. Only when `t3_thread_launch` is used (lacking native parent callbacks) do proactive `t3_thread_send` callbacks plus an optional low-frequency `schedule_task` fallback monitor apply.
-7. **Cross-machine thread handoff**: To move/continue the current thread itself onto a linked remote environment, use `t3_thread_handoff` (distinct from child `delegate_task` with `target.environmentId` and from `t3_thread_launch`).
+1. Call `orchestrator_capabilities` once per thread before first `delegate_task`; use async notices, never poll `task_status`.
+2. **Isolated containers (default)**: `delegate_task(mode:"async", isolation:"worktree")` supports `target.projectId` (`t3_project_list`) & `target.environmentId` with native wakeup (no `t3_thread_send` callback or `schedule_task` monitor).
+3. **Base `HEAD` & branch**: `isolation:"worktree"` branches from target `HEAD` on auto-named branch; ensure clean base commit first, then rename (`git checkout -b <branch>`).
+4. **Nested (`depth>=2`)**: Brief MUST authorize `orchestrator_capabilities` once and nested `delegate_task(mode:"async", isolation:"shared")` in same worktree; T3 tracks `waiting_for_children`.
+5. **In-place continuation**: Continue finished `childThreadId` in same worktree/branch via `t3_thread_send(mode:"auto")` (post-adjudication/rebase), yielding `taskId` with native wakeup (keeps `attempt`, refreshes via `show` per §2).
+6. **Top-level fallback (`t3_thread_launch`)**: ONLY when user requests/authorizes independent top-level threads — incl. `workspaceStrategy` (`baseRef!=HEAD` e.g. `origin/main`, `startFromOrigin:true`, or `workspaceStrategy.repositories`). Proactive `t3_thread_send` callbacks and optional low-frequency `schedule_task` monitors apply ONLY here.
+7. **Remote handoff**: Move/continue current thread onto linked remote environment via `t3_thread_handoff` (distinct from `delegate_task` `target.environmentId` & `t3_thread_launch`).
 
-*Cross-harness rules*:
-- Every write command (except `init`) uses `--as <actor>` explicitly, and all human answers are entered in `root` via `vlv --state <dir> answer <ask_id> ... --as <root_id>`.
-- **Read-only Reviewer / Judge sandbox access**: Logically read-only Reviewers and Judges still execute `vlv resume` and `vlv report`, so their host sandbox MUST permit writes to `--state <dir>` even when the repository/workspace is mounted read-only.
+*Cross-harness rules*: `--as <actor>` on writes (except `init`); answer asks in `root` (`answer <ask_id> ... --as <root_id>`). **Read-only Reviewer / Judge sandbox**: Reviewers/Judges run `vlv resume` and `vlv report`, so sandboxes MUST allow writes to `--state <dir>` even when workspace is read-only.
 
 ## 4. Concrete Flows
 
-### Flow A: `depth=1` Flat Plan-then-Execute
+### Flow A: Flat Plan-then-Execute
 
-1. `root` (`n1`) runs `vlv --state <dir> init --goal "<goal>" --max-depth 1`.
-2. `root` spawns planner `n2` (`vlv --state <dir> spawn n1 --goal "Produce execution plan" --as n1`) and dispatches a child unit calling `vlv --state <dir> --as n2 resume n2 --attempt 0`.
-3. `n2` inspects the codebase, writes its structured plan into `report.json`, and calls `vlv --state <dir> --as n2 report n2 --file report.json --attempt 1 --contract-version 1` (`status: "done"`).
-4. `root` wakes on `n2`'s completion, reads `vlv --state <dir> show n2` (`last_report`), spawns execution nodes `n3`, `n4`, ... under `n1` (`--after n2` if desired), checks `vlv --state <dir> next n1`, and dispatches them.
+1. `root` (`n1`): `init --goal "<goal>" --max-depth 1`, `spawn n1 --goal "..." --as n1` (`n2`), dispatch `resume n2 --attempt 0 --as n2`.
+2. `n2` writes `report.json`, runs `report n2 --file report.json --attempt 1 --contract-version 1 --as n2` (`"status":"done"`).
+3. `root` reads `show n2`, spawns `n3`, `n4`, ... (`--after n2` if needed), checks `next n1`, dispatches.
 
-### Flow B: `depth>=2` Nested Container & Deep-Ask Unblock
+### Flow B: Nested Container & Deep-Ask Unblock
 
-1. `root` (`n1`) spawns intermediate container `n2` (`max_depth >= 2`), dispatches `resume n2 --attempt 0`, and awaits callbacks.
-2. `n2` spawns leaf `n3`, dispatches `resume n3 --attempt 0`, and ends its turn cleanly while staying `active`.
-3. `n3` hits a human decision gate and calls `vlv --state <dir> ask n3 --attempt 1 --question "..." --as n3`, keeping `n3` `active` and ending its turn cleanly (firing `init --notify <cmd>` if configured).
-   - At this point, `vlv next n2` shows `n3` in `active` with `own_open_asks: 1`, `just_unblocked: false`, `needs_attention: false`. `n2.needs_attention` remains `false` (zero false alarms).
-4. `root` checks `vlv --state <dir> tree --run <run_id>`, surfaces `ask_1` from top-level `open_asks` to the human, and ends its turn cleanly if no other work is active.
-5. Human answers in `root`; `root` runs `vlv --state <dir> --as n1 answer ask_1 --text "..."`.
-   - Once `own_blockers_empty(n3)` holds (all open asks and blockers on `n3` are cleared), `just_unblocked(n3)` flips to `true`, which propagates `needs_attention: true` up to `n2`.
-6. `root` runs `vlv --state <dir> next n1`, sees `n2` in `active` with `needs_attention: true` (and not live in host), and dispatches `resume n2 --attempt <n2.attempt>`.
-7. `n2` runs `vlv --state <dir> next n2`, sees `n3` in `active` with `just_unblocked: true` (once all of `n3`'s open asks and blockers are cleared), confirms `own_open_asks(n2) == 0` and `n3` is not live in host, and dispatches `resume n3 --attempt <n3.attempt>`.
-8. `n3`'s `resume` increments `n3.attempt += 1`, returns the answered `ask_1`, and resets `just_unblocked(n3)` to `false`.
+1. `root` (`n1`) spawns `n2` (`max_depth>=2`) -> `resume n2 --attempt 0`; `n2` spawns `n3` -> `resume n3 --attempt 0`, ends turn (`active`).
+2. `n3` calls `ask n3 --attempt 1 --question "..." --as n3`, stays `active`, ends turn (fires `init --notify`). `next n2`: `n3` shows `own_open_asks:1`, `just_unblocked:false`, `needs_attention:false`; `n2.needs_attention` is `false`.
+3. `root` checks `tree --run <run_id>`, surfaces `ask_1` (`open_asks`), ends turn if idle. Human answers; `root` runs `answer ask_1 --text "..." --as n1`. When `own_blockers_empty(n3)` holds, `just_unblocked(n3)=true` raises `needs_attention:true` on `n2`.
+4. `root` (`next n1`: `n2` `needs_attention:true`, not live) -> `resume n2 --attempt <n2.attempt>`. `n2` (`next n2`: `n3` `just_unblocked:true`, `own_open_asks(n2)==0`, not live) -> `resume n3 --attempt <n3.attempt>` (`n3.attempt+=1`, returns `ask_1`, resets `just_unblocked(n3)`).
 
-### Flow C: Normal Turn-End Callback vs. Crash Takeover
+### Flow C: Normal Turn-End Callback, Parent-Adjudication Handoff & Crash Takeover
 
-A parent waking without a terminal `report` MUST distinguish two mutually exclusive callback paths before touching `vlv` state:
+On wake without terminal `report`, separate two paths before mutating `vlv`:
 
-- **Normal turn-end callback (NOT a crash)**:
-  1. Reconcile task state via `vlv --state <dir> next <parent>` (checking `own_open_asks` on the child's `active` direct-child row) or `vlv --state <dir> show <c>` (checking `data.asks` for any entry with `status == "open"`).
-  2. If an open ask exists: keep the ask open, leave `c` `active`, and notify/escalate to `root` (`vlv --state <dir> tree --run <run_id>`). **Never** call `fail` on a normal turn-end waiting on an open ask (which would cancel the ask).
-  3. **Parent-adjudication handoff**: Check for an **unadjudicated** parent-adjudication handoff note on `c` matching `c`'s current `attempt` (e.g., the latest non-superseded `breaker:<review_id>` note from [`patterns/review-loop.md`](patterns/review-loop.md) §4 whose recorded `attempt` equals `c.attempt` and has no matching `ruling:<review_id>` note citing its `breaker_note_id`). If one exists:
-     1. Do **not** treat the turn end as a crash or missing-report failure.
-     2. **Verify continuation path & eligibility BEFORE recording `ruling:<review_id>`**:
-        - Confirm `c` has no live host unit and `own_open_asks(parent) == 0`.
-        - **In-place session continuation** (§2): permitted for any `active` node (`has_children` `true` or `false`) when the host supports continuing the same session in place.
-        - **Fresh unit dispatch (`vlv resume`)**: permitted ONLY when `c` satisfies [SKILL.md](SKILL.md) §6's Parent Re-Dispatch Rule (`c.has_children == true`, `c.resumable == true`, AND `c.just_unblocked || c.needs_attention`). *(On fresh-dispatch-only hosts, a childless node with no eligible handback path does not yield on a breaker note — see [patterns/review-loop.md](patterns/review-loop.md) §4.)*
-        - If an eligibility gate is not yet met (e.g., `own_open_asks(parent) > 0`, or for fresh dispatch, `c` is not yet eligible under [SKILL.md](SKILL.md) §6's Parent Re-Dispatch Rule), leave the breaker unadjudicated (do NOT write `ruling:<review_id>` yet) and revisit it on the parent's next reconciliation once the gate clears.
-     3. Once eligible, perform parent adjudication, persist `ruling:<review_id>` citing `breaker_note_id`, and immediately hand control back to `c` via in-place session continuation (§2) or fresh dispatch calling CAS `vlv --state <dir> --as <c> resume <c> --attempt <c.attempt>`.
-     4. **Reuse on deferred fresh claim (`NOT_READY`)**: If a fresh unit's `resume` is later rejected with `NOT_READY` (for example, if `parent` opened its own ask before the claim ran), once [SKILL.md](SKILL.md) §6's Parent Re-Dispatch Rule again permits dispatch, re-dispatch `resume <c> --attempt <c.attempt>` reusing the existing `ruling:<review_id>` without recording a duplicate ruling. Once `c` has been continued/claimed, later clean turn-end callbacks no longer match that already-ruled `breaker_note_id` and proceed normally through the remaining Flow C branches.
-  4. If `c` is a waiting container awaiting child callbacks: keep waiting and re-dispatch only per [SKILL.md](SKILL.md) §6's Parent Re-Dispatch Rule.
-  5. If `c` is an `active` leaf (`has_children == false`) with zero open asks and no terminal `report`: check `just_unblocked` in `vlv --state <dir> next <parent>` first — if `just_unblocked == true` (because `root` already answered the ask before reconciliation), re-dispatch `c` per [SKILL.md](SKILL.md) §6's Parent Re-Dispatch Rule; otherwise treat the missing report as a worker protocol failure and surface it to `root` (e.g., via `vlv ask` from a non-`root` parent, or directly in `root` after inspecting `vlv show <c>`) rather than stranding `c`.
-- **Host-confirmed abnormal exit or timeout (Crash Takeover)** — restricted **strictly** to process crashes, error terminations, or timeouts:
-  - **Shared prerequisite (before touching `vlv` state or dispatching any replacement)**: Confirm in the host that the old unit `c` has actually terminated. If a timed-out or stuck unit is still live, stop/kill it first via §3's host primitive and confirm it has exited so two workers cannot edit the same workspace concurrently (`vlv fail` only updates task state and does not stop host processes).
-  - **Leaf (or target in `pending | active` with zero `pending | active` descendants)**:
-    1. After confirming the host unit for `c` has exited without a terminal `report`, mark `c` failed per [SKILL.md](SKILL.md) §6 using `--target-attempt <failed_attempt>` bound to the specific failed host execution (if the callback's originating attempt cannot be established, reconcile live host units and `show <c>` first so a late callback never fails a newer replacement attempt):
-       `vlv --state <dir> fail <c> [--attempt <p_att>] --target-attempt <failed_attempt> --reason "host unit exited abnormally" --as <parent>`
-    2. Reset `c` to `pending` (bumps `retry_count += 1` and `attempt += 1`):
-       `vlv --state <dir> retry <c> [--attempt <p_att>] --reason "re-dispatch after host crash" --as <parent>`
-    3. Read the new `attempt` from `vlv --state <dir> next <parent>` (`ready_to_start`) and dispatch a fresh unit calling `resume <c> --attempt <new_attempt>`.
-  - **Crashed `active` nested container with live child work**:
-    - Do **NOT** call `fail --cascade` + `retry` when you want to preserve live or completed descendant work.
-    - After confirming the old container unit `c` has exited, read `c.attempt` from `vlv --state <dir> next <parent>` and dispatch a replacement unit calling CAS `vlv --state <dir> --as <c> resume <c> --attempt <c.attempt>`.
-    - The replacement unit increments `c.attempt += 1` (blocking any zombie writes from the prior unit with `CONFLICT`), inspects `vlv next <c>`, and continues managing the existing subtree.
+**Normal turn-end callback (NOT a crash):**
+1. **Open asks first**: Check `next <parent>` (`own_open_asks`) or `show <c>` (`data.asks` `status=="open"`). If open: keep `c` `active`, escalate to `root` (`tree --run <run_id>`), **never** `fail` (cancels asks).
+2. **Parent-adjudication handoff**: Check for unadjudicated `breaker:<key>` on `c` (`"attempt"==c.attempt`, no `ruling:<key>` citing `breaker_note_id`; review rules: [patterns/review-loop.md](patterns/review-loop.md#6-parent-adjudication--human-escalation)). Never treat as crash/missing report.
+   - **Verify path & eligibility BEFORE writing `ruling:<key>`** (`c` not live, `own_open_asks(parent)==0`):
+     - **Branch 2a — In-place continuation**: Any `active` node (`has_children` `true`/`false`) on hosts supporting §2 in-place mode. Write `ruling:<key>` citing `breaker_note_id`, continue session; worker keeps `attempt`, reads `ruling:<key>` (`note list`), refreshes `contract`/`contract_version` (`show`).
+     - **Branch 2b — Fresh dispatch (`vlv resume`)**: ONLY if `c` meets Parent Re-Dispatch Rule (`has_children==true`, `resumable==true`, `just_unblocked || needs_attention`). Write `ruling:<key>` citing `breaker_note_id`, dispatch CAS `resume <c> --attempt <c.attempt> --as <c>`.
+     - **Branch 2c — Childless replacement (fresh-only hosts, if authorized)**: `resume` is ineligible on childless `active` nodes and `note add` rejects `subtree` on `cancelled` nodes, so run in exact order: (1) confirm old unit exited & `own_open_asks(parent)==0`; (2) **write `ruling:<key>` FIRST** while `c` is `active`; (3) `cancel <c>` (Flow D), saving `affected_dependents`; (4) `spawn` replacement(s); (5) rewire needed `affected_dependents` in **one atomic `amend --drop-after <OLD> --add-after <NEW>`** (or `--drop-after`/`cancel`), avoiding `NOT_FOUND`/early unblock. *(In `review-loop`, childless nodes without handback do not yield on breakers.)*
+     - **Transient gate unmet**: If `own_open_asks(parent)>0` or Branch 2b eligibility is unmet, write no `ruling:<key>` yet; revisit next reconciliation.
+   - **Canonical `ruling:<key>` mount rule**: `actor==root` mounts `--scope subtree` on `c` (`--topic "ruling:<key>"`, citing `"breaker_note_id"`). Non-`root` parent mounts `--scope subtree` on `parent` (`actor==target`; `c` inherits via ancestor lookup) with `"target_node_id":"<c>"` & `"breaker_note_id"`.
+   - **Deferred claim reuse (`NOT_READY`)**: If Branch 2b's `resume` returns `NOT_READY` (e.g., parent opened an ask), once re-dispatchable, re-dispatch `resume <c> --attempt <c.attempt>` reusing existing `ruling:<key>`. Once `c` continues/claims/is replaced, later clean wakes skip that ruled `breaker_note_id` to steps 3–4.
+3. **Waiting container**: Await child callbacks; re-dispatch per [Parent Re-Dispatch Rule](SKILL.md#parent-re-dispatch-rule).
+4. **Active leaf (`has_children==false`, 0 open asks, no unadjudicated `breaker:<key>` matching `c.attempt`, no report)**: Check `just_unblocked` in `next <parent>` first (re-dispatch if `true`); else escalate failure to `root` (`ask` or `show <c>` in `root`).
 
-### Flow D: Safe Early Pruning (`cancel`)
+**Host-confirmed abnormal exit / timeout (Crash Takeover)** — strictly for crashes, errors, or timeouts:
+- **Prerequisite**: Confirm old unit `c` exited (kill via §3 if live; `vlv fail` stops nothing).
+- **Leaf (`pending | active`, zero `pending | active` descendants)**:
+  1. `fail <c> [--attempt <p_att>] --target-attempt <failed_attempt> --reason "..." --as <parent>` (bind `--target-attempt` to failed run; reconcile live units + `show <c>` if uncertain).
+  2. `retry <c> [--attempt <p_att>] --reason "..." --as <parent>` (`retry_count+=1`, `attempt+=1`).
+  3. Read new `attempt` from `next <parent>` (`ready_to_start`), dispatch `resume <c> --attempt <new_attempt>`.
+- **Crashed `active` container with `pending | active` descendants** (live units, unclaimed `pending`, or ask-waiting `active`): Do **NOT** `fail` (`ACTIVE_DESCENDANTS` unless `--cascade` discards work). Confirm old unit exited, read `c.attempt` in `next <parent>`, dispatch CAS `resume <c> --attempt <c.attempt> --as <c>` (`attempt+=1`, fences zombies with `CONFLICT`), inspect `next <c>`.
 
-1. **Stop host units first**: Terminate any live host units in the target subtree (using the host's stop/kill primitive from §3) so obsolete processes stop modifying files.
-2. **Cancel in `vlv`**: Run `vlv --state <dir> cancel <target> [--attempt <a_att>] --reason "<why>" --as <ancestor>` (cascades `cancelled` to all non-terminal descendants and closes all subtree `open` asks).
-3. **Handle `affected_dependents`**: Inspect `affected_dependents` in the `cancel` response (or `broken_dep` entries in `vlv next`'s `needs_action` bucket); use `amend --drop-after` / `--add-after` to rewire salvaged dependents, or `cancel` them too.
+### Flow D: Safe Early Pruning
 
-## 5. Standard Pointer & Recovery Snippets
-
-### Dispatch Brief Forwarding
-
-Do not hand-write custom dispatch templates: parents MUST forward `spawn`'s returned `data.brief` verbatim for the **initial dispatch** of a newly spawned `pending` child (once `vlv next` confirms it is `ready_to_start`). On re-dispatch after `retry`, unblock, or crash takeover, pass the child's verified current `attempt` from `vlv next` instead of replaying an earlier brief with a stale `--attempt`. Append at most one host-level wakeup line ONLY when the host execution primitive lacks native parent callbacks (per §2). If `data.brief` is `null` (an idempotent `--key` reuse of a child that has already left `pending`), reconcile the existing child via `vlv next` / `show` and skip dispatch.
-
-### Compaction / Amnesia Recovery Bookmark
-
-Retain this one-line bookmark across context compactions:
-
-```text
-[villv recovery] state_dir=<STATE_DIR> node_id=<NODE_ID> attempt=<ATTEMPT> contract_version=<CONTRACT_VERSION>
-```
-
-Recover via pure read-only inspection (never `resume` just to inspect):
-
-- **Active worker or `root`**: `<SKILL_DIR>/bin/vlv --state <STATE_DIR> show <NODE_ID>`
-- **Inspecting a known run**: `<SKILL_DIR>/bin/vlv --state <STATE_DIR> tree --run <RUN_ID>`
-- **If `<NODE_ID>` / `<RUN_ID>` was lost (cold-restart recovery)**: `<SKILL_DIR>/bin/vlv --state <STATE_DIR> tree` (to locate active `run_id` / `root_node_id` / `open_asks`), then `show <NODE_ID>`.
+1. **Stop host units first**: Kill live units in subtree via §3.
+2. **Cancel in `vlv`**: `cancel <target> [--attempt <a_att>] --reason "..." --as <ancestor>` (cascades `cancelled`, closes subtree `open` asks).
+3. **Handle `affected_dependents`**: Check `affected_dependents` (`broken_dep` in `next`'s `needs_action`); `amend --drop-after`/`--add-after` to rewire salvaged dependents, or `cancel` them.

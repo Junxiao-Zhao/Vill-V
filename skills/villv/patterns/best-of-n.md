@@ -1,128 +1,64 @@
-# Pattern: `best-of-n`
+# Pattern: best-of-n
 
-Generate `N` independent candidate solutions in parallel, evaluate all `done` candidates with an independent heterogeneous judge against an explicit `acceptance` rubric, select one winner or emit a zero-qualifying negative report, and satisfy `vlv`'s `can_report_done` convergence gate.
+Generate `N` independent candidates in parallel, evaluate settled `done` candidates with a heterogeneous judge against an `acceptance` rubric, select one winner or emit a zero-qualifying negative report, and satisfy `can_report_done`. See [SKILL.md](../SKILL.md) and [adapters.md](../adapters.md) for base lifecycle rules.
 
 ## 1. Purpose & When to Use
 
-Use `best-of-n` when a single hard problem benefits from diverse independent attempts (alternative designs, algorithms, patches, or formulations) and comparative evaluation outperforms a single-shot attempt.
+Use `best-of-n` when one hard problem benefits from `N` diverse competing attempts and comparative evaluation outperforms a single-shot attempt.
 
 **When NOT to use:**
-- Subtasks partition one deliverable rather than competing — use [`fan-out.md`](fan-out.md).
-- Exploring many open-ended hypotheses where majority failure is expected and you want up to `k` survivors — use [`explore.md`](explore.md).
+- Subtasks partition one deliverable — use [fan-out.md](fan-out.md).
+- Open-ended hypotheses with expected majority failure and up to `k` survivors — use [explore.md](explore.md).
 
-## 2. Harness-Side Execution Roles
+## 2. Roles & Topology
 
-| Conceptual Role | `vlv` Node State | Responsibility | Routing Principle |
-| :--- | :--- | :--- | :--- |
-| **Coordinator / Container** | `active` parent (`root` or dedicated container) | Define `acceptance` rubric, spawn `N` candidates + judge, `cancel` dispensable non-terminal candidates, verify `can_report_done`, submit final `report` | Persistent coordinator owning final selection and downstream handoff |
-| **Candidate Worker** | `active` child | Independently produce candidate `i` within isolated output paths and attach artifacts in `report` `outputs` | Optionally diversify approaches/models across candidates via host harness |
-| **Independent Judge** | `active` child (`--after` settled `done` candidates) | Compare all `done` candidates strictly against `acceptance`, verify claims, record `score` & winner recommendation | Host harness routes to a strong analytical model **heterogeneous** from the candidates |
-
-## 3. Topology, Stages, Dependencies & Convergence
+| Conceptual Role | `vlv` Node State | Responsibility |
+| :--- | :--- | :--- |
+| **Coordinator / Container** | `active` parent (`root` or dedicated container) | Define `acceptance`, spawn `N` candidates + judge, `cancel` dispensable non-terminal losers, converge |
+| **Candidate Worker** | `active` child | Produce candidate `i` in isolated output paths and list artifacts in `report.outputs` |
+| **Independent Judge** | `active` child (`--after` `done` candidates) | Verify and score all `done` candidates strictly against `acceptance` on a heterogeneous model |
 
 ```text
 container (active)
   ├── cand_1 (done)   ──┐
   ├── cand_2 (done)   ──┼──(--after cand_1 --after cand_2)──▶ judge (done)
-  └── cand_3 (failed) ─(must be cancelled before container report done)
-                                                                  │
-                                                                  ▼
-                     stop live units + cancel pending/active/failed losers (keep done losers intact)
-                     verify can_report_done: true in vlv next -> container report done
+  └── cand_3 (failed) ─(cancel pending/active/failed losers; keep done losers intact)
 ```
 
-1. **Container & Parallel Candidates**:
-   Spawn `N` independent candidate workers under `$CONTAINER` (no `--after` between candidates). Isolate candidate output locations in each candidate's plain-text `scope` and diversify framing via `inputs` or host model routing.
-   - Monitor candidates via `vlv --state "$STATE" next "$CONTAINER"`.
-   - If a candidate fails transiently, reset it via `vlv retry "$CAND" [--attempt "$CONTAINER_ATTEMPT"] --reason "<cause>" --as "$CONTAINER"` and dispatch `vlv resume "$CAND" --attempt <new_attempt> --as "$CAND"`.
-   - If a candidate is permanently non-viable early and will not be retried, stop its live host job (if any) and call `vlv cancel "$CAND" [--attempt "$CONTAINER_ATTEMPT"] --reason "non-viable" --as "$CONTAINER"` **before the container yields its turn** — and **before opening any own `vlv ask`** (non-`root` `vlv cancel` is rejected with `NOT_READY` while `own_open_asks > 0`; keep decisions about tied candidates after `root` records `vlv answer`). Cancelling preserves `last_report` evidence on the node while avoiding repeated `needs_attention` wakeups.
-2. **Independent Judge (Repeatable `--after` Over Settled `done` Candidates)**:
-   Wait for candidates to settle first.
-   - If **`0` candidates reach `done`**: skip `judge` and jump straight to Step 4's Zero-Qualifying Path.
-   - If **`>= 1` candidate reaches `done`**: spawn `judge` with repeatable single-value `--after` flags referencing **only** the `done` candidates (never include `failed` or `cancelled` IDs in `--after`, or `judge` will stay in `waiting_deps` / `needs_action`), and route `judge` to a heterogeneous model via the host harness:
-   ```json
-   {
-     "goal": "Evaluate completed candidates cand_1 and cand_2 against acceptance rubric and rank them",
-     "scope": "Read-only inspection of candidate outputs; run verification checks",
-     "acceptance": "Score correctness (50), edge cases (25), simplicity (15), verification proof (10); pass >= 75",
-     "budget": { "max_depth": 0, "max_children": 0, "max_retries": 1 },
-     "inputs": ["cand_1/output", "cand_2/output"]
-   }
-   ```
+## 3. Candidates, Judge Selection & 4-Step Rubric
+
+1. **Parallel candidates & immediate dead-end `cancel`**:
+   Spawn `N` independent candidates under `$CONTAINER` with isolated output paths in plain-text `scope` (no `--after` between candidates). Retry transient failures via `retry` + `resume`. If a candidate is permanently non-viable early, stop its live host unit (if any) and call `vlv cancel "$CAND" ... --as "$CONTAINER"` **before yielding turn and before opening any own `vlv ask`** (non-`root` `cancel` fails with `NOT_READY` while `own_open_asks > 0`; hold tied-candidate decisions until after `root` records `vlv answer`). Cancelling preserves `last_report` while preventing repeated `needs_attention` wakeups.
+2. **Judge `--after` settled `done` candidates only**:
+   Wait for candidates to settle. If **`0` reach `done`**, skip `judge` and jump to Section 4. If **`>= 1` reaches `done`**, spawn `judge` on a heterogeneous model with repeatable `--after` over **`done` candidates only** (never include `failed` or `cancelled` IDs, or `judge` stalls in `waiting_deps` / `needs_action`):
    ```sh
    vlv --state "$STATE" spawn "$CONTAINER" --attempt "$CONTAINER_ATTEMPT" \
-     --after "$CAND_1" --after "$CAND_2" \
-     --contract judge.json --key "judge" --as "$CONTAINER"
+     --after "$CAND_1" --after "$CAND_2" --contract judge.json --key "judge" --as "$CONTAINER"
    ```
-3. **Evaluation, `cancel` Cleanup & Winning Path (`can_report_done: true`)**:
-   - The `judge` applies this 4-step verification discipline before scoring:
-     1. Run or inspect concrete acceptance tests/checks for every `done` candidate (never trust unverified self-reports).
-     2. Score strictly against `contract.acceptance` weights (`report.score` = winning score), guarding against verbosity or formatting bias.
-     3. Document exact strengths, defects, and disqualifying failures per candidate in `report.outputs`.
-     4. Recommend either `<winner_id>` or `no_qualifying_candidate`.
-   - When a winner satisfies `acceptance`:
-     1. **Stop any still-live host execution units** belonging to dispensable candidates via the host harness.
-     2. **Cancel ALL remaining non-terminal dispensable candidates** — explicitly including **`pending`, `active`, AND permanently `failed` candidates** (because any remaining `failed` descendant prevents `can_report_done: true` and causes `report done` to fail; cancelling preserves `last_report` evidence while clearing repeated `needs_attention` wakeups):
-        ```sh
-        vlv --state "$STATE" cancel "$DISPENSABLE_CAND" \
-          --attempt "$CONTAINER_ATTEMPT" --reason "winner selected" --as "$CONTAINER"
-        ```
-     3. **Leave `done` non-winning candidates intact** — never call `vlv cancel` on a `done` node (`cancel` on `done` fails with `INVALID_STATUS`, exit `3`).
-     4. Inspect `affected_dependents` returned in `vlv cancel`'s JSON `data` in case any external dependency pointed at a cancelled candidate.
-     5. Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule: for a dedicated container (or `root` concluding the run), verify `can_report_done: true` in `vlv next "$CONTAINER"` and submit `report done` with the selected winner ID, score, and outputs; for an inline coordinator, keep the parent `active` and hand the selected winner to the enclosing workflow:
-        ```sh
-        # Dedicated container (or root concluding the entire run):
-        vlv --state "$STATE" report "$CONTAINER" --file winner_report.json \
-          --attempt "$CONTAINER_ATTEMPT" --contract-version "$CONTRACT_VER" --as "$CONTAINER"
-        ```
-     - If the container contract explicitly permits synthesis, a post-judge `--after "$JUDGE"` synthesizer (or parent convergence before `report done`) may port a clean secondary improvement into the winning baseline.
-4. **Zero-Qualifying Path**:
-   If **`0` candidates reach `done`** (judge skipped) OR **`0` candidates pass `acceptance`** (after judge ran), do **NOT** select a weak fallback. Follow [`../SKILL.md`](../SKILL.md) §4's lifecycle rule:
-   - **Dedicated container**: Settle or cancel any `pending | active` descendants (`ACTIVE_DESCENDANTS`, exit `3`, otherwise; also `vlv cancel` permanently `failed` candidates you will not retry **before yielding or opening an ask**, keeping `last_report` evidence intact) and submit `vlv report "$CONTAINER" --file negative_report.json --attempt "$CONTAINER_ATTEMPT" --as "$CONTAINER"` (`status: "failed"`, keeping downstream `--after "$CONTAINER"` locked). Cite `judge` diagnostics when `judge` ran, or per-candidate failure reports when `judge` was skipped:
-     - **When `judge` ran (`>= 1` `done` candidate, `0` passed acceptance)**:
-       ```json
-       {
-         "status": "failed",
-         "summary": "0 of 3 candidates met acceptance threshold (>=75); see judge rubric scores.",
-         "outputs": ["judge/rubric_scores.json"],
-         "escalations": ["Constraints may be over-specified or missing prerequisite API"],
-         "followups": []
-       }
-       ```
-     - **When `judge` was skipped (`0` `done` candidates)**: do **NOT** cite nonexistent `judge/rubric_scores.json`:
-       ```json
-       {
-         "status": "failed",
-         "summary": "0 of 3 candidates completed (judge skipped); see per-candidate failure reports.",
-         "outputs": ["cand_1/failure_report.json", "cand_2/failure_report.json", "cand_3/failure_report.json"],
-         "escalations": ["All candidates failed before evaluation; inspect candidate failure logs"],
-         "followups": []
-       }
-       ```
-     - **Who calls `vlv ask`**: A `failed` node CANNOT call `vlv ask` (`INVALID_STATUS`, exit `3`). Instead, `$CONTAINER`'s **`active` parent** reads `vlv show "$CONTAINER"` and calls `vlv ask` on itself to escalate.
-   - **Inline coordinator (`root` or longer-lived parent)**: Cancel permanently `failed` candidates you will not retry **before** calling `vlv ask` (non-`root` `cancel` rejects with `NOT_READY` while `own_open_asks > 0`), keep the parent `active` (no `report failed`), and call `vlv ask "$SELF" [--attempt "$ATTEMPT"] --question "..." --as "$SELF"`.
+3. **4-step judge rubric**:
+   Before scoring, `judge` MUST:
+   1. Run or inspect concrete acceptance checks for every `done` candidate (never trust unverified self-reports).
+   2. Score strictly against `contract.acceptance` weights (`report.score` = winning score), guarding against verbosity or formatting bias.
+   3. Document strengths, defects, and disqualifying failures per candidate in `report.outputs`.
+   4. Recommend `<winner_id>` or `no_qualifying_candidate`.
+4. **Winner cleanup & convergence (`can_report_done: true`)**:
+   When a winner passes `acceptance`:
+   1. Stop any live host units of dispensable candidates per [adapters.md Flow D](../adapters.md#flow-d-safe-early-pruning).
+   2. `vlv cancel` ALL remaining non-terminal dispensable candidates — **`pending`, `active`, AND permanently `failed`** (any `failed` descendant blocks `can_report_done: true` and `report done`).
+   3. **Leave `done` losing candidates intact** (`cancel` on `done` fails with `INVALID_STATUS`, exit `3`).
+   4. Inspect `affected_dependents` returned by `vlv cancel`.
+   5. Follow [Dedicated vs. Inline Lifecycle](../SKILL.md#dedicated-container-vs-inline-coordinator-lifecycle): a dedicated container (or `root` closing the run) verifies `can_report_done: true` in `vlv next` before `report done` with winner ID, score, and outputs; an inline coordinator keeps the parent `active` and forwards the winner. (If contract-permitted, a `--after "$JUDGE"` synthesizer or parent merge may port secondary improvements first.)
 
-## 4. Human Ask Points
+## 4. Zero-Qualifying Path & Human Asks
 
-- **Tie-breaker**: If top candidates tie on acceptance criteria with competing trade-offs (e.g., latency vs. maintainability), the `active` orchestrator calls `vlv ask` and `root` persists `vlv answer` before cancelling non-winners and converging.
-- **All-failed escalation**:
-  - Dedicated container reports `failed` first, and its **`active` parent** reads `vlv show` and calls `vlv ask`.
-  - Inline coordinator (`root` or longer-lived parent) keeps itself `active` and calls `vlv ask` directly.
-  - Present `judge` rubric diagnostics when `judge` ran, or candidate failure diagnostics when `judge` was skipped.
+If **`0` candidates reach `done`** (judge skipped) OR **`0` pass `acceptance`** (judge ran), **never** pick a weak fallback:
+- **Judge ran vs. skipped diagnostics**: Cite `judge` rubric diagnostics when `>= 1` candidate reached `done`; when `0` reached `done`, **never** cite nonexistent `judge` outputs — cite per-candidate failure reports instead.
+- **Dedicated container**: Settle/cancel `pending | active` descendants (`ACTIVE_DESCENDANTS` otherwise) and `cancel` permanently `failed` candidates before yielding/asking, then submit `vlv report "$CONTAINER" --status failed ...` (locking `--after "$CONTAINER"`). A `failed` node cannot call `vlv ask` (`INVALID_STATUS`, exit `3`), so `$CONTAINER`'s **`active` parent** reads `vlv show` and calls `vlv ask`.
+- **Inline coordinator (`root` or longer-lived parent)**: `cancel` permanently `failed` candidates before `vlv ask` (non-`root` `cancel` rejects with `NOT_READY` while `own_open_asks > 0`), keep the parent `active` (no `report failed`), and call `vlv ask` directly.
+- **Tie-breaker ask**: When top candidates tie with competing trade-offs, the `active` orchestrator calls `vlv ask` and `root` records `vlv answer` before cancelling non-winners and converging.
 
-## 5. Check & Verification Nodes
+## 5. Verification, Circuit Breakers & Composability
 
-- The heterogeneous `judge` worker (`--after` settled `done` candidates) is the built-in verification node.
-- Pair `best-of-n` with a downstream [`review-loop.md`](review-loop.md) when the winning candidate requires formal defect-free sealing before adoption: pass `--after "$CONTAINER"` when running inside a dedicated container node, or—when `root` hosts the candidates inline—spawn the downstream reviewer/checker directly under `root` once the winning candidate is selected (never `--after "$ROOT"`).
-
-## 6. Circuit Breakers
-
-- **Tool-enforced (`vlv`)**: Follow [`../SKILL.md`](../SKILL.md) §4 (`budget.max_children` limits non-`cancelled` direct children, plus `budget.max_depth` and `budget.max_retries`).
-- **Model-enforced**:
-  - Disqualify candidates lacking concrete verification evidence required by `acceptance`.
-  - Refuse forced selection when `0` candidates pass acceptance; follow the Zero-Qualifying Path above.
-
-## 7. Domain Hooks & Composability
-
-- **Domain rubrics**: Pass quantitative benchmark scripts, test suites, or grading rubrics in `judge` `contract.inputs`.
-- **Composability**: Embeds cleanly as a stage in [`pipeline.md`](pipeline.md) or feeds its selected winner into [`review-loop.md`](review-loop.md) (on `depth=1` hosts, `root` spawns the `N` candidates and `judge` directly).
+- The heterogeneous `judge` is the built-in verifier; pass benchmark scripts/rubrics in `judge` `contract.inputs`. Pair with downstream [review-loop.md](review-loop.md) for defect-free sealing (`--after "$CONTAINER"` on dedicated container, or directly under `root` once selected — never `--after "$ROOT"`).
+- `vlv` enforces `max_children`, `max_depth`, and `max_retries` ([cli-reference.md §4](../references/cli-reference.md#4-budgets--scheduling-predicates)); model rules disqualify unverified claims and forbid forced selection on zero qualifiers.
+- Composes inside [pipeline.md](pipeline.md) or directly under `root` on `depth=1` ([adapters.md §1](../adapters.md#1-topology-contract)).
