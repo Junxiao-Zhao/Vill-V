@@ -29,7 +29,7 @@ Select your entry strictly by what you received:
 3. **Fresh `root` launch (no node ID)**:
    - Read [`adapters.md`](adapters.md#1-topology-contract) for `--max-depth` (default `1` unless both nesting preconditions hold), then run:
      `vlv init --goal "<g>" --max-depth 1 [--workspace <dir>] [--max-children <n>] [--max-retries <n>] [--notify <cmd>] [--new-run] [--contract <f|->]`
-   - Without `--new-run`, `init` rejects with `ACTIVE_RUN_EXISTS` if any active run exists; inspect existing runs via `tree` / `show` and pass `--new-run` ONLY when explicitly starting an additional run.
+   - Without `--new-run`, `init` rejects with `ACTIVE_RUN_EXISTS` if any candidate run exists (root status `active` or `failed`); inspect existing runs via `tree` / `show` and pass `--new-run` ONLY when explicitly starting an additional run.
 
 ## 2. Reference Routing (Load on Demand)
 
@@ -56,9 +56,7 @@ pending ──(resume --attempt <expected>)──▶ active ──▶ done | can
 
 - **5-field `Contract`** (`deny_unknown_fields`): `goal` (required, non-blank), `scope`, `acceptance`, `budget` (`max_depth`, `max_children`, `max_retries`), `inputs`.
 - **Flat Payloads & `NoteIndex` Rule** (default `--notes-limit 10`):
-  - `init`, `spawn`, `resume`, and `show` return **flat** fields in `data` (canonical keys `node_id`, `run_id`, `ask_id`, `note_id`, `event_seq`; no `node` wrapper or legacy aliases).
-  - `resume` (`parent_id` non-null, `status: "active"`, `attempt >= 1`) returns `attempt`, `contract_version`, `contract`, `last_report` (`last_report_attempt < attempt` = prior attempt), own answered `asks[]` only (retaining `ask.attempt`), `direct_children[]` (`Child` summaries), `notes[]` (`NoteIndex`), `omitted_notes`, and `latest_external_note_id`.
-  - `show <id>` (all 5 statuses, `attempt >= 0`, nullable `parent_id`, all own `asks[]`, plus `depth`, timestamps, `deps[]`) defaults to `Child` summaries and `NoteIndex`; `show <id> --full` expands `direct_children[]` (`+ last_report, last_report_attempt`), `notes[]` (`+ content`), `recent_events[]` (max `5`), and `subtree_asks_summary`.
+  - `init`, `spawn`, `resume`, and `show` return **flat** fields in `data`, with no `node` wrapper. `resume` provides the contract, attempt, answered asks, children, notes, and prior report; `show <id>` reads node state, and `show <id> --full` includes note bodies and deeper history. See [`cli-reference.md`](references/cli-reference.md#2-all-14-commands--flags) for field constraints.
   - **NO note bodies in default views**: Default `show` and `resume` return `NoteIndex` **without `content` even when `omitted_notes == 0`**. Contract-required topics MUST be fetched via `vlv note list --node <self> --topic "<tag>"` (raise `--limit` to `total_matching` if `omitted_notes > 0`).
   - **`latest_external_note_id` / `parent_latest_external_note_id`**: Session-local change hint (computed relative to the target node from same-run visible non-superseded notes excluding self-authored notes, newest by `rowid DESC`, or `null`; no read cursor, ACK, or wakeup). All 6 edge cases & boundaries: [`references/cli-reference.md`](references/cli-reference.md#2-all-14-commands--flags).
 - **`report` & Single-Body Artifact Convention**:
@@ -109,5 +107,5 @@ Whole-node gates (`can_report_done: true`, `report done`/`failed`) apply ONLY wh
 - **`root`-Only Human Escalation (`tree` & `answer`)**: Inspect `vlv tree --run <run_id>`. When only `open_asks` block progress, present them to the human, invite a reply in `root`, and **end turn cleanly at zero cost**. Record replies in `root` only: `vlv answer <ask_id> [--attempt <n>] --text "<t>" [--option "<o>"] [--artifact "<r>"]... [--rationale "<r>"] --as <root_id>` (`root` never calls `resume` on itself).
 - **Recovery & Mutation Triggers**:
   - `amend`: update `contract` (`contract_version += 1`) or repair `broken_dep` (`--drop-after` / `--add-after`); [`references/cli-reference.md`](references/cli-reference.md#2-all-14-commands--flags).
-  - `fail --target-attempt <failed_attempt>` + `retry`: recover leaf crash (`retry` bumps `retry_count += 1`, `attempt += 1`; `--attempt` fences actor only; crashed containers with `pending | active` descendants use replacement `resume`); [`adapters.md`](adapters.md#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover).
-  - `cancel`: stop live host units first, prune non-terminal subtree (`--attempt` fences actor only), repair `affected_dependents`; [`adapters.md`](adapters.md#flow-d-safe-early-pruning).
+  - `fail --target-attempt <failed_attempt>` + `retry`: recover leaf crash (`retry` bumps `retry_count += 1`, `attempt += 1`; crashed containers with `pending | active` descendants use replacement `resume`); [`adapters.md`](adapters.md#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover).
+  - `cancel`: stop live host units first, prune non-terminal subtree, repair `affected_dependents`; [`adapters.md`](adapters.md#flow-d-safe-early-pruning).
