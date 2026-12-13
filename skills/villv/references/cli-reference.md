@@ -74,7 +74,7 @@ A **candidate run** is a non-terminal run whose root status is `active` or `fail
 | `amend` | `W, contract_version` | Actor MUST be `target.parent_id` or `run.root_node_id`; needs `>= 1` of `--contract`, `--drop-after`, `--add-after`. `--attempt <n>` checks actor only. `--contract` (`pending \| active \| failed`) increments `contract_version += 1` + logs snapshot (`--expected-contract-version <v>` is optimistic lock; only when `runs.max_depth == Some(M)`, setting `root` `max_depth` to `null` or `target.depth + new_max_depth > M` raises `BUDGET_EXCEEDED`; when `runs.max_depth` is unset, `root` may submit `null` `max_depth`). `--drop-after`/`--add-after` (`pending \| failed` only) run drop (`DEPENDENCY_NOT_FOUND` warning if absent) -> add (same run, non-self-loop, non-`cancelled`) -> cycle check without bumping `contract_version`. |
 | `ask` | `node_id, event_seq, ask_id, status, attempt, notify_triggered, notify_succeeded` | Keeps `active`, `status: "open"`, and sets `attempt` to the node's current `attempt` (`>= 1`); allowed when `own_open_asks > 0`. If `notify_triggered == false`, `notify_succeeded == false`. |
 | `answer` | `node_id, event_seq, ask_id, status` | `root` (`active`, optional `--attempt`) sets ask `status: "answered"`; `node_id` is the asking node. Rejects non-`open` asks (`CONFLICT`). Does not mutate node statuses or create a Note. |
-| `note add` | `note_id, run_id, node_id, author_node_id, scope, topic, supersedes_note_id, event_seq` | Defaults `--scope run` (`root` on non-`root` warns `ROOT_RUN_NOTE_ON_CHILD`); `--scope subtree` limits to mount `node_id` + descendants. Target `pending \| active \| failed`; `author_node_id = actor` (`actor == target` if `active`, or `actor == root`). `--supersedes <old_id>` allowed ONLY for `root` or original `author_node_id`, same `run_id`, `scope`, and mount `node_id` (mismatch -> `GUARDRAIL_VIOLATION`, NOT `CONFLICT`; already superseded -> `CONFLICT`). `root` may supersede a `run`-scoped note on a `done \| cancelled` mount. No `content` echo. |
+| `note add` | `note_id, run_id, node_id, author_node_id, scope, topic, supersedes_note_id, event_seq` | Defaults `--scope run` (`root` on non-`root` warns `ROOT_RUN_NOTE_ON_CHILD`); `--scope subtree` limits to mount `node_id` + descendants. Target `pending \| active \| failed`; `author_node_id = actor` (`actor == target` if `active`, or `actor == root`). `--supersedes <old_id>` allowed ONLY for `root` or original `author_node_id`, same `run_id`, `scope`, and mount `node_id` (mismatch -> `GUARDRAIL_VIOLATION`, NOT `CONFLICT`; already superseded -> `CONFLICT`). An active `root` may supersede a `run`-scoped note on a `done \| cancelled` mount. No `content` echo. |
 | `note list` | `notes[], total_matching, omitted_notes` | `notes[]` is `Note[]` (each with `note_id` & `content`; default `--limit 50`). Omitting `--run` and `--node` with `>= 2` candidate runs -> `AMBIGUOUS_ACTIVE_RUN`; omitting `--node` returns `run` notes only (`--scope subtree` requires `--node`). On `NOTES_TRUNCATED`, raise `--limit` to `total_matching` or filter `--topic`. |
 
 ### `NoteIndex` vs. Bodies & `latest_external_note_id`
@@ -98,7 +98,7 @@ A **candidate run** is a non-terminal run whose root status is `active` or `fail
 ## 3. Actor Admission, Write Fences & Open-Ask Axioms
 
 1. **Mandatory `--as <actor>` & same-run**: Every write except `init` needs `--as <actor>` and `actor.run_id == target.run_id`.
-2. **`done | cancelled`**: Terminal actors reject writes (`INVALID_STATUS`), except `root` calling `note add <mount> --supersedes <old_id>` on a `done | cancelled` mount for an existing `run`-scoped note.
+2. **`done | cancelled`**: Terminal actors always reject writes (`INVALID_STATUS`). Exception for terminal **mounts** only: an **active** `root` may call `note add <mount> --scope run --supersedes <old_id> --as <root>` on a `done | cancelled` mount for an existing `run`-scoped note.
 3. **`pending` (non-`root`)**: Allows ONLY `resume <self> --attempt <expected> --as <self>` (`INVALID_STATUS` otherwise).
 4. **`failed`**: Non-`root` `failed` actors reject writes; `failed` `root` allows ONLY `retry <root> --as <root>` and `cancel <root> --as <root>`.
 5. **Unified write fence (actor vs. target)**: Outside `init`/`resume`, non-`root` writes require `actor.status == active` + `--attempt <n>` (missing -> `USAGE_ERROR`; mismatch -> `CONFLICT`). `root` may omit `--attempt` (validated if passed). `resume` (non-`root` only) enforces CAS `--attempt <expected>` (`USAGE_ERROR`/`CONFLICT`; match -> `attempt += 1`). Note that `fail --target-attempt <n>` fences the **target's** attempt against stale callbacks, whereas `--attempt <n>` on `cancel`, `retry`, and `amend` validates the **actor** only.
@@ -112,7 +112,7 @@ A **candidate run** is a non-terminal run whose root status is `active` or `fail
 | Budget Key | Enforcement (`BUDGET_EXCEEDED`, exit `3`) |
 | :--- | :--- |
 | `max_depth` | `child.depth <= min(a.depth + a.budget.max_depth)` across ancestors `a`, AND `<= runs.max_depth` if set. |
-| `max_children` | Non-`cancelled` direct children of parent `< min(a.budget.max_children)` across ancestors incl. parent. |
+| `max_children` | Each parent's count of non-`cancelled` direct children must be below the smallest limit set on that parent or an ancestor before a new child may be registered. |
 | `max_retries` | Before `retry` increments, `retry_count < min(a.budget.max_retries)` across ancestors incl. target. |
 
 - **`own_blockers_empty(x)`**: `own_open_asks(x) == 0` AND all `--after` deps of `x` are `done`.
@@ -178,7 +178,7 @@ Commands emit one `vlv/v0.1.0-beta.1` JSON object on stdout (compact piped/non-T
 | `DATABASE_ERROR` | `3` | SQLite storage failure. Check path/disk health and `details`. |
 | `IO_ERROR` | `3` | Filesystem error outside JSON parsing (`--state <dir>` or cwd). Fix path/permissions. |
 | `NOT_FOUND` | `4` | Missing DB (`details.path`) or missing entity (`details.entity` = `"run"\|"node"\|"ask"\|"note"` with corresponding `run_id` / `node_id` / `ask_id` / `note_id`). Verify via `tree`/`show`/`note list`. |
-| `CONFLICT` | `5` | `details.expected_attempt` -> lease changed, **stop turn**; `details.expected_target_attempt` -> stale `fail`, **discard callback**; `details.expected_contract_version` -> `amend`/`report done` version mismatch, inspect `show`, align work, re-submit; `details.sqlite_error` -> DB busy, **retry with backoff**. Also non-`open` ask, already-superseded note, and `--key` collision. |
+| `CONFLICT` | `5` | `details.expected_attempt` -> lease changed, **stop turn**; `details.expected_target_attempt` -> stale `fail`, **discard callback**; `details.expected_contract_version` -> `amend`/`report done` version mismatch, inspect `show`, align work, re-submit; `details.sqlite_error` -> DB busy/locked, **brief backoff with bounded command retries** (separate from `vlv retry` / `max_retries`). Also non-`open` ask, already-superseded note, and `--key` collision. |
 
 ### Exit Codes
 

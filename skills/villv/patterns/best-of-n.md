@@ -4,11 +4,12 @@ Generate `N` independent candidates in parallel, evaluate settled `done` candida
 
 ## 1. Purpose & When to Use
 
-Use `best-of-n` when one hard problem benefits from `N` diverse competing attempts and comparative evaluation outperforms a single-shot attempt.
+Check whether delivery requires a winner before dispatch. Use `best-of-n` when it does and the problem benefits from comparing `N` independent candidates.
 
 **When NOT to use:**
+- The contract accepts a negative (zero-selection) assessment to satisfy delivery and evidence determines whether to continue or stop — use [research-loop.md](research-loop.md).
 - Subtasks partition one deliverable — use [fan-out.md](fan-out.md).
-- Open-ended hypotheses with expected majority failure and up to `k` survivors — use [explore.md](explore.md).
+- Open-ended hypotheses where shared findings can steer other branches toward up to `k` validated winners — use [explore.md](explore.md).
 
 ## 2. Roles & Topology
 
@@ -30,7 +31,7 @@ container (active)
 1. **Parallel candidates & immediate dead-end `cancel`**:
    Spawn `N` independent candidates under `$CONTAINER` with isolated output paths in plain-text `scope` (no `--after` between candidates). Retry transient failures via `retry` + `resume`. If a candidate is permanently non-viable early, stop its live host unit (if any) and call `vlv cancel "$CAND" ... --as "$CONTAINER"` **before yielding turn and before opening any own `vlv ask`** (non-`root` `cancel` fails with `NOT_READY` while `own_open_asks > 0`; hold tied-candidate decisions until after `root` records `vlv answer`). Cancelling preserves `last_report` while preventing repeated `needs_attention` wakeups.
 2. **Judge `--after` settled `done` candidates only**:
-   Wait for candidates to settle. If **`0` reach `done`**, skip `judge` and jump to Section 4. If **`>= 1` reaches `done`**, spawn `judge` (heterogeneous model by default; domain rules may customize judge routing or blinding consistently from dispatch onward, e.g., anonymized inputs and host read limits) with repeatable `--after` over **`done` candidates only** (never include `failed` or `cancelled` IDs, or `judge` stalls in `waiting_deps` / `needs_action`):
+   Wait for candidates to settle. If **`0` reach `done`**, skip `judge` and jump to Section 4. If **`>= 1` reaches `done`**, spawn `judge` (heterogeneous model by default; domain rules may customize judge routing or blinding consistently from dispatch onward, e.g., anonymized inputs and host read limits) with repeatable `--after` over **`done` candidates only** (never include `failed` or `cancelled` IDs, or `judge` stalls in `waiting_deps` / `needs_action`). In `judge.json`, put candidate artifact paths, rubrics, and any benchmark scripts in `contract.inputs`. Assign an absolute `review.md` path outside the worktree in `scope`.
    ```sh
    vlv --state "$STATE" spawn "$CONTAINER" --attempt "$CONTAINER_ATTEMPT" \
      --after "$CAND_1" --after "$CAND_2" --contract judge.json --key "judge" --as "$CONTAINER"
@@ -39,7 +40,7 @@ container (active)
    Before scoring, `judge` MUST:
    1. Run or inspect concrete acceptance checks and referenced candidate `outputs` artifacts for every `done` candidate (never trust unverified self-reports).
    2. Score strictly against `contract.acceptance` weights (`report.score` = winning score when qualifying), guarding against verbosity or formatting bias.
-   3. Write detailed per-candidate strengths, defects, and disqualifying failures once to an assigned persistent path in `report.outputs` (surviving worktree cleanup) with a concise `report.summary` (single-body convention).
+   3. Write each candidate's strengths, defects, and disqualifying failures once to the assigned `review.md`. A direct-claim judge submits a concise `summary` and lists only the absolute path to that file in `report.outputs`. A script-held evaluator returns the assigned artifact for the script to verify and report ([adapters.md §2](../adapters.md#2-statehost-boundary--continuation-modes)).
    4. Recommend `<winner_id>` or `no_qualifying_candidate` (`judge` reports `status: "done"` upon completing evaluation either way).
 4. **Winner cleanup & convergence (`can_report_done: true`)**:
    Inspect `vlv show "$JUDGE"` **and** read the referenced evaluation file from `last_report.outputs` to confirm a qualifying `<winner_id>` passed `acceptance` (**never** treat `judge` `status: "done"` as pass/selection — `judge` reports `done` even on `no_qualifying_candidate`). When a winner passes `acceptance`:
@@ -59,6 +60,6 @@ If **`0` candidates reach `done`** (judge skipped) OR **`0` pass `acceptance`** 
 
 ## 5. Verification, Circuit Breakers & Composability
 
-- The `judge` (heterogeneous by default, customizable by domain routing or blinding rules from dispatch onward) is the built-in verifier; pass benchmark scripts/rubrics in `judge` `contract.inputs`, and verify `show "$JUDGE"` plus its persistent evaluation artifact rather than treating `judge` `done` as pass/selection. Pair with downstream [review-loop.md](review-loop.md) for defect-free sealing (`--after "$CONTAINER"` on dedicated container, or directly under `root` once selected — never `--after "$ROOT"`).
+- Pair with downstream [review-loop.md](review-loop.md) for defect review. Use `--after "$CONTAINER"` for a dedicated container or continue directly under `root` once selected.
 - `vlv` enforces `max_children`, `max_depth`, and `max_retries` ([cli-reference.md §4](../references/cli-reference.md#4-budgets--scheduling-predicates)); model rules disqualify unverified claims and forbid forced selection on zero qualifiers.
 - Composes inside [pipeline.md](pipeline.md) or directly under `root` on `depth=1` ([adapters.md §1](../adapters.md#1-topology-contract)).

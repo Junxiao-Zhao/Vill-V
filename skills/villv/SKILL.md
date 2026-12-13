@@ -27,6 +27,7 @@ Select your entry strictly by claim ownership and what you received (one owner p
 3. **Fresh `root` launch (no node ID)**:
    - Read [`adapters.md`](adapters.md#1-topology-contract) for `--max-depth` (default `1` unless both nesting preconditions hold), then run:
      `vlv init --goal "<g>" --max-depth 1 [--workspace <dir>] [--max-children <n>] [--max-retries <n>] [--notify <cmd>] [--new-run] [--contract <f|->]`
+   - The host limits concurrent worker execution. Set `--max-children` to cap each parent's non-`cancelled` direct children. `pending`, `active`, `done`, and `failed` all count. A successful cancellation frees a slot. Each parent's cap is the smallest `max_children` set on that parent or its ancestors ([`cli-reference.md` §4](references/cli-reference.md#4-budgets--scheduling-predicates)).
    - Without `--new-run`, `init` rejects with `ACTIVE_RUN_EXISTS` if any candidate run exists (root status `active` or `failed`); inspect existing runs via `tree` / `show` and pass `--new-run` ONLY when explicitly starting an additional run.
 
 ## 2. Reference Routing (Load on Demand)
@@ -38,8 +39,9 @@ Routine worker ops (`resume`, `report`, `ask`, `note add`, `note list` for contr
 | Routine leaf worker (`resume`, work, `report`, `ask`, `note`, `note list`, `amend` `CONFLICT`) | **`SKILL.md` only (stop here)** |
 | `root` / parent: topology (`depth=1` vs `>=2`), host mapping, proactive notify, turn-end/breaker handoff, crash takeover, pruning | [`adapters.md`](adapters.md) |
 | Full 15-command output shapes, `show --full`, `latest_external_note_id` edge cases, unfamiliar flags, 6 axioms, predicates, or errors/warnings | [`references/cli-reference.md`](references/cli-reference.md) |
-| Patterns (load active stage only) | [`patterns/fan-out.md`](patterns/fan-out.md), [`patterns/pipeline.md`](patterns/pipeline.md), [`patterns/review-loop.md`](patterns/review-loop.md), [`patterns/best-of-n.md`](patterns/best-of-n.md), [`patterns/explore.md`](patterns/explore.md) |
-| Evidence determines the next investigation or when to stop, possibly with no selections | [`patterns/research-loop.md`](patterns/research-loop.md) |
+| Patterns (load active stage only: partitions, DAGs, review) | [`patterns/fan-out.md`](patterns/fan-out.md), [`patterns/pipeline.md`](patterns/pipeline.md), [`patterns/review-loop.md`](patterns/review-loop.md) |
+| First check if zero selections satisfy delivery: contract accepts negative result and evidence decides next step or stop | [`patterns/research-loop.md`](patterns/research-loop.md) |
+| Winner required | [`patterns/best-of-n.md`](patterns/best-of-n.md) for independent candidates or [`patterns/explore.md`](patterns/explore.md) for shared findings that steer peers |
 
 ## 3. Core Task Model & Worker Loop
 
@@ -70,7 +72,7 @@ pending ──(resume --attempt <expected>)──▶ active ──▶ done | can
   Pass the text itself as one argument, e.g. `--content "$json"`. `--content -` stores a literal hyphen. Only file inputs such as `report --file -` read stdin.
   `vlv note list [--run <run_id>] [--node <node_id>] [--scope run|subtree] [--topic "<tag>"] [--include-superseded] [--limit <n>]`
   `--scope run` (default) is run-wide; `--scope subtree` limits to `<node>` + descendants (`note list` without `--node` returns `run` notes only). Only `root` or original author may `--supersedes` on same `run_id`, `scope`, and mount `node_id`; peers append new notes.
-- **Write fences & `CONFLICT`**: `done | cancelled` reject writes (except `root` superseding a `run`-scoped note on a terminal mount); `pending` non-`root` allows only `resume`; non-`root` writes require `active` + `--attempt <n>`; with `own_open_asks > 0`, non-`root` may run only `ask`, `note add <self>`, or `report <self> --status failed`. `fail --target-attempt <n>` fences the target; `--attempt <n>` on `cancel`/`retry`/`amend` fences the **actor** only. On `CONFLICT` (exit `5`), check `details`: `expected_attempt` -> stop turn; `expected_target_attempt` -> discard stale `fail`; `expected_contract_version` -> `show`, align, re-submit; `sqlite_error` -> retry with backoff. All 14 errors: [`references/cli-reference.md`](references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
+- **Write fences & `CONFLICT`**: Terminal actors (`done | cancelled`) reject writes (only an `active` `root` may supersede an existing `run`-scoped note on a `done | cancelled` mount); `pending` non-`root` allows only `resume`; non-`root` writes require `active` + `--attempt <n>`; with `own_open_asks > 0`, non-`root` may run only `ask`, `note add <self>`, or `report <self> --status failed`. `fail --target-attempt <n>` fences the target; `--attempt <n>` on `cancel`/`retry`/`amend` fences the **actor** only. On `CONFLICT` (exit `5`), check `details`: `expected_attempt` -> stop turn; `expected_target_attempt` -> discard stale `fail`; `expected_contract_version` -> `show`, align, re-submit; `sqlite_error` (SQLite busy/locked) -> brief backoff with bounded command retries (separate from `vlv retry` / `max_retries`). All 14 errors: [`references/cli-reference.md`](references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
 
 ## 4. Parent & Root Scheduling Loop
 
