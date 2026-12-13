@@ -146,7 +146,6 @@ pub struct NodeRecord {
     pub retry_count: u32,
     pub contract_version: u64,
     pub contract: Contract,
-    #[serde(skip)]
     pub last_report: Option<ReportPayload>,
     pub last_report_attempt: Option<u64>,
     pub claimed_at: Option<String>,
