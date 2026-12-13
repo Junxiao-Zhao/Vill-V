@@ -15,7 +15,7 @@ description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI
 Select your entry strictly by claim ownership and what you received (one owner per `--as <id>`, `--attempt`, `--contract-version`):
 
 1. **Dispatched non-`root` worker (`<id>` and `--attempt` in brief)**:
-   - Direct-claim worker receives `spawn` `data.brief` verbatim and runs `resume`/`report`. First command MUST be `vlv --state <dir> --as <id> resume <id> --attempt <expected>`. **NEVER call `init`.** (If a script holds the claim, only that script calls `resume`/`report` and never passes `data.brief`, `--state`, or claim commands to blind evaluators; see [`adapters.md`](adapters.md#2-statehost-boundary--continuation-modes).)
+   - Direct-claim worker claims using the brief or expected `--attempt` supplied for this dispatch (initial dispatch forwards `spawn` `data.brief` verbatim; re-dispatch passes the verified current `attempt` per [Dispatch Brief Forwarding](#dispatch-brief-forwarding)). First command MUST be `vlv --state <dir> --as <id> resume <id> --attempt <expected>`. **NEVER call `init`.** (If a script holds the claim, only that script calls `resume`/`report`; see [`adapters.md`](adapters.md#2-statehost-boundary--continuation-modes).)
 2. **Compaction / cold recovery**:
    - Retain in compaction summaries:
      ```text
@@ -96,7 +96,7 @@ Reconcile live host units with `vlv next` every parent turn (`resumable == true`
 ### Dispatch Brief Forwarding
 
 Each claim (`--as <id>`, `--attempt`, `--contract-version`) has a single owner:
-- **Direct worker**: Once `vlv next` shows `ready_to_start`, forward `spawn`'s `data.brief` verbatim (never hand-write templates). If `data.brief` is `null` (e.g., `IDEMPOTENT_REUSE_NON_PENDING`), skip dispatch and reconcile via `next`/`show`.
+- **Direct worker (initial dispatch)**: Once `vlv next` shows `ready_to_start`, forward `spawn`'s `data.brief` verbatim (never hand-write templates). If `data.brief` is `null` (e.g., `IDEMPOTENT_REUSE_NON_PENDING`), skip dispatch and reconcile via `next`/`show`.
 - **Script-held claim**: Only the script runs `resume`, verifies outputs, and runs `report`; never pass `data.brief`, `--state`, or claim commands to blind evaluators ([`adapters.md`](adapters.md#2-statehost-boundary--continuation-modes)).
 
 On re-dispatch (`retry`, unblock, adjudicated handoff, crash takeover), pass the verified current `attempt` from `vlv next` rather than a stale brief; append <=1 wakeup line ONLY on hosts without native callbacks.

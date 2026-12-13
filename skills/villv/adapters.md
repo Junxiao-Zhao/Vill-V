@@ -19,7 +19,7 @@
 - **Domain owns**: material preparation, anonymized input trimming, adoption criteria, and business ledgers.
 - **Host info & cost accounting**: Reuse existing host state/info on callback checks; neither host completion counts nor `attempt` substitutes for actual usage/cost accounting.
 - **Direct claim vs. script-held claim** (one owner per `--as <id>`, `--attempt`, `--contract-version`):
-  - **Direct claim**: Worker receives `spawn`'s `data.brief` verbatim, claims via `resume`, and runs `report` under existing actor/attempt/contract-version fences and user authorization.
+  - **Direct claim**: Worker claims via `resume` using the brief or expected `attempt` supplied for this dispatch (verbatim `spawn` `data.brief` on initial dispatch only; verified current `attempt` on re-dispatch per [Dispatch Brief Forwarding](SKILL.md#dispatch-brief-forwarding)) and runs `report` under existing actor/attempt/contract-version fences and user authorization.
   - **Script-held claim**: Domain script alone runs `resume`, verifies outputs, and runs `report`. Invoked workers/evaluators receive only permitted inputs and return artifacts—never pass `data.brief`, `--state`, claim commands, or unauthorized review history.
   - **Anonymization vs. isolation**: Domain scripts enforce **material scope/anonymization**; the **host runtime enforces read/sandbox isolation** (`vlv` note `scope` controls query visibility only, not identity isolation).
 - **Equivalence & wakeup**: Subagents, top-level threads, and CLI sessions mix freely. **Native callback**: await wakeup. **No native callback**: agree in brief on proactive notify + optional low-frequency fallback.

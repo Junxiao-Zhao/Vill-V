@@ -104,7 +104,7 @@ Runtime environment variables:
 
 ## Quick Start
 
-> The inline `resume`/`report` flow below illustrates **direct worker claim ownership** (the dispatched worker receives `spawn`'s `data.brief` and runs `resume`/`report` itself). For **script-held claims**—where a domain script owns `resume`, output verification, and `report`—see [skills/villv/SKILL.md](skills/villv/SKILL.md#1-quick-start--entry-routing) and [skills/villv/adapters.md](skills/villv/adapters.md#2-statehost-boundary--continuation-modes).
+> The inline `resume`/`report` flow below illustrates **direct worker claim ownership** on initial dispatch (the dispatched worker receives `spawn`'s `data.brief` and runs `resume`/`report` itself). For re-dispatch or **script-held claims**—where a domain script owns `resume`, output verification, and `report`—see [skills/villv/SKILL.md](skills/villv/SKILL.md#dispatch-brief-forwarding) and [skills/villv/adapters.md](skills/villv/adapters.md#2-statehost-boundary--continuation-modes).
 
 ```bash
 # 1. Initialize a run outside any temporary worktree (default --max-depth 1 for flat hosts; see adapters.md for depth>=2)

@@ -26,6 +26,6 @@ Continue only when an affordable next step could change a decision. Name the gap
 
 Choose or override the round structure, roles, evidence rules, visibility and stopping policy in the domain skill. Use the project's own records and budget within the user's authorization and CLI limits. There is no required research schema or second ledger.
 
-Keep one owner for each claim. A direct Vill-V worker follows [the worker loop](../SKILL.md#3-core-task-model--worker-loop) and [dispatch brief forwarding](../SKILL.md#dispatch-brief-forwarding). If a project script owns the claim, it handles `resume` and `report` while giving a blind evaluator only permitted domain-cropped inputs (host read isolation still depends on [the host boundary](../adapters.md#2-statehost-boundary--continuation-modes)); the evaluator returns its artifact to that script.
+Follow single-owner claim rules in [dispatch brief forwarding](../SKILL.md#dispatch-brief-forwarding) and [the host boundary](../adapters.md#2-statehost-boundary--continuation-modes) (direct worker loop vs. script-held claims where evaluators return only artifacts).
 
 Idea selection can end with a shortlist, an explanation of why no eligible material entered review, or an explanation after completed blind review that zero candidates qualified. Experiments and writing are separate assignments with their own acceptance criteria. Pass the approved evidence onward only when that work is requested.
