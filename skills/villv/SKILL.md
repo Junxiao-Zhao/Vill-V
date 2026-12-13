@@ -15,7 +15,7 @@ description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI
 Select your entry strictly by claim ownership and what you received (one owner per `--as <id>`, `--attempt`, `--contract-version`):
 
 1. **Dispatched non-`root` worker (`<id>` and `--attempt` in brief)**:
-   - Direct-claim worker claims using the brief or expected `--attempt` supplied for this dispatch (initial dispatch forwards `spawn` `data.brief` verbatim; re-dispatch passes the verified current `attempt` per [Dispatch Brief Forwarding](#dispatch-brief-forwarding)). First command MUST be `vlv --state <dir> --as <id> resume <id> --attempt <expected>`. **NEVER call `init`.** (If a script holds the claim, only that script calls `resume`/`report`; see [`adapters.md`](adapters.md#2-statehost-boundary--continuation-modes).)
+   - Direct-claim worker claims with the brief or expected `--attempt` for this dispatch ([Dispatch Brief Forwarding](#dispatch-brief-forwarding)). First command MUST be `vlv --state <dir> --as <id> resume <id> --attempt <expected>`. **NEVER call `init`.** (Script-held claims keep `resume`/`report` in the script; see [`adapters.md`](adapters.md#2-statehost-boundary--continuation-modes).)
 2. **Compaction / cold recovery**:
    - Retain in compaction summaries:
      ```text
