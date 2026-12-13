@@ -7,6 +7,7 @@ Open-ended parallel hypothesis exploration where majority failure is expected, f
 Use `explore` when testing open-ended ideas or diagnostic hypotheses where most branches are expected to fail and you want up to `k` validated winners.
 
 **When NOT to use:**
+- Evidence guides later rounds and a report with no winners can satisfy the goal — use [research-loop.md](research-loop.md).
 - Every child must succeed to assemble one whole — use [fan-out.md](fan-out.md).
 - Scoring `N` variations of one known approach to select `1` — use [best-of-n.md](best-of-n.md).
 

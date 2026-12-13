@@ -19,12 +19,13 @@ As a **Pure Task State Machine**, `vlv` separates **durable task state** (5 pure
         ├── bin/
         │   ├── vlv                # POSIX launcher (`sh`, executable)
         │   └── vlv.ps1            # Windows PowerShell launcher (PowerShell 7.3+ / pwsh)
-        └── patterns/              # Composable generic orchestration templates (5 patterns)
+        └── patterns/              # Composable orchestration patterns
             ├── fan-out.md
             ├── pipeline.md
             ├── review-loop.md
             ├── best-of-n.md
-            └── explore.md
+            ├── explore.md
+            └── research-loop.md
 ```
 
 ## Architecture Highlights
@@ -37,7 +38,7 @@ As a **Pure Task State Machine**, `vlv` separates **durable task state** (5 pure
   - **CAS & write fences**: Every write except `init` requires `--as <actor>` (same run). Non-`root` `resume` requires CAS `--attempt <expected>` (`attempt += 1` on match); other non-`root` writes require `actor.status == active` and `--attempt <n>`; non-`root` `report done` also requires `--contract-version <v>`. `fail --target-attempt <n>` fences the target against stale callbacks, while `--attempt <n>` on `cancel`, `retry`, and `amend` validates the actor only.
   - **`own_open_asks` gate & `root`-only human interaction**: Blocking `ask` keeps the asking node `active`, surfaces in `vlv tree` `open_asks`, restricts non-`root` writes while open, and is answered exclusively by `root` (`answer ... --as <root_id>`). Once all open asks and blockers on the node clear (`own_blockers_empty`), `vlv next` sets `just_unblocked` until `resume` advances `attempt`.
   - **`vlv next` scheduling truth**: Returns `parent_attempt`, `parent_contract_version`, and `parent_latest_external_note_id` for single-query callback change awareness alongside `can_report_done: bool` and 4 orthogonal buckets (`ready_to_start`, `active`, `needs_action` [`failed` + `broken_dep`], `waiting_deps`), with `explain.blockers[]` added only when `--explain` is passed.
-- **Composable Patterns (`patterns/*.md`) & Single-Body Artifacts**: Express fan-out, `--after` DAG pipelines, note-backed review loops, best-of-N competitions, and parallel exploration without modifying `vlv` itself. Long reports are written once to persistent paths referenced in `report.outputs` rather than duplicated across summaries and notes, and parents verify referenced artifacts against domain acceptance rather than treating `done` as approval.
+- **Composable patterns and artifacts**. Choose a [pattern](#pattern-library) for the current stage. Write long reports once to persistent paths in `report.outputs`. Parents inspect the referenced artifacts against the project's acceptance criteria before adopting a result.
 - **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode (`synchronous = NORMAL`: survives process crashes, though it does not guarantee the very last committed transaction on sudden OS/machine power loss) with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 2` (reads existing v2 databases in place; rejects incompatible schema versions with `UNSUPPORTED_SCHEMA_VERSION`). Every command execution outputs a single valid JSON object on stdout (`"vlv_schema": "vlv/v0.1.0-beta.1"`, `ok`, `command`, `data` or `error`, `warnings`; compact single-line when piped or non-TTY, pretty-printed on interactive TTYs), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes. Explicit informational help and version queries (`--help`, `-h`, `help`, `--version`, `-V`) return plain text; outside those queries, the only two non-JSON outcomes are bare `vlv` on an interactive TTY (prints help, exit `2`) and launcher binary resolution failure before invoking `vlv` (writes diagnostics to stderr, exit `1`):
   - `0` — Success
   - `1` — Launcher binary resolution failure (writes diagnostics to stderr before `vlv` runs)
@@ -103,6 +104,8 @@ Runtime environment variables:
 
 ## Quick Start
 
+> The inline `resume`/`report` flow below illustrates **direct worker claim ownership** (the dispatched worker receives `spawn`'s `data.brief` and runs `resume`/`report` itself). For **script-held claims**—where a domain script owns `resume`, output verification, and `report`—see [skills/villv/SKILL.md](skills/villv/SKILL.md#1-quick-start--entry-routing) and [skills/villv/adapters.md](skills/villv/adapters.md#2-statehost-boundary--continuation-modes).
+
 ```bash
 # 1. Initialize a run outside any temporary worktree (default --max-depth 1 for flat hosts; see adapters.md for depth>=2)
 <SKILL_DIR>/bin/vlv --state /path/to/state init \
@@ -136,8 +139,9 @@ Runtime environment variables:
 | [review-loop.md](skills/villv/patterns/review-loop.md) | Generic | Fresh reviewer loop, single `review-ledger` note, persistent single-body review artifact, refusal right, breakers & domain overrides |
 | [best-of-n.md](skills/villv/patterns/best-of-n.md) | Generic | Parallel `N` candidates + independent judge (`--after` `done` candidates), `cancel` cleanup (`pending`/`active`/`failed`), zero-qualifying path |
 | [explore.md](skills/villv/patterns/explore.md) | Generic | Parallel hypothesis search, `--scope run` dead-end sharing, `cancel` pruning, `can_report_done`, negative-result `failed` guard |
+| [research-loop.md](skills/villv/patterns/research-loop.md) | Generic | Use evidence to choose the next question or stop. An assessment can succeed with no selections. |
 
-Domain-specific workflows are authored as separate skills or templates composing these 5 generic patterns on top of `villv`.
+Domain skills can combine patterns and keep their own scripts, evidence records and decision rules.
 
 ## Harness Support
 
