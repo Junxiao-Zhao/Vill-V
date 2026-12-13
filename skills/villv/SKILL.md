@@ -1,15 +1,15 @@
 ---
 name: villv
-description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI (0.1.0-beta.1, 14 commands / 15 JSON command shapes, 5 pure task states) for durable resumable node trees, dependency DAGs, CAS attempt write fences, shared notes, and root-only human escalation.
+description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI (0.1.0-beta.2, 14 commands / 15 JSON command shapes, 5 pure task states) for durable resumable node trees, dependency DAGs, CAS attempt write fences, shared notes, and root-only human escalation.
 ---
 
 # Vill-V — Hierarchical Multi-Agent Orchestration Kernel
 
-`villv` separates durable task state (`vlv` CLI, `vlv_schema: "vlv/v0.1.0-beta.1"`, SQLite WAL `user_version = 2`) from host execution; agents decide and drive the host harness.
+`villv` separates durable task state (`vlv` CLI `0.1.0-beta.2`, `vlv_schema: "vlv/v0.1.0-beta.1"`, SQLite WAL `user_version = 3`) from host execution; agents decide and drive the host harness.
 
 ## 1. Quick Start & Entry Routing
 
-- **CLI & Launcher**: Requires exact `vlv` **`0.1.0-beta.1`** (`bin/vlv` / `bin/vlv.ps1` reject `0.1.0` and other versions; `VLV_BIN` fails fast; `PATH` skips mismatches). Invoke via launcher with `--state <dir>` (`VLV_STATE` fallback only), `--as <actor>` on writes except `init` (`root` answers asks: `--as <root_id>`):
+- **CLI & Launcher**: Requires exact `vlv` **`0.1.0-beta.2`** (`bin/vlv` / `bin/vlv.ps1` reject `0.1.0`, `0.1.0-beta.1`, and other versions; `VLV_BIN` fails fast; `PATH` skips mismatches). New runs use a fresh `--state <dir>` (`user_version = 3`, no v2 migration; v2 DBs reject with `UNSUPPORTED_SCHEMA_VERSION` — continue `0.1.0-beta.1` runs in their original `--state <dir>` using the paired Beta.1 launcher and `VLV_BIN`). Invoke via launcher with `--state <dir>` (`VLV_STATE` fallback only), `--as <actor>` on writes except `init` (`root` answers asks: `--as <root_id>`):
   - **POSIX / Windows (`pwsh` 7.3+)**: `<SKILL_DIR>/bin/vlv` or `vlv.ps1` `--state <dir> <command> ...` (written `vlv ...` below).
 
 Select your entry strictly by claim ownership and what you received (one owner per `--as <id>`, `--attempt`, `--contract-version`):

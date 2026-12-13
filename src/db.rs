@@ -18,11 +18,11 @@ use crate::{
     model::{AskRecord, NodeRecord, NodeStatus, NoteIndex, NoteRecord, NoteScope, RunRecord},
 };
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
 pub const DB_FILENAME: &str = "villv.db";
 pub const BUSY_TIMEOUT_MS: u64 = 10_000;
 
-const SCHEMA_V2: &str = "
+const SCHEMA_V3: &str = "
 CREATE TABLE runs (
     id TEXT PRIMARY KEY NOT NULL,
     root_node_id TEXT NOT NULL,
@@ -42,7 +42,6 @@ CREATE TABLE nodes (
     contract_version INTEGER NOT NULL DEFAULT 1,
     contract_json TEXT NOT NULL,
     idempotency_key TEXT,
-    spawn_fingerprint TEXT NOT NULL,
     last_report_json TEXT,
     last_report_attempt INTEGER,
     claimed_at TEXT,
@@ -120,7 +119,7 @@ fn unsupported_schema(found_version: i32, reason: &str) -> VlvError {
     )
 }
 
-fn require_v2(found: i32) -> Result<(), VlvError> {
+fn require_v3(found: i32) -> Result<(), VlvError> {
     if found != CURRENT_SCHEMA_VERSION {
         return Err(unsupported_schema(
             found,
@@ -139,7 +138,7 @@ pub fn open_db_for_init(state_dir: &Path) -> Result<Connection, VlvError> {
         with_write_tx(&mut conn, |tx| {
             let found = user_version(tx)?;
             if found != 0 {
-                return require_v2(found);
+                return require_v3(found);
             }
             let tables: u64 = tx.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
@@ -152,12 +151,12 @@ pub fn open_db_for_init(state_dir: &Path) -> Result<Connection, VlvError> {
                     "unversioned database already contains user tables",
                 ));
             }
-            tx.execute_batch(SCHEMA_V2)?;
+            tx.execute_batch(SCHEMA_V3)?;
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             Ok(())
         })?;
     } else {
-        require_v2(version)?;
+        require_v3(version)?;
     }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
@@ -179,16 +178,16 @@ fn existing_db_path(state_dir: &Path) -> Result<PathBuf, VlvError> {
     Ok(path)
 }
 
-fn open_v2(state_dir: &Path, flags: OpenFlags) -> Result<Connection, VlvError> {
+fn open_v3(state_dir: &Path, flags: OpenFlags) -> Result<Connection, VlvError> {
     let path = existing_db_path(state_dir)?;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-    require_v2(user_version(&conn)?)?;
+    require_v3(user_version(&conn)?)?;
     Ok(conn)
 }
 
 pub fn open_db_existing(state_dir: &Path) -> Result<Connection, VlvError> {
-    let conn = open_v2(state_dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let conn = open_v3(state_dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
     Ok(conn)
 }
@@ -253,7 +252,7 @@ fn open_db_readonly_with(
     let path = existing_db_path(state_dir)?;
     match open(&path) {
         Ok((conn, version)) => {
-            require_v2(version)?;
+            require_v3(version)?;
             Ok(conn)
         }
         Err(err) => {
@@ -286,7 +285,7 @@ fn open_db_readonly_with(
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
             )?;
             conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-            require_v2(user_version(&conn)?)?;
+            require_v3(user_version(&conn)?)?;
             Ok(conn)
         }
     }
@@ -487,7 +486,6 @@ pub(crate) fn node_from_row(row: &Row<'_>) -> rusqlite::Result<NodeRecord> {
         retry_count: row.get("retry_count")?,
         contract_version: row.get("contract_version")?,
         contract: json_column(row, "contract_json")?,
-        spawn_fingerprint: row.get("spawn_fingerprint")?,
         last_report: optional_json_column(row, "last_report_json")?,
         last_report_attempt: row.get("last_report_attempt")?,
         claimed_at: row.get("claimed_at")?,
@@ -506,11 +504,12 @@ pub(crate) fn find_keyed_child(
     conn: &Connection,
     parent: &str,
     key: &str,
-) -> Result<Option<NodeRecord>, VlvError> {
+    expected: &str,
+) -> Result<Option<(NodeRecord, bool)>, VlvError> {
     Ok(conn.query_row(
         "SELECT * FROM nodes WHERE parent_id = ?1 AND idempotency_key = ?2 AND status <> 'cancelled'",
         params![parent, key],
-        node_from_row,
+        |row| Ok((node_from_row(row)?, row.get_ref("contract_json")? == rusqlite::types::ValueRef::Text(expected.as_bytes()))),
     ).optional()?)
 }
 
@@ -1152,7 +1151,7 @@ mod tests {
         )))
         .is_err());
         let conn = Connection::open(dir.path().join(DB_FILENAME)).unwrap();
-        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
         drop(conn);
         assert!(open_db_readonly_with(dir.path(), |_| Err(failure(
             rusqlite::ffi::SQLITE_READONLY
@@ -1173,7 +1172,7 @@ mod tests {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )
         .unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 2);
+        assert_eq!(user_version(&conn).unwrap(), 3);
         assert_eq!(
             sqlite_immutable_uri_from_str("/tmp/a%?#", false).unwrap(),
             "file:///tmp/a%25%3F%23?immutable=1"
@@ -1275,10 +1274,10 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn init_creates_v2_and_rejects_nonempty_unversioned_db() {
+    fn init_creates_v3_and_rejects_nonempty_unversioned_db() {
         let dir = tempdir().unwrap();
         let conn = open_db_for_init(dir.path()).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 2);
+        assert_eq!(user_version(&conn).unwrap(), 3);
         let tables = query(
             &conn,
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
@@ -1316,13 +1315,13 @@ mod tests {
     }
 
     #[test]
-    fn existing_database_admission_requires_version_two() {
+    fn existing_database_admission_requires_version_three() {
         let dir = tempdir().unwrap();
         for open in [open_db_existing, open_db_readonly] {
             assert_eq!(open(dir.path()).unwrap_err().exit_code(), 4);
         }
         let conn = Connection::open(dir.path().join(DB_FILENAME)).unwrap();
-        for version in [0, 1, -1, 3] {
+        for version in [0, 1, -1, 2, 4] {
             conn.pragma_update(None, "user_version", version).unwrap();
             for open in [open_db_existing, open_db_readonly] {
                 let error = open(dir.path()).unwrap_err();
@@ -1330,7 +1329,7 @@ mod tests {
                 assert_eq!(error.code(), "UNSUPPORTED_SCHEMA_VERSION");
                 assert_eq!(
                     error.details().unwrap(),
-                    &json!({"found_version": version, "supported_version": 2})
+                    &json!({"found_version": version, "supported_version": 3})
                 );
             }
             if version != 0 {
@@ -1343,7 +1342,7 @@ mod tests {
 
     fn graph() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA_V2).unwrap();
+        conn.execute_batch(SCHEMA_V3).unwrap();
         conn.execute_batch(
             "INSERT INTO runs(id, root_node_id, workspace, created_at)
              VALUES ('run1', 'r', '/work', 'now'), ('run2', 'other', '/other', 'now');",
@@ -1364,8 +1363,8 @@ mod tests {
     ) {
         conn.execute(
             "INSERT INTO nodes(id, run_id, parent_id, depth, status, attempt,
-                               contract_json, spawn_fingerprint, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1, '{\"goal\":\"test\"}', '', 'now', 'now')",
+                               contract_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, '{\"goal\":\"test\"}', 'now', 'now')",
             params![id, run, parent, depth, status],
         )
         .unwrap();

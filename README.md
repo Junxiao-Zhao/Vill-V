@@ -1,6 +1,6 @@
 # Vill-V
 
-**Vill-V** (`0.1.0-beta.1`, skill/crate **`villv`**, CLI binary **`vlv`**) is a harness-agnostic **hierarchical multi-agent orchestration meta-skill** paired with a **single-binary Rust state CLI** backed by SQLite WAL (`user_version = 2`).
+**Vill-V** (`0.1.0-beta.2`, skill/crate **`villv`**, CLI binary **`vlv`**) is a harness-agnostic **hierarchical multi-agent orchestration meta-skill** paired with a **single-binary Rust state CLI** backed by SQLite WAL (`user_version = 3`).
 
 As a **Pure Task State Machine**, `vlv` separates **durable task state** (5 pure task states, minimal 5-field contracts, budgets, `--after` DAGs, shared notes, `asks`, `--attempt` CAS fences, and `--contract-version` fences) from **host agent execution** (liveness, handles, termination, concurrency, persistent artifact storage, and model routing), enabling clean recovery across crashes, context compaction, and heterogeneous agent harnesses.
 
@@ -8,7 +8,7 @@ As a **Pure Task State Machine**, `vlv` separates **durable task state** (5 pure
 
 ```text
 .
-├── Cargo.toml / src/              # Rust crate (`villv`, binary `vlv`, SQLite WAL, `user_version = 2`)
+├── Cargo.toml / src/              # Rust crate (`villv`, binary `vlv`, SQLite WAL, `user_version = 3`)
 ├── README.md
 └── skills/
     └── villv/                     # `npx skills` installable skill package
@@ -33,13 +33,13 @@ As a **Pure Task State Machine**, `vlv` separates **durable task state** (5 pure
 - **Pure Task State Machine (`SKILL.md` & `references/cli-reference.md`)**:
   - **5 pure task states**: `pending`, `active`, `done`, `failed`, and `cancelled` (`vlv` does not store execution liveness or host handles).
   - **14 orthogonal commands (15 JSON `command` shapes)**: `init`, `spawn`, `resume`, `show` (default & `--full`), `tree`, `next`, `report`, `fail`, `retry`, `cancel`, `amend`, `ask`, `answer`, and `note add|list`.
-  - **Unified primary keys & flat payloads**: Canonical output keys are `node_id`, `run_id`, `ask_id`, `note_id`, and `event_seq` (`init`/`spawn`/`resume`/`show` return flat `data` with no `node` wrapper or legacy aliases). Default `show` and `resume` return `Child` summaries and `NoteIndex` without `content` (even when `omitted_notes == 0`; fetch required bodies via `note list`), while `show --full` (the sole new CLI flag) expands child reports, note bodies, `recent_events`, and `subtree_asks_summary`.
+  - **Unified primary keys & flat payloads**: Canonical output keys are `node_id`, `run_id`, `ask_id`, `note_id`, and `event_seq` (`init`/`spawn`/`resume`/`show` return flat `data` with no `node` wrapper or legacy aliases). Default `show` and `resume` return `Child` summaries and `NoteIndex` without `content` (even when `omitted_notes == 0`; fetch required bodies via `note list`), while `show --full` expands child reports, note bodies, `recent_events`, and `subtree_asks_summary`.
   - **Minimal 5-field `Contract`**: `goal`, `scope` (plain string), `acceptance`, `budget` (`max_depth`, `max_children`, `max_retries`), and `inputs`.
   - **CAS & write fences**: Every write except `init` requires `--as <actor>` (same run). Non-`root` `resume` requires CAS `--attempt <expected>` (`attempt += 1` on match); other non-`root` writes require `actor.status == active` and `--attempt <n>`; non-`root` `report done` also requires `--contract-version <v>`. `fail --target-attempt <n>` fences the target against stale callbacks, while `--attempt <n>` on `cancel`, `retry`, and `amend` validates the actor only.
   - **`own_open_asks` gate & `root`-only human interaction**: Blocking `ask` keeps the asking node `active`, surfaces in `vlv tree` `open_asks`, restricts non-`root` writes while open, and is answered exclusively by `root` (`answer ... --as <root_id>`). Once all open asks and blockers on the node clear (`own_blockers_empty`), `vlv next` sets `just_unblocked` until `resume` advances `attempt`.
   - **`vlv next` scheduling truth**: Returns `parent_attempt`, `parent_contract_version`, and `parent_latest_external_note_id` for single-query callback change awareness alongside `can_report_done: bool` and 4 orthogonal buckets (`ready_to_start`, `active`, `needs_action` [`failed` + `broken_dep`], `waiting_deps`), with `explain.blockers[]` added only when `--explain` is passed.
 - **Composable patterns and artifacts**. Choose a [pattern](#pattern-library) for the current stage. Write long reports once to persistent paths in `report.outputs`. Parents inspect the referenced artifacts against the project's acceptance criteria before adopting a result.
-- **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode (`synchronous = NORMAL`: survives process crashes, though it does not guarantee the very last committed transaction on sudden OS/machine power loss) with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 2` (reads existing v2 databases in place; rejects incompatible schema versions with `UNSUPPORTED_SCHEMA_VERSION`). Every command execution outputs a single valid JSON object on stdout (`"vlv_schema": "vlv/v0.1.0-beta.1"`, `ok`, `command`, with `data` and `warnings` on success or `error` on failure; compact single-line when piped or non-TTY, pretty-printed on interactive TTYs), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes. Explicit informational help and version queries (`--help`, `-h`, `help`, `--version`, `-V`) return plain text; outside those queries, the only two non-JSON outcomes are bare `vlv` on an interactive TTY (prints help, exit `2`) and launcher binary resolution failure before invoking `vlv` (writes diagnostics to stderr, exit `1`):
+- **Single-Binary State Store (`vlv`)**: Uses bundled SQLite in WAL mode (`synchronous = NORMAL`: survives process crashes, though it does not guarantee the very last committed transaction on sudden OS/machine power loss) with 6 core business tables (`runs`, `nodes`, `node_deps`, `asks`, `notes`, `events`, plus `id_counters`) at `user_version = 3` (reads existing v3 databases in place; rejects incompatible schema versions such as v2 with `UNSUPPORTED_SCHEMA_VERSION`, with no in-place migration). Every command execution outputs a single valid JSON object on stdout (`"vlv_schema": "vlv/v0.1.0-beta.1"`, unchanged from `0.1.0-beta.1`, `ok`, `command`, with `data` and `warnings` on success or `error` on failure; compact single-line when piped or non-TTY, pretty-printed on interactive TTYs), Agent-First 3-part diagnostic errors (`code`, actionable `message`, structured `details`), and fixed exit codes. Explicit informational help and version queries (`--help`, `-h`, `help`, `--version`, `-V`) return plain text; outside those queries, the only two non-JSON outcomes are bare `vlv` on an interactive TTY (prints help, exit `2`) and launcher binary resolution failure before invoking `vlv` (writes diagnostics to stderr, exit `1`):
   - `0` — Success
   - `1` — Launcher binary resolution failure (writes diagnostics to stderr before `vlv` runs)
   - `2` — Usage error (`USAGE_ERROR`, including missing mandatory `--attempt` or `--contract-version`)
@@ -57,7 +57,7 @@ npx skills add <owner>/villv
 
 All commands in [skills/villv/SKILL.md](skills/villv/SKILL.md) and `patterns/*.md` invoke `<SKILL_DIR>/bin/vlv` (POSIX) or `<SKILL_DIR>/bin/vlv.ps1` (Windows, requiring PowerShell 7.3+ `pwsh`) with `--state <dir>`, so workflows run reliably from any working directory even when `vlv` is not on `PATH`.
 
-### 2. Build or Point to the `vlv` Binary (`0.1.0-beta.1`)
+### 2. Build or Point to the `vlv` Binary (`0.1.0-beta.2`)
 
 Build `vlv` locally from source:
 
@@ -72,7 +72,7 @@ cargo install --path . --force
 
 ### Verify the Binary & Launcher
 
-Confirm that the launcher resolves your built `vlv` binary (`vlv 0.1.0-beta.1`) and initializes a clean state directory:
+Confirm that the launcher resolves your built `vlv` binary (`vlv 0.1.0-beta.2`) and initializes a clean state directory:
 
 ```bash
 <SKILL_DIR>/bin/vlv --version
@@ -87,10 +87,10 @@ export VLV_BIN=/path/to/villv/target/release/vlv
 
 ### Launcher Lookup Order & Environment Variables
 
-`bin/vlv` and `bin/vlv.ps1` (PowerShell 7.3+ `pwsh` on Windows) accept **exact version `0.1.0-beta.1`** (preserving valid SemVer build metadata and `--version` prefix while rejecting `0.1.0` and all other versions), suppress `--version` noise so stdout stays clean JSON, export `VLV_LAUNCHER` (canonical absolute path to the launcher), forward `vlv` JSON output cleanly, and preserve exit codes verbatim:
+`bin/vlv` and `bin/vlv.ps1` (PowerShell 7.3+ `pwsh` on Windows) accept **exact version `0.1.0-beta.2`** (preserving valid SemVer build metadata and `--version` prefix while rejecting `0.1.0`, `0.1.0-beta.1`, and all other versions), suppress `--version` noise so stdout stays clean JSON, export `VLV_LAUNCHER` (canonical absolute path to the launcher), forward `vlv` JSON output cleanly, and preserve exit codes verbatim:
 
-1. **`VLV_BIN`**: Explicit binary path override. Must exist, be a regular executable file, not resolve to the launcher itself, and pass `--version` matching exact `0.1.0-beta.1`; otherwise fails fast to stderr with specific diagnostics and exits `1`.
-2. **`PATH` scan**: First executable `vlv` (`vlv.exe` on Windows) on `PATH` (skipping the launcher itself and any version mismatches such as `0.1.0`) matching exact `0.1.0-beta.1`.
+1. **`VLV_BIN`**: Explicit binary path override. Must exist, be a regular executable file, not resolve to the launcher itself, and pass `--version` matching exact `0.1.0-beta.2`; otherwise fails fast to stderr with specific diagnostics and exits `1`.
+2. **`PATH` scan**: First executable `vlv` (`vlv.exe` on Windows) on `PATH` (skipping the launcher itself and any version mismatches such as `0.1.0` or `0.1.0-beta.1`) matching exact `0.1.0-beta.2`.
 3. **Local Cargo build outputs & Cargo bin**: `<repo_root>/target/release/vlv`, `<repo_root>/target/debug/vlv`, and `${CARGO_HOME:-$HOME/.cargo}/bin/vlv` (with `.exe` on Windows).
 4. **Fallback error**: Prints `cargo install --path .`, `cargo build --release`, and `VLV_BIN` instructions to stderr and exits `1`.
 
@@ -101,6 +101,26 @@ Runtime environment variables:
 - `VLV_LAUNCHER`: Exported automatically by the launcher to the child `vlv` process.
 
 > **Note:** Write commands require explicit `--as <actor>` (except `init`); there is no actor environment-variable fallback and no network binary downloader.
+
+### Version Pairing & Continuing Existing `0.1.0-beta.1` (v2) Runs
+
+`0.1.0-beta.1` (`user_version = 2`) and `0.1.0-beta.2` (`user_version = 3`) are strictly isolated in both directions: each version's launcher (`bin/vlv` / `bin/vlv.ps1`) accepts only its own exact `vlv` binary version, and each `vlv` binary rejects the other's database schema with `UNSUPPORTED_SCHEMA_VERSION` (exit `3`). There is no automatic version switching or in-place v2-to-v3 migration.
+
+- **New `0.1.0-beta.2` runs**: Use the `0.1.0-beta.2` launcher and `0.1.0-beta.2` binary with a fresh `--state <dir>` (initializes `user_version = 3`).
+- **Continuing active `0.1.0-beta.1` (v2) runs**: Keep each existing run in its original `--state <dir>` and invoke the preserved `0.1.0-beta.1` launcher paired with a preserved `0.1.0-beta.1` binary (kept in a separate build/skill path if `PATH` or `~/.cargo/bin/vlv` is upgraded to `0.1.0-beta.2`):
+
+```bash
+# POSIX: pair the Beta.1 launcher and Beta.1 binary against the existing v2 state directory
+VLV_BIN=/path/to/beta1/vlv /path/to/beta1/skills/villv/bin/vlv --state /path/to/v2-state tree
+```
+
+```powershell
+# Windows (pwsh 7.3+): pair the Beta.1 launcher and Beta.1 binary against the existing v2 state directory
+$env:VLV_BIN = 'C:\path\to\beta1\vlv.exe'
+& 'C:\path\to\beta1\skills\villv\bin\vlv.ps1' --state C:\path\to\v2-state tree
+```
+
+If an external caller or script resolves the launcher via `VLV_LAUNCHER`, set `VLV_LAUNCHER` to the Beta.1 launcher path alongside `VLV_BIN` for that v2 run.
 
 ## Quick Start
 

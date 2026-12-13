@@ -89,7 +89,7 @@ fn concurrent_initialization_serializes_schema_and_active_run_check() {
         let count: i32 = db
             .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
             .unwrap();
-        assert_eq!((version, count), (2, if new_run { 2 } else { 1 }));
+        assert_eq!((version, count), (3, if new_run { 2 } else { 1 }));
     }
 }
 
@@ -218,6 +218,51 @@ fn concurrent_spawns_respect_budget_and_idempotency() {
         assert_eq!(r.0, 0, "{}", r.1);
         assert_eq!(r.1["data"]["node_id"], results[0].1["data"]["node_id"]);
     }
+    let db = rusqlite::Connection::open(cli.0.path().join("villv.db")).unwrap();
+    let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count("SELECT COUNT(*) FROM nodes WHERE parent_id IS NOT NULL"),
+        1
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM events WHERE event_type='node_spawned'"),
+        1
+    );
+
+    let cli = Cli::new();
+    let root = cli.root(&[]);
+    let a = cli
+        .command(&[
+            "spawn", &root, "--goal", "a", "--key", "same", "--as", &root,
+        ])
+        .spawn()
+        .unwrap();
+    let b = cli
+        .command(&[
+            "spawn", &root, "--goal", "b", "--key", "same", "--as", &root,
+        ])
+        .spawn()
+        .unwrap();
+    let results = [
+        parse(a.wait_with_output().unwrap()),
+        parse(b.wait_with_output().unwrap()),
+    ];
+    assert_eq!(
+        results.iter().filter(|r| r.0 == 0).count(),
+        1,
+        "{results:?}"
+    );
+    error(results.iter().find(|r| r.0 != 0).unwrap(), 5, "CONFLICT");
+    let db = rusqlite::Connection::open(cli.0.path().join("villv.db")).unwrap();
+    let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count("SELECT COUNT(*) FROM nodes WHERE parent_id IS NOT NULL"),
+        1
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM events WHERE event_type='node_spawned'"),
+        1
+    );
 }
 
 #[test]

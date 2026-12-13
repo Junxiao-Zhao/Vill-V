@@ -9,8 +9,8 @@ use crate::{
     error::VlvError,
     guardrail::{authorize_write, require_status, root_open_asks_guidance, WriteAction},
     model::{
-        canonical_spawn_fingerprint, AmendArgs, CancelArgs, Contract, FailArgs, NodeRecord,
-        NodeStatus, ReportArgs, ReportPayload, ReportStatus, RetryArgs,
+        AmendArgs, CancelArgs, Contract, FailArgs, NodeRecord, NodeStatus, ReportArgs,
+        ReportPayload, ReportStatus, RetryArgs,
     },
     protocol::{format_command, CommandOutput},
 };
@@ -507,37 +507,19 @@ pub fn cmd_amend(
         }
 
         let new_contract_json = contract.as_ref().map(|c| json!(c).to_string());
-        let fingerprint = if node.parent_id.is_some() {
-            let stored;
-            let contract_json = match new_contract_json.as_deref() {
-                Some(text) => text,
-                None => {
-                    stored = tx.query_row(
-                        "SELECT contract_json FROM nodes WHERE id = ?1",
-                        [&node.id],
-                        |row| row.get::<_, String>(0),
-                    )?;
-                    &stored
-                }
-            };
-            let deps: Vec<String> = db::query(tx, "SELECT depends_on_node_id FROM node_deps WHERE node_id = ?1 ORDER BY depends_on_node_id", [&node.id], |row| row.get(0))?;
-            canonical_spawn_fingerprint(&deps, contract_json)
-        } else {
-            node.spawn_fingerprint.clone()
-        };
         let now = db::now_rfc3339();
         let (version, event_type) = if let Some(contract_json) = &new_contract_json {
             let version: u64 = tx.query_row(
-                "UPDATE nodes SET contract_json = ?1, spawn_fingerprint = ?2, contract_version = contract_version + 1,
-                                  updated_at = ?3 WHERE id = ?4 RETURNING contract_version",
-                params![contract_json, fingerprint, now, node.id],
+                "UPDATE nodes SET contract_json = ?1, contract_version = contract_version + 1,
+                                  updated_at = ?2 WHERE id = ?3 RETURNING contract_version",
+                params![contract_json, now, node.id],
                 |row| row.get(0),
             )?;
             (version, "contract_amended")
         } else {
             tx.execute(
-                "UPDATE nodes SET spawn_fingerprint = ?1, updated_at = ?2 WHERE id = ?3",
-                params![fingerprint, now, node.id],
+                "UPDATE nodes SET updated_at = ?1 WHERE id = ?2",
+                params![now, node.id],
             )?;
             (node.contract_version, "deps_amended")
         };

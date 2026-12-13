@@ -14,7 +14,7 @@
 
 `vlv` stores **zero host handles** (blind to processes, streams, external edits):
 
-- **`vlv` owns**: SQLite WAL (`user_version=2`), DAG edges, `--attempt`/`--contract-version` CAS fences, `vlv next`.
+- **`vlv` owns**: SQLite WAL (`user_version=3`), DAG edges, `--attempt`/`--contract-version` CAS fences, `vlv next`.
 - **Host owns**: launch, live IDs, exit confirmation, concurrency caps, kill/stop, filesystem/tool read isolation & sandbox, parent callbacks, live messaging (where supported).
 - **Domain owns**: material preparation, anonymized input trimming, adoption criteria, and business ledgers.
 - **Host info & cost accounting**: Reuse existing host state/info on callback checks; neither host completion counts nor `attempt` substitutes for actual usage/cost accounting.

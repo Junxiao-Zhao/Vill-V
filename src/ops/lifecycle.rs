@@ -11,10 +11,7 @@ use crate::{
     db,
     error::VlvError,
     guardrail::{authorize_write, WriteAction},
-    model::{
-        canonical_spawn_fingerprint, Contract, InitArgs, NodeRecord, NodeStatus, ResumeArgs,
-        SpawnArgs,
-    },
+    model::{Contract, InitArgs, NodeRecord, NodeStatus, ResumeArgs, SpawnArgs},
     protocol::{format_brief, format_command, resolve_state_dir, CommandOutput},
 };
 
@@ -99,9 +96,9 @@ pub fn cmd_init(state_dir: &Path, args: InitArgs) -> Result<CommandOutput, VlvEr
             ],
         )?;
         tx.execute(
-            "INSERT INTO nodes(id, run_id, depth, status, attempt, contract_json, spawn_fingerprint,
+            "INSERT INTO nodes(id, run_id, depth, status, attempt, contract_json,
                                claimed_at, created_at, updated_at)
-             VALUES (?1, ?2, 0, 'active', 1, ?3, '', ?4, ?4, ?4)",
+             VALUES (?1, ?2, 0, 'active', 1, ?3, ?4, ?4, ?4)",
             params![root_id, run_id, json!(contract).to_string(), now],
         )?;
         db::append_event(
@@ -177,7 +174,6 @@ pub fn cmd_spawn(
     args.after.sort();
     args.after.dedup();
     let contract_json = json!(contract).to_string();
-    let fingerprint = canonical_spawn_fingerprint(&args.after, &contract_json);
     let mut conn = db::open_db_existing(state_dir)?;
     db::with_write_tx(&mut conn, |tx| {
         let parent = db::get_node(tx, &args.parent)?;
@@ -193,8 +189,8 @@ pub fn cmd_spawn(
         )?;
 
         if let Some(key) = &args.key {
-            if let Some(node) = db::find_keyed_child(tx, &parent.id, key)? {
-                if fingerprint == node.spawn_fingerprint {
+            if let Some((node, same)) = db::find_keyed_child(tx, &parent.id, key, &contract_json)? {
+                if same && db::query::<String>(tx, "SELECT depends_on_node_id FROM node_deps WHERE node_id = ?1 ORDER BY depends_on_node_id", [&node.id], |row| row.get(0))? == args.after {
                     return Ok(spawn_output(state_dir, &parent.id, &node, true));
                 }
                 let show_cmd = format_command(state_dir, &format!("show {}", node.id));
@@ -271,9 +267,9 @@ pub fn cmd_spawn(
         let now = db::now_rfc3339();
         tx.execute(
             "INSERT INTO nodes(id, run_id, parent_id, depth, status, contract_json, idempotency_key,
-                               spawn_fingerprint, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?8)",
-            params![id, run.id, parent.id, depth, contract_json, args.key, fingerprint, now],
+                               created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?7)",
+            params![id, run.id, parent.id, depth, contract_json, args.key, now],
         )?;
         for dep in &args.after {
             tx.execute("INSERT INTO node_deps VALUES (?1, ?2)", params![id, dep])?;

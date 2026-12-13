@@ -147,7 +147,6 @@ pub struct NodeRecord {
     pub contract_version: u64,
     pub contract: Contract,
     #[serde(skip)]
-    pub spawn_fingerprint: String,
     pub last_report: Option<ReportPayload>,
     pub last_report_attempt: Option<u64>,
     pub claimed_at: Option<String>,
@@ -200,13 +199,6 @@ pub struct NoteIndex {
     pub supersedes_note_id: Option<String>,
     pub created_at: String,
     pub superseded: bool,
-}
-
-pub fn canonical_spawn_fingerprint(after_sorted: &[String], contract_json: &str) -> String {
-    format!(
-        "{{\"after\":{},\"contract\":{contract_json}}}",
-        json!(after_sorted)
-    )
 }
 
 #[derive(Args)]

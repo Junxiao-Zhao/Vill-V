@@ -97,7 +97,7 @@ fn schema_admission_and_cli_surface() {
     let v: i32 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 2);
+    assert_eq!(v, 3);
     let mut stmt=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name").unwrap();
     let names: Vec<String> = stmt
         .query_map([], |r| r.get(0))
@@ -116,6 +116,14 @@ fn schema_admission_and_cli_surface() {
             "runs"
         ]
     );
+    let columns: Vec<String> = db
+        .prepare("PRAGMA table_info(nodes)")
+        .unwrap()
+        .query_map([], |row| row.get(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!columns.iter().any(|name| name == "spawn_fingerprint"));
     for command in [
         "wait", "lease", "release", "event", "locate", "bind", "decide", "pick", "inbox", "export",
     ] {
@@ -126,7 +134,7 @@ fn schema_admission_and_cli_surface() {
         .unwrap()
         .to_owned();
     c.err(&["spawn", &root, "--goal", "x"], 2, "USAGE_ERROR");
-    for version in [1, 3, -1, 0] {
+    for version in [1, 2, -1, 0] {
         let d = Cli::new();
         let db = d.db();
         db.pragma_update(None, "user_version", version).unwrap();
@@ -1264,6 +1272,18 @@ fn hardening_reuse_fence_guidance_and_ordered_tree() {
     for _ in 0..9 {
         c.spawn(&root, &root, &[]);
     }
+    let keyed = [
+        "spawn", &root, "--as", &root, "--goal", "ordered", "--key", "ordered", "--after", "n10",
+        "--after", "n2",
+    ];
+    let ordered_id = c.ok(&keyed)["node_id"].as_str().unwrap().to_owned();
+    let replay = [
+        "spawn", &root, "--as", &root, "--goal", "ordered", "--key", "ordered", "--after", "n2",
+        "--after", "n10", "--after", "n2",
+    ];
+    let reused = c.ok(&replay);
+    assert_eq!(reused["node_id"], ordered_id);
+    assert_eq!(reused["idempotent_reused"], true);
     let tree = c.ok(&["tree"]);
     let children = tree["tree"][0]["children"].as_array().unwrap();
     assert_eq!(children[0]["node_id"], "n2");
@@ -1621,4 +1641,30 @@ fn resume_answers_notes_and_opaque_payloads() {
         .unwrap();
     assert!(event["event_seq"].is_number());
     assert_eq!(event["data"]["report"]["outputs"][0]["id"], "user-1");
+}
+
+#[test]
+fn keyed_spawn_replays_critical_float_without_rounding_drift() {
+    let c = Cli::new();
+    let root = c.init();
+    let doc = r#"{"goal":"数值","inputs":[5.281792333857197e-10,9007199254740993,{"z":2,"a":1}]}"#;
+    let args = [
+        "spawn",
+        &root,
+        "--as",
+        &root,
+        "--contract",
+        "-",
+        "--key",
+        "precision",
+    ];
+    let (code, first) = c.run(&args, Some(doc));
+    assert_eq!(code, 0, "{first}");
+    let (code, repeated) = c.run(&args, Some(doc));
+    assert_eq!(code, 0, "{repeated}");
+    assert_eq!(repeated["data"]["node_id"], first["data"]["node_id"]);
+    assert_eq!(repeated["data"]["idempotent_reused"], true);
+    let (code, changed) = c.run(&args, Some(&doc.replace("0993", "0992")));
+    assert_eq!(code, 5, "{changed}");
+    assert_eq!(changed["error"]["code"], "CONFLICT");
 }
