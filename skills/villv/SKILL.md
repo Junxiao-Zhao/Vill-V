@@ -1,6 +1,6 @@
 ---
 name: villv
-description: Hierarchical multi-agent orchestration meta-skill using the vlv CLI (0.1.0-beta.2, 14 commands / 15 JSON command shapes, 5 pure task states) for durable resumable node trees, dependency DAGs, CAS attempt write fences, shared notes, and root-only human escalation.
+description: Use for high-fan-out parallel work, large multi-shard/multi-repo reading or audits that would pollute the main context, multi-stage dependency DAGs, cross-round review loops, or long-running resumable multi-agent workflows needing human gates. Orchestrates durable SQLite task trees via the vlv CLI (0.1.0-beta.2) with CAS attempt write fences, shared notes, and root-only human escalation.
 ---
 
 # Vill-V — Hierarchical Multi-Agent Orchestration Kernel

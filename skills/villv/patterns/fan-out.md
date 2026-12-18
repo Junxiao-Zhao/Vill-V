@@ -47,9 +47,10 @@ container / root (active)
 ## 4. Scheduling, Recovery & Single-Owner Convergence
 
 1. **Monitor & recover**: Reconcile live host units against `vlv --state "$STATE" next "$CONTAINER"` per [Parent Re-Dispatch Rule](../SKILL.md#parent-re-dispatch-rule) and [adapters.md Flow C](../adapters.md#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover):
-   - `needs_action` (`failed`): inspect `show`, run `vlv retry`, dispatch `resume --attempt <new_attempt>`.
+   - `needs_action` (`failed`): inspect `show` + partial artifact; for transient errors, run `vlv retry` and dispatch `resume --attempt <new_attempt>`. For **oversized slices** that reported `failed` incomplete with a persisted remaining-items list, do **not** blindly `retry` the same oversized contract — `vlv cancel` the overloaded leaf and `spawn` smaller replacement leaves covering only the remaining slice.
    - `needs_action` (`broken_dep`): run `amend --drop-after <cancelled_id>` or `cancel`.
    - Hung/crashed live slice: stop host unit first, `vlv fail "$CHILD" --target-attempt "$CHILD_ATTEMPT"`, then `retry` or `cancel`.
+   - **Worker exit discipline**: Claim once per dispatch (never call `resume` a second time inside an already-claimed attempt) and ALWAYS call `vlv report` before ending the turn (`done` when complete; `failed` with partial findings + explicit remaining-items list persisted on disk when incomplete — never exit silently after writing only a `vlv note`).
 2. **Single-owner convergence**:
    - Inspect every `done` slice via `vlv show "$CHILD"` (`last_report.summary`, `last_report.outputs`, and referenced persistent artifact files read on demand; `vlv show "$CONTAINER" --full` is optional for batch audit) and verify actual artifacts against `scope` and `acceptance` (**never** treat `status: "done"` alone as acceptance).
    - Run shared schema/index/snapshot generators and integrated build/test checks once in the parent (never in parallel workers).
