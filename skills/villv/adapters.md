@@ -92,7 +92,7 @@ On wake without terminal `report`, verify host callback unit identity & target a
   1. `fail <c> [--attempt <p_att>] --target-attempt <failed_attempt> --reason "..." --as <parent>` (bind `--target-attempt` to failed run; reconcile live units + `show <c>` if uncertain).
   2. `retry <c> [--attempt <p_att>] --reason "..." --as <parent>` (`retry_count+=1`, `attempt+=1`).
   3. Read new `attempt` from `next <parent>` (`ready_to_start[]`), dispatch `resume <c> --attempt <new_attempt>`.
-- **Crashed `active` container with `pending | active` descendants** (live units, unclaimed `pending`, or ask-waiting `active`): Do **NOT** `fail` (`ACTIVE_DESCENDANTS` unless `--cascade` discards work). Confirm old unit exited, read `c.attempt` in `next <parent>`, dispatch CAS `resume <c> --attempt <c.attempt> --as <c>` (`attempt+=1`, fences zombies with `CONFLICT` `expected_attempt`), inspect `next <c>`.
+- **Crashed `active` container with `pending | active` descendants** (live units, unclaimed `pending`, or ask-waiting `active`): Do **NOT** `fail` (`ACTIVE_DESCENDANTS` unless `--cascade` discards work). Parent confirms only that direct child `c`'s old unit exited (minimal status check, without reading grandchild threads, calling `next <c>`/`show <c>` for subtree recovery, or auditing `c`'s private worktree), reads `c.attempt` from `next <parent>`, and dispatches a fresh takeover unit with CAS `resume <c> --attempt <c.attempt> --as <c>` (`attempt+=1`, fences zombies with `CONFLICT` `expected_attempt`); **the resumed container `c` itself** then runs `next <c>` and autonomously recovers its own descendants and worktree.
 
 ### Flow D: Safe Early Pruning
 
