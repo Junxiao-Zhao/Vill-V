@@ -28,7 +28,7 @@ explore_container (active, target: up to k winners)
 
 ## 3. Shared Knowledge Board (`--scope run` vs. `--scope subtree`)
 
-1. **Branch reporting**: Spawn branches without `--after` between them. Branches persist detailed evidence and dead ends in `report.outputs` with a concise `summary` ([SKILL.md §3](../SKILL.md#3-core-task-model--worker-loop)). Monitor via `vlv next "$CONTAINER"` (omits `done`), inspect each finished branch's `last_report` (`summary`, `score`, `outputs`, `followups`) via `vlv --state "$STATE" show <branch>`, and verify referenced artifacts against domain `acceptance` to track up to `k` qualifying winners (**never** treat `status: "done"` alone as a qualifying winner).
+1. **Branch reporting**: Spawn branches without `--after` between them. Branches record persistent file paths for detailed evidence and dead ends in `report.outputs` with a concise `summary` ([SKILL.md §3](../SKILL.md#3-core-task-model--worker-loop)). Monitor via `vlv next "$CONTAINER"` (omits `done`), inspect each finished branch's `last_report` (`summary`, `score`, `outputs`, `followups`) via `vlv --state "$STATE" show <branch>`, and verify referenced artifacts against domain `acceptance` to track up to `k` qualifying winners (**never** treat `status: "done"` alone as a qualifying winner).
 2. **Real-time dead-end sharing (`--scope run`)**:
    Branches share validated data quirks, environment constraints, and failed paths using `--scope run` (default) so sibling branches receive them:
    ```sh

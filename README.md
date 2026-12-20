@@ -50,9 +50,8 @@ EXPECTED_ATTEMPT="$(jq -er '.data.attempt' <<<"$SPAWN")"
 BRIEF="$(jq -er '.data.brief' <<<"$SPAWN")"
 
 # 3. Verify readiness via next (also confirm contract/contract_version, ownership, and no live host unit)
-"$VLV" --state "$STATE" next "$ROOT_ID" --explain | jq -e --arg id "$CHILD_ID" \
+"$VLV" --state "$STATE" next "$ROOT_ID" | jq -e --arg id "$CHILD_ID" \
   '.data.parent_open_asks == 0 and any(.data.ready_to_start[]; .node_id == $id)' >/dev/null
-[ -n "$BRIEF" ]
 
 # 4. Child claims once via CAS resume (never call init from a child)
 RESUME="$("$VLV" --state "$STATE" resume "$CHILD_ID" --attempt "$EXPECTED_ATTEMPT" --as "$CHILD_ID")"
