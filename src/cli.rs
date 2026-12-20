@@ -25,7 +25,7 @@ use crate::{
 #[command(
     name = "vlv",
     version,
-    after_help = r#"Fresh root: vlv --state <dir> init --goal "<goal>" --max-depth 1
+    after_help = r#"Fresh root: vlv --state <dir> init --goal "<goal>" [--max-depth <n>]
 Dispatched worker: claim via the resume command from your dispatch brief
 Read-only recovery: vlv --state <dir> show <node_id> (or tree to find active runs)
 Run vlv <command> --help for flags and JSON input fields."#

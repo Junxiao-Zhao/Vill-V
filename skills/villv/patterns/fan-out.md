@@ -16,7 +16,7 @@ Use `fan-out` when one deliverable splits into `N >= 2` independent, non-overlap
 | Conceptual Role | `vlv` Node State | Responsibility |
 | :--- | :--- | :--- |
 | **Coordinator / Container** | `active` parent (`root` on `depth=1`, container on `depth>=2`) | Partition disjoint plain-text `scope` contracts, reconcile `vlv next`, audit `show`, converge |
-| **Slice Worker** | Leaf `active` child | Execute one subtask strictly inside its `scope` and submit `vlv report` |
+| **Slice Worker** | Leaf `active` child | Execute one subtask strictly inside its `scope` and submit `vlv report` (or `vlv ask` and yield `active`) |
 
 ```text
 container / root (active)
@@ -39,10 +39,10 @@ container / root (active)
    ```
    - **Live vs. `pending`/`failed` overlap resolution**: `vlv` stores `scope` as opaque plain text with zero automated path-overlap checks. If overlap appears while slices are `pending` or `failed`, re-partition via `vlv amend "$CHILD" ... --contract revised.json` (bumps `contract_version`) or serialize via `vlv amend "$CHILD_B" ... --add-after "$CHILD_A"`. For already **live (`active`)** conflicting slices, `amend` alone cannot halt in-flight file writes (`contract_version` is checked only at `report done`): stop conflicting host unit(s) first, then `amend` and re-dispatch (or `fail --target-attempt` / `retry` / `cancel`) under revised scopes.
 2. **Shared context (`inputs` & `vlv note`)**:
-   - Pass known key upstream files/versions in `contract.inputs` (path presence does not imply downstream usage or require a reverse index) and deliverables in `report.outputs`. When reproducibility matters, preserve reported originals and save revisions separately citing the prior version.
+   - Record key upstream files/versions in `contract.inputs` and deliverables in `report.outputs` per [SKILL.md §3](../SKILL.md#3-core-task-model--worker-loop).
    - **Parent-mounted `--scope subtree` notes** set local conventions for that container and its descendants without leaking to sibling containers (`note add "$CONTAINER" ... --scope subtree --topic "conventions"`).
    - **Worker-mounted `--scope run` notes** (default) broadcast cross-slice interface discoveries and environment quirks to all siblings (`note add "$SELF" ... --scope run --topic "interface"`).
-   - On `resume` (and default `show`), `notes[]` returns `NoteIndex` entries **without `content`** even when `omitted_notes == 0`: fetch required note bodies via `vlv note list --node "$SELF" [--topic "<tag>"]` (raising `--limit` to `total_matching` if `omitted_notes > 0`) per [SKILL.md §3](../SKILL.md#3-core-task-model--worker-loop), and observe `latest_external_note_id` for newly visible external notes across turns.
+   - Default `resume`/`show` return note indices only; fetch required bodies via `vlv note list --node "$SELF" [--topic "<tag>"]` and track `latest_external_note_id` per [SKILL.md §3](../SKILL.md#3-core-task-model--worker-loop).
 
 ## 4. Scheduling, Recovery & Single-Owner Convergence
 
@@ -50,9 +50,9 @@ container / root (active)
    - `needs_action` (`failed`): inspect `show` + partial artifact; for transient errors, run `vlv retry` and dispatch `resume --attempt <new_attempt>`. For **oversized slices** that reported `failed` incomplete with a persisted remaining-items list, do **not** blindly `retry` the same oversized contract — `vlv cancel` the overloaded leaf and `spawn` smaller replacement leaves covering only the remaining slice.
    - `needs_action` (`broken_dep`): run `amend --drop-after <cancelled_id>` or `cancel`.
    - Hung/crashed live slice: stop host unit first, `vlv fail "$CHILD" --target-attempt "$CHILD_ATTEMPT"`, then `retry` or `cancel`.
-   - **Worker exit discipline**: Claim once per dispatch (never call `resume` a second time inside an already-claimed attempt) and ALWAYS call `vlv report` before ending the turn (`done` when complete; `failed` with partial findings + explicit remaining-items list persisted on disk when incomplete — never exit silently after writing only a `vlv note`).
+   - **Worker exit discipline**: Claim once per dispatch (never call `resume` a second time inside an already-claimed attempt). Before ending the turn, either call `vlv report` (`done` when complete; `failed` with partial findings + explicit remaining-items list persisted on disk when incomplete — never exit silently after writing only a `vlv note`), or call `vlv ask` and yield while staying `active` (never `report failed` when awaiting human input).
 2. **Single-owner convergence**:
-   - Inspect every `done` slice via `vlv show "$CHILD"` (`last_report.summary`, `last_report.outputs`, and required primary artifacts) against `scope` and `acceptance` (**never** treat `status: "done"` alone as acceptance). Stop once evidence decides acceptance or the next step; on gaps/contradictions, name the missing fact first and check primary artifacts/receipts before any targeted child-session snippet (`vlv show "$CONTAINER" --full` only for history or batch child reports).
+   - Inspect every `done` slice via `vlv show "$CHILD"` (`last_report.summary`, `last_report.outputs`, and required primary artifacts) against `scope` and `acceptance` (**never** treat `status: "done"` alone as acceptance), following the read stop rule in [SKILL.md §4](../SKILL.md#4-parent--root-scheduling-loop).
    - Run shared schema/index/snapshot generators and integrated build/test checks once in the parent (never in parallel workers).
    - Follow [Dedicated vs. Inline Lifecycle](../SKILL.md#dedicated-container-vs-inline-coordinator-lifecycle): a dedicated container (or `root` closing the run) verifies `can_report_done: true` in `vlv next` before `report done`; an inline coordinator converges only its slices, keeps the parent `active`, and passes the integrated result downstream.
 
