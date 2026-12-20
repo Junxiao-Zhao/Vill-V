@@ -1741,7 +1741,7 @@ fn show_brief_recovers_pending_receipt_and_composes_with_views() {
     assert!(full["subtree_asks_summary"].is_object());
     assert!(full["notes"][0]["content"].is_string());
     let root_full = c.ok(&["show", &root, "--brief", "--full"]);
-    assert!(root_full["brief"].is_null());
+    assert_eq!(root_full.get("brief"), Some(&Value::Null));
     assert!(root_full["direct_children"][0].get("last_report").is_some());
     let (code, limited) = c.run(&["show", child, "--brief", "--notes-limit", "1"], None);
     assert_eq!(code, 0);
@@ -1809,22 +1809,14 @@ fn show_brief_tracks_retry_and_non_pending_statuses_without_writes() {
         "--summary",
         "done",
     ]);
-    c.ok(&[
-        "report",
-        &failed,
-        "--as",
-        &failed,
-        "--attempt",
-        "1",
-        "--status",
-        "failed",
-        "--summary",
-        "failed",
-    ]);
+    c.ok(&["fail", &failed, "--as", &root, "--target-attempt", "1"]);
     c.ok(&["cancel", &cancelled, "--as", &root]);
     let before = c.row_counts();
     for id in [&root, &active, &done, &failed, &cancelled] {
-        assert!(c.ok(&["show", id, "--brief"])["brief"].is_null());
+        assert_eq!(
+            c.ok(&["show", id, "--brief"]).get("brief"),
+            Some(&Value::Null)
+        );
     }
     assert_eq!(c.row_counts(), before);
     c.ok(&["retry", &failed, "--as", &root]);
