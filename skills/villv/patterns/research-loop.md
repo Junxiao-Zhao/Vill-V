@@ -18,7 +18,7 @@ Continue only when an affordable next step could change a decision. Name the gap
 
 ## Connect to Vill-V
 
-- Give independently executable work a node. Reference prior evidence in `contract.inputs` and durable results in `report.outputs`. Inspect the matching report and files before adopting them. A `done` dependency can unblock [a pipeline](pipeline.md) even if the finding is negative. Create decision-dependent work after evaluation.
+- Give independently executable work a node. Record known key upstream files/versions in `contract.inputs` and deliverables in `report.outputs` (loading a path does not prove usage or decision impact). When reproducibility matters, keep reported originals intact and save later revisions to a new path citing the prior source (domain owns versioning; no global file manifest or reverse index). Inspect the matching report and files before adopting them. A `done` dependency can unblock [a pipeline](pipeline.md) even if the finding is negative. Create decision-dependent work after evaluation.
 - A valid negative finding can be `done`. Use `retry` only for a failed execution of the same task when another attempt is justified and affordable. A revised hypothesis or a check prompted by new evidence is new work. Keep the earlier result and link it. Count costs from actual usage, never from `attempt`.
 - On recovery, reconcile the reported attempt and its artifacts with the project's record before repeating work or applying a result again. Use the [parent lifecycle](../SKILL.md#dedicated-container-vs-inline-coordinator-lifecycle) to close the node or return to the enclosing workflow.
 

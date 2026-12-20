@@ -8,15 +8,26 @@ use tempfile::TempDir;
 
 struct Cli {
     dir: TempDir,
+    launcher: Option<&'static str>,
 }
 impl Cli {
     fn new() -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
+            launcher: None,
         }
     }
     fn db(&self) -> Connection {
         Connection::open(self.dir.path().join("villv.db")).unwrap()
+    }
+    fn row_counts(&self) -> (i64, i64) {
+        self.db()
+            .query_row(
+                "SELECT (SELECT count(*) FROM nodes), (SELECT count(*) FROM events)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
     }
     fn run(&self, args: &[&str], input: Option<&str>) -> (i32, Value) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vlv"));
@@ -29,6 +40,9 @@ impl Cli {
             .env("VLV_ACTOR", "ignored")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(launcher) = self.launcher {
+            cmd.env("VLV_LAUNCHER", launcher);
+        }
         if input.is_some() {
             cmd.stdin(Stdio::piped());
         }
@@ -1667,4 +1681,168 @@ fn keyed_spawn_replays_critical_float_without_rounding_drift() {
     let (code, changed) = c.run(&args, Some(&doc.replace("0993", "0992")));
     assert_eq!(code, 5, "{changed}");
     assert_eq!(changed["error"]["code"], "CONFLICT");
+}
+
+#[test]
+fn show_brief_recovers_pending_receipt_and_composes_with_views() {
+    let c = Cli {
+        dir: tempfile::Builder::new()
+            .prefix("o'brien state ")
+            .tempdir()
+            .unwrap(),
+        launcher: Some("/tmp/vlv launcher"),
+    };
+    let root = c.init();
+    let spawned = c.ok(&["spawn", &root, "--as", &root, "--goal", "child"]);
+    let child = spawned["node_id"].as_str().unwrap();
+    let brief = &spawned["brief"];
+    let before = c.row_counts();
+    for args in [vec!["show", child], vec!["show", child, "--full"]] {
+        assert!(c.ok(&args).get("brief").is_none());
+    }
+    let show = c.ok(&["show", child, "--brief"]);
+    assert_eq!(&show["brief"], brief);
+    let text = brief.as_str().unwrap();
+    let expected_launcher = if cfg!(windows) {
+        "& '/tmp/vlv launcher'"
+    } else {
+        "'/tmp/vlv launcher'"
+    };
+    let expected_state = if cfg!(windows) {
+        "o''brien state"
+    } else {
+        "o'\\''brien state"
+    };
+    assert!(
+        text.contains(expected_launcher) && text.contains(expected_state),
+        "{text}"
+    );
+    assert_eq!(c.row_counts(), before);
+
+    let contract = c.dir.path().join("contract.json");
+    std::fs::write(&contract, r#"{"goal":"revised"}"#).unwrap();
+    c.ok(&[
+        "amend",
+        child,
+        "--as",
+        &root,
+        "--contract",
+        contract.to_str().unwrap(),
+    ]);
+    let show = c.ok(&["show", child, "--brief"]);
+    assert_eq!(show["contract_version"], 2);
+    assert_eq!(&show["brief"], brief);
+    for content in ["one", "two"] {
+        c.ok(&["note", "add", &root, "--as", &root, "--content", content]);
+    }
+    let full = c.ok(&["show", child, "--brief", "--full"]);
+    assert_eq!(&full["brief"], brief);
+    assert!(full["recent_events"].is_array());
+    assert!(full["subtree_asks_summary"].is_object());
+    assert!(full["notes"][0]["content"].is_string());
+    let root_full = c.ok(&["show", &root, "--brief", "--full"]);
+    assert!(root_full["brief"].is_null());
+    assert!(root_full["direct_children"][0].get("last_report").is_some());
+    let (code, limited) = c.run(&["show", child, "--brief", "--notes-limit", "1"], None);
+    assert_eq!(code, 0);
+    assert_eq!(&limited["data"]["brief"], brief);
+    assert_eq!(limited["data"]["omitted_notes"], 1);
+    assert_eq!(limited["warnings"][0]["code"], "NOTES_TRUNCATED");
+}
+
+#[test]
+fn show_brief_is_independent_of_dispatch_readiness() {
+    let c = Cli::new();
+    let root = c.init();
+    let dep = c.spawn(&root, &root, &[]);
+    let waiting = c.spawn(&root, &root, &["--after", &dep]);
+    assert!(c.ok(&["show", &waiting, "--brief"])["brief"].is_string());
+    let next = c.ok(&["next", &root]);
+    assert!(next["waiting_deps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["node_id"] == waiting));
+    c.err(
+        &["resume", &waiting, "--as", &waiting, "--attempt", "0"],
+        3,
+        "NOT_READY",
+    );
+    c.ok(&["ask", &root, "--as", &root, "--question", "question"]);
+    assert!(c.ok(&["show", &dep, "--brief"])["brief"].is_string());
+    let (code, next) = c.run(&["next", &root], None);
+    assert_eq!(code, 0);
+    assert_eq!(next["warnings"][0]["code"], "PARENT_OPEN_ASKS_BLOCKING");
+    assert!(next["data"]["ready_to_start"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    c.err(
+        &["resume", &dep, "--as", &dep, "--attempt", "0"],
+        3,
+        "NOT_READY",
+    );
+}
+
+#[test]
+fn show_brief_tracks_retry_and_non_pending_statuses_without_writes() {
+    let c = Cli::new();
+    let root = c.init();
+    let active = c.spawn(&root, &root, &[]);
+    let done = c.spawn(&root, &root, &[]);
+    let failed = c.spawn(&root, &root, &[]);
+    let cancelled = c.spawn(&root, &root, &[]);
+    for id in [&active, &done, &failed] {
+        c.resume(id, "0");
+    }
+    c.ok(&[
+        "report",
+        &done,
+        "--as",
+        &done,
+        "--attempt",
+        "1",
+        "--contract-version",
+        "1",
+        "--status",
+        "done",
+        "--summary",
+        "done",
+    ]);
+    c.ok(&[
+        "report",
+        &failed,
+        "--as",
+        &failed,
+        "--attempt",
+        "1",
+        "--status",
+        "failed",
+        "--summary",
+        "failed",
+    ]);
+    c.ok(&["cancel", &cancelled, "--as", &root]);
+    let before = c.row_counts();
+    for id in [&root, &active, &done, &failed, &cancelled] {
+        assert!(c.ok(&["show", id, "--brief"])["brief"].is_null());
+    }
+    assert_eq!(c.row_counts(), before);
+    c.ok(&["retry", &failed, "--as", &root]);
+    let show = c.ok(&["show", &failed, "--brief"]);
+    assert_eq!(show["attempt"], 2);
+    assert!(show["brief"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("resume {failed} --attempt 2")));
+    let err = c.err(
+        &["resume", &failed, "--as", &failed, "--attempt", "0"],
+        5,
+        "CONFLICT",
+    );
+    assert_eq!(err["details"]["expected_attempt"], 0);
+    assert_eq!(err["details"]["current_attempt"], 2);
+    assert_eq!(
+        c.ok(&["resume", &failed, "--as", &failed, "--attempt", "2"])["attempt"],
+        3
+    );
 }

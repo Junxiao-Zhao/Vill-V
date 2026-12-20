@@ -38,7 +38,7 @@ Routine worker ops (`resume`, `report`, `ask`, `note add`, `note list` for contr
 | :--- | :--- |
 | Routine leaf worker (`resume`, work, `report`, `ask`, `note`, `note list`, `amend` `CONFLICT`) | **`SKILL.md` only (stop here)** |
 | `root` / parent: topology (`depth=1` vs `>=2`), host mapping, proactive notify, turn-end/breaker handoff, crash takeover, pruning | [`adapters.md`](adapters.md) |
-| Full 15-command output shapes, `show --full`, `latest_external_note_id` edge cases, unfamiliar flags, 6 axioms, predicates, or errors/warnings | [`references/cli-reference.md`](references/cli-reference.md) |
+| Full 15-command output shapes, `show --full`/`--brief`, `latest_external_note_id` edge cases, unfamiliar flags, 6 axioms, predicates, or errors/warnings | [`references/cli-reference.md`](references/cli-reference.md) |
 | Patterns (load active stage only: partitions, DAGs, review) | [`patterns/fan-out.md`](patterns/fan-out.md), [`patterns/pipeline.md`](patterns/pipeline.md), [`patterns/review-loop.md`](patterns/review-loop.md) |
 | First check if zero selections satisfy delivery: contract accepts negative result and evidence decides next step or stop | [`patterns/research-loop.md`](patterns/research-loop.md) |
 | Winner required | [`patterns/best-of-n.md`](patterns/best-of-n.md) for independent candidates or [`patterns/explore.md`](patterns/explore.md) for shared findings that steer peers |
@@ -62,7 +62,7 @@ pending ──(resume --attempt <expected>)──▶ active ──▶ done | can
   - **`latest_external_note_id` / `parent_latest_external_note_id`**: Session-local hint (same-run visible non-superseded notes excluding self-authored, newest `rowid DESC`, or `null`; no read cursor, ACK, or wakeup; edge cases in [`cli-reference.md`](references/cli-reference.md#2-all-14-commands--flags)).
 - **`report` & Single-Body Artifact Convention**:
   `vlv report <self> (--file <path|-> | --status <done|failed> --summary "<t>" [--output <s>]...) --as <self> [--attempt <n>] [--contract-version <v>]`
-  - **Long reports / artifacts**: Write long bodies once to a persistent path per attempt (e.g., `$STATE/artifacts/$RUN_ID/$NODE_ID/$ATTEMPT/<file>.md` — convention only; CLI does not create dirs or manage retention) surviving worktree cleanup. Put concise `summary` + persistent path(s) in `outputs` without duplicating full bodies in `summary`, replies, or notes. Parents MUST inspect artifacts against acceptance (never equate `status: "done"` with approval).
+  - **Long reports / artifacts**: Write long bodies once to a persistent path per attempt (e.g., `$STATE/artifacts/$RUN_ID/$NODE_ID/$ATTEMPT/<file>.md`; CLI manages neither dirs nor retention) surviving worktree cleanup. Record known key upstream files/versions in `contract.inputs` and deliverables in `report.outputs` (loading a path ≠ usage/decision impact) with concise `summary` (no full-body duplicates). When reproducibility matters, preserve reported originals and save revisions to new paths citing the prior version (domain owns versioning; no global manifest/reverse index). Parents inspect artifacts against acceptance (never equate `status: "done"` with approval).
   - **Non-`root` `done`**: requires `--attempt <n>` + `--contract-version <v>`. On `CONFLICT` after `amend`, run `show <self>`, verify/update work against amended criteria, re-report with new `contract_version`. Blocked by subtree open asks or `pending | active | failed` descendants.
   - **Non-`root` `failed`**: requires `--attempt <n>` (`--contract-version` ignored). Allowed with `own_open_asks > 0` (auto-cancels own open asks); blocked by `pending | active` descendants.
   - **`root`**: `--attempt` optional; `--contract-version` not required on `done`.
@@ -84,7 +84,7 @@ pending ──(resume --attempt <expected>)──▶ active ──▶ done | can
   - `needs_action`: `failed` (no `unsatisfied_deps`) and `broken_dep` (`pending` with `cancelled` dep + `unsatisfied_deps`).
   - `waiting_deps`: `pending` awaiting active/non-cancelled deps (`unsatisfied_deps`).
   - **Never infer completion from empty buckets** — verify `can_report_done: true` (non-`active` or missing runs return `can_report_done: false` and empty buckets).
-- **Normal Callback Loop**: Start intact-context callbacks with `vlv next <self>` ([`adapters.md` §2 Case 1](adapters.md#2-statehost-boundary--continuation-modes)): confirm `parent_id`, `parent_status == "active"`, host unit, and own `attempt == parent_attempt`; if `parent_contract_version` changed, run `show <self>`; if `parent_latest_external_note_id` changed, fetch relevant topics via `note list` (query rulings explicitly by topic & breaker ID); then process open asks, child completions (`show <child>` + artifacts), or dispatch.
+- **Normal Callback Loop**: Start intact-context callbacks with `vlv next <self>` ([`adapters.md` §2 Case 1](adapters.md#2-statehost-boundary--continuation-modes)): check `parent_id`, `parent_status == "active"`, host unit, and `attempt == parent_attempt`; run `show <self>` if `parent_contract_version` changed and `note list` if `parent_latest_external_note_id` changed (query rulings by topic & breaker ID); then process open asks, child completions (`show <child>` + required artifacts), or dispatch. **Read stop rule**: start with `next`, default `show`, and required primary artifacts; stop once evidence decides the next step. On gaps/contradictions, name the missing fact first, check primary artifacts/receipts, then read only the targeted child-session snippet needed (`--full` only for history, `subtree_asks_summary`, or batch child reports; formal reviews always read the primary report file).
 
 ### Parent Re-Dispatch Rule
 
@@ -98,10 +98,10 @@ Reconcile live host units with `vlv next` every parent turn (`resumable == true`
 ### Dispatch Brief Forwarding
 
 Each claim (`--as <id>`, `--attempt`, `--contract-version`) has a single owner:
-- **Direct worker (initial dispatch)**: Once `vlv next` shows `ready_to_start`, forward `spawn`'s `data.brief` verbatim (never hand-write templates). If `data.brief` is `null` (e.g., `IDEMPOTENT_REUSE_NON_PENDING`), skip dispatch and reconcile via `next`/`show`.
-- **Script-held claim**: Only the script runs `resume`, verifies outputs, and runs `report`; never pass `data.brief`, `--state`, or claim commands to blind evaluators ([`adapters.md`](adapters.md#2-statehost-boundary--continuation-modes)).
+- **Direct worker (initial dispatch)**: Prefer the saved `spawn` receipt (`data.brief`). If lost, recover read-only via `vlv show <id> --brief` (`data.brief` for `pending`, `null` otherwise; check `show --help` / pin `VLV_BIN` on older `0.1.0-beta.2` builds). Brief generation ≠ dispatch authorization: verify current `contract`/`contract_version`, parent-child ownership, `next` `ready_to_start` (no unmet deps or `parent_open_asks > 0`), and no live host unit before forwarding verbatim. If `data.brief` is `null` (e.g., non-`pending` or `IDEMPOTENT_REUSE_NON_PENDING`), skip dispatch and reconcile via `next`/`show`. Never guess `--key`, hand-craft claim commands, or treat read as claim.
+- **Script-held claim**: Only the script runs `resume`, verifies outputs, and runs `report`; blind evaluators never receive `data.brief`, `--state`, or claim commands ([`adapters.md`](adapters.md#2-statehost-boundary--continuation-modes)).
 
-On re-dispatch (`retry`, unblock, adjudicated handoff, crash takeover), pass the verified current `attempt` from `vlv next` rather than a stale brief; append <=1 wakeup line ONLY on hosts without native callbacks.
+On re-dispatch (`retry`, unblock, adjudicated handoff, crash takeover), pass the verified current `attempt` from `vlv next` under existing takeover rules (not a stale brief); append <=1 wakeup line ONLY on hosts without native callbacks.
 
 ### Dedicated Container vs. Inline Coordinator Lifecycle
 

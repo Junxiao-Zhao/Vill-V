@@ -11,7 +11,7 @@ use crate::{
     db::{self, SUBTREE_CTE},
     error::VlvError,
     model::{NextArgs, NodeStatus, ShowArgs, TreeArgs},
-    protocol::{format_command, CommandOutput},
+    protocol::{format_brief, format_command, CommandOutput},
 };
 
 pub fn cmd_show(state_dir: &Path, args: ShowArgs) -> Result<CommandOutput, VlvError> {
@@ -30,6 +30,18 @@ pub fn cmd_show(state_dir: &Path, args: ShowArgs) -> Result<CommandOutput, VlvEr
         "created_at": node.created_at, "updated_at": node.updated_at,
         "deps": deps, "asks": asks, "latest_external_note_id": latest_external_note_id,
     });
+    if args.brief {
+        data["brief"] = if node.status == NodeStatus::Pending {
+            json!(format_brief(
+                &node.id,
+                &node.run_id,
+                state_dir,
+                node.attempt
+            ))
+        } else {
+            Value::Null
+        };
+    }
     let (omitted, count) = if args.full {
         let notes = db::applicable_notes_for_node(&tx, &node, None, None, false, args.notes_limit)?;
         let count = notes.notes.len();

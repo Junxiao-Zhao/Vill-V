@@ -269,6 +269,9 @@ pub struct ShowArgs {
     /// Include full note content, child reports, recent events, and subtree asks summary
     #[arg(long)]
     pub full: bool,
+    /// Include the claim brief for a pending node (null for other statuses)
+    #[arg(long)]
+    pub brief: bool,
     /// Maximum applicable notes to include
     #[arg(long, default_value_t = 10)]
     pub notes_limit: usize,
