@@ -32,7 +32,7 @@ $env:VLV_BIN = 'C:\path\to\beta1\vlv.exe'
 
 ### Storage (`SQLite WAL`)
 
-- Bundled SQLite in WAL mode at `user_version = 3` (`synchronous = NORMAL`: survives process crashes, though it does not guarantee the very last committed transaction on sudden OS/machine power loss).
+- Bundled SQLite in WAL mode (`synchronous = NORMAL`: survives process crashes, though it does not guarantee the very last committed transaction on sudden OS/machine power loss).
 
 ### Launcher (`bin/vlv`, `bin/vlv.ps1`) & Environment Variables
 
@@ -206,7 +206,7 @@ Commands emit one `vlv/v0.1.0-beta.1` JSON object on stdout (compact piped/non-T
 | `GUARDRAIL_VIOLATION` | `3` | Actor/same-run admission failed, unauthorized `amend`/`note`, or unauthorized `--supersedes` (wrong author, cross-run, or mismatched `scope`/mount `node_id` — NOT `CONFLICT`). |
 | `DEPENDENCY_CYCLE` | `3` | Cycle in `--after`/`--add-after`/`retry` (`details.cycle_nodes`). Fix flags or repair edge via `amend`. |
 | `AMBIGUOUS_ACTIVE_RUN` | `3` | `next` (no `<P>`) or `note list` (no `--run`/`--node`) with `>= 2` candidate runs. Pass `root_node_id` from `details.candidate_roots` (or `--run`/`--node`). |
-| `UNSUPPORTED_SCHEMA_VERSION` | `3` | Incompatible DB schema (`user_version != 3`) — distinct from launcher failure (stderr, exit `1` on invalid `VLV_BIN` or exhausted lookup; `PATH` skips mismatches). Continue runs per [Continuing Existing Runs](#continuing-existing-runs) and the [Version Compatibility Matrix](#version-compatibility-matrix). |
+| `UNSUPPORTED_SCHEMA_VERSION` | `3` | Incompatible DB schema — distinct from launcher failure (stderr, exit `1` on invalid `VLV_BIN` or exhausted lookup; `PATH` skips mismatches). Continue runs per [Continuing Existing Runs](#continuing-existing-runs) and the [Version Compatibility Matrix](#version-compatibility-matrix). |
 | `DATABASE_ERROR` | `3` | SQLite storage failure. Check path/disk health and `details`. |
 | `IO_ERROR` | `3` | Filesystem error outside JSON parsing (`--state <dir>` or cwd). Fix path/permissions. |
 | `NOT_FOUND` | `4` | Missing DB (`details.path`) or missing entity (`details.entity` = `"run"\|"node"\|"ask"\|"note"` with corresponding `run_id` / `node_id` / `ask_id` / `note_id`). Verify via `tree`/`show`/`note list`. |

@@ -75,7 +75,7 @@ Routine leaf ops (`resume`, `report`, `ask`, `note add`, `note list` for require
 
 Reconcile live host units with `vlv next` every turn (`resumable == true` alone never authorizes dispatch):
 1. Live host unit exists for `c` -> wait for callback.
-2. No live unit, `c.resumable == true`, AND `own_open_asks(parent) == 0`: run `vlv --as <c> resume <c> --attempt <c.attempt>` ONLY if:
+2. No live unit, `c.resumable == true`, AND `own_open_asks(parent) == 0`: parent may re-dispatch with verified `c.attempt` (never claims first; new direct worker runs `vlv --as <c> resume <c> --attempt <c.attempt>` once) ONLY if:
    - **Shared (`has_children` `true`/`false`)**: adjudicated same-node handoff meeting all [`adapters.md` Flow C Branch 2b](adapters.md#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover) checks (`next` does not read notes).
    - **`has_children == true`**: `just_unblocked || needs_attention`, unhandled child report, or confirmed container crash takeover.
    - **`has_children == false`**: `just_unblocked` (ordinary wait stays paused; leaf crashes use `fail --target-attempt -> retry -> resume`).
