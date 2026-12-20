@@ -2,6 +2,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::{
     io::Write,
+    path::Path,
     process::{Command, Stdio},
 };
 use tempfile::TempDir;
@@ -965,6 +966,25 @@ fn retry_requires_active_ancestors_and_tree_hides_cancelled_roots() {
     );
 }
 
+fn expected_state_arg(dir: &Path) -> String {
+    let dir = dir.canonicalize().unwrap();
+    let path = dir.to_str().unwrap();
+    if cfg!(windows) {
+        let path = path
+            .strip_prefix(r"\\?\")
+            .filter(|p| p.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(path);
+        format!("'{}'", path.replace('\'', "''"))
+    } else if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_./:-".contains(c))
+    {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 #[test]
 fn brief_honors_vlv_launcher_and_root_fail_and_cancelled_ask_diagnostics() {
     let c = Cli::new();
@@ -1016,10 +1036,7 @@ fn brief_honors_vlv_launcher_and_root_fail_and_cancelled_ask_diagnostics() {
     assert!(spaced.contains("'/tmp/my skill/bin/vlv' report "));
     assert!(spaced.contains("'/tmp/my skill/bin/vlv' ask"));
     assert!(spaced.contains("'/tmp/my skill/bin/vlv' show "));
-    assert!(spaced.contains(&format!(
-        "--state {}",
-        c.dir.path().canonicalize().unwrap().display()
-    )));
+    assert!(spaced.contains(&format!("--state {}", expected_state_arg(c.dir.path()))));
     let spaced_state = c.dir.path().join("state dir");
     std::fs::create_dir(&spaced_state).unwrap();
     let init_spaced = Command::new(env!("CARGO_BIN_EXE_vlv"))
@@ -1051,8 +1068,8 @@ fn brief_honors_vlv_launcher_and_root_fail_and_cancelled_ask_diagnostics() {
     let spaced_id = spawn_spaced_json["data"]["node_id"].as_str().unwrap();
     let spaced_brief = spawn_spaced_json["data"]["brief"].as_str().unwrap();
     assert!(spaced_brief.contains(&format!(
-        "'/tmp/my skill/bin/vlv' show {spaced_id} --state '{}'",
-        spaced_state.canonicalize().unwrap().display()
+        "'/tmp/my skill/bin/vlv' show {spaced_id} --state {}",
+        expected_state_arg(&spaced_state)
     )));
 
     // CR1-02: failing root gives actionable report/cancel guidance.
@@ -1597,10 +1614,10 @@ fn empty_vlv_state_env_allows_explicit_state_and_recovery_hints_pin_state() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let canonical_a = a.dir.path().canonicalize().unwrap();
     let msg = v["error"]["message"].as_str().unwrap();
+    let state = expected_state_arg(a.dir.path());
     assert!(
-        msg.contains(&format!("vlv show n1 --state {}", canonical_a.display())),
+        msg.contains(&format!("vlv show n1 --state {state}")),
         "{msg}"
     );
 }
