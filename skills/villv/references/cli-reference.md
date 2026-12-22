@@ -1,6 +1,6 @@
 # Vill-V CLI & Protocol Reference
 
-Reference for `vlv` (`vlv_schema: "vlv/v0.1.0-beta.1"`): version compatibility, legacy continuation, launcher lookup, SQLite storage, flags, 16 command output shapes, `NoteIndex` & `latest_external_note_id` rules, note permissions, write-fence axioms, scheduling predicates, warnings, errors, and exit codes. Routine workflows: [../SKILL.md](../SKILL.md); topology & Flows A–D: [../adapters.md](../adapters.md).
+Reference for `vlv` (`vlv_schema: "vlv/v0.1.0-beta.1"`): version compatibility, legacy continuation, launcher lookup, SQLite storage, flags, 16 command output shapes, `NoteIndex` & `latest_external_note_id` rules, note permissions, write-fence axioms, scheduling predicates, warnings, errors, and exit codes. Family entry: [../SKILL.md](../SKILL.md); shared execution protocol: [execution.md](execution.md); topology & Flows A–D: [../adapters.md](../adapters.md).
 
 ## 1. Version, Launcher & Environment Variables
 

@@ -2,11 +2,11 @@
 
 Vill-V helps agents split work, track dependencies, and resume interrupted tasks. The `villv` skill guides the host, and the `vlv` CLI stores task state.
 
-Source repository: `https://github.com/Junxiao-Zhao/Vill-V` (Rust crate at repo root, standalone skill at `skills/villv/`).
+Source repository: `https://github.com/Junxiao-Zhao/Vill-V` (Rust crate at repo root, skill family at `skills/`).
 
 ## Installation
 
-Current paired release: **`0.1.0-beta.4`** (`vlv` binary + `skills/villv/`).
+Current paired release: **`0.1.0-beta.4`** (`vlv` binary + `skills/` family).
 
 > **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. `0.1.0-beta.2` and `0.1.0-beta.3` runs (schema v3) continue in place under the `0.1.0-beta.4` pair; `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
 
@@ -27,11 +27,13 @@ export VLV="$PWD/skills/villv/bin/vlv"
 
 Confirm `--version` prints `0.1.0-beta.4`, `show --help` lists `--brief`, and `trace --help` lists `--run` and `--html`. After exporting `VLV_BIN` and `VLV` above, you can switch to any directory and run Quick Start verbatim.
 
-To install the skill standalone, copy or symlink the entire `skills/villv/` directory into your agent's skills directory; build or install the matching `vlv` binary separately and place it on `PATH` or point `VLV_BIN` to it. (For lookup order, environment variables, SQLite details, and schema rules, see [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables).)
+To install the skill family, copy or symlink `skills/villv/` and the 6 sibling skill directories (`parallel-work`, `pipeline`, `review-loop`, `best-of-n`, `hypothesis-testing`, `research-loop`) side-by-side into your agent's skills root so all relative `../villv/...` and `../<member>/SKILL.md` links resolve cleanly. The 6 standalone pattern skills depend on the sibling `villv/` directory (launcher `bin/vlv`, `references/execution.md`, `adapters.md`, and `references/cli-reference.md`). Build or install the matching `vlv` binary separately and place it on `PATH` or point `VLV_BIN` to it. (For lookup order, environment variables, SQLite details, and schema rules, see [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables).)
+
+> **Optional host startup guidance:** If you want deterministic per-session entry checks (keeping simple tasks inline, deferring to matching domain skills, or selecting a Vill-V family skill), add a lightweight note to your own host startup instructions. Vill-V does not modify host configs or hooks and does not guarantee every host auto-loads skills from descriptions alone.
 
 ## Quick Start
 
-**Prerequisites**: `bash`, `jq`, and `VLV_BIN`/`VLV` exported in [Installation](#installation). This single-shell POSIX example runs a flat direct-claim loop in an isolated temp directory using real command receipts; on multi-agent hosts, forward `$BRIEF` verbatim instead of claiming inline (for re-dispatch or script-held claims, see [SKILL.md](skills/villv/SKILL.md#dispatch-brief-forwarding) and [adapters.md](skills/villv/adapters.md#2-statehost-boundary--continuation-modes)).
+**Prerequisites**: `bash`, `jq`, and `VLV_BIN`/`VLV` exported in [Installation](#installation). This single-shell POSIX example runs a flat direct-claim loop in an isolated temp directory using real command receipts; on multi-agent hosts, forward `$BRIEF` verbatim instead of claiming inline (for re-dispatch or script-held claims, see [execution.md](skills/villv/references/execution.md#dispatch-brief-forwarding) and [adapters.md](skills/villv/adapters.md#2-statehost-boundary--continuation-modes)).
 
 ```bash
 set -euo pipefail
@@ -77,18 +79,19 @@ CONTRACT_VERSION="$(jq -er '.data.contract_version' <<<"$RESUME")"
 "$VLV" --state "$STATE" tree --run "$RUN_ID" --all | jq '{runs: .data.runs, status_counts: .data.status_counts}'
 ```
 
-## Pattern Library
+## Skill Family
 
-Check first whether zero selections can satisfy delivery: use [research-loop](skills/villv/patterns/research-loop.md) when a negative result is valid and evidence steers the next step or stop.
+Check first whether zero selections can satisfy delivery: use [research-loop](skills/research-loop/SKILL.md) when a negative result is valid and evidence steers the next step or stop.
 
-| Pattern | Choose When |
+| Skill | Choose When |
 | :--- | :--- |
-| [fan-out.md](skills/villv/patterns/fan-out.md) | Independent slices running in parallel and converging at a parent |
-| [pipeline.md](skills/villv/patterns/pipeline.md) | Ordered stages linked by `--after` dependencies |
-| [review-loop.md](skills/villv/patterns/review-loop.md) | Iterative review rounds with a fresh reviewer and decision ledger |
-| [best-of-n.md](skills/villv/patterns/best-of-n.md) | Independent candidates scored by a judge to pick a winner |
-| [explore.md](skills/villv/patterns/explore.md) | Parallel hypotheses sharing findings to steer peers or prune dead ends |
-| [research-loop.md](skills/villv/patterns/research-loop.md) | Evidence decides whether to investigate further or stop (zero selections allowed) |
+| [villv](skills/villv/SKILL.md) | Sole family entry point and `vlv spawn` worker brief target; routes fresh starts and hosts shared execution protocol & launcher |
+| [parallel-work](skills/parallel-work/SKILL.md) | Disjoint slices running in parallel and synthesized into one output by a single owner |
+| [pipeline](skills/pipeline/SKILL.md) | Ordered stages linked by real input, dependency, or acceptance gates (`--after`) |
+| [review-loop](skills/review-loop/SKILL.md) | One object undergoing independent review, revision, and bounded re-verification with a decision ledger |
+| [best-of-n](skills/best-of-n/SKILL.md) | Independent candidates scored against one rubric to pick a winner |
+| [hypothesis-testing](skills/hypothesis-testing/SKILL.md) | Competing hypotheses sharing findings and dynamic dead-end pruning when delivery requires validated solution(s) |
+| [research-loop](skills/research-loop/SKILL.md) | Evidence steers the next round or stopping point (zero selections allowed) |
 
 ## Harness Support
 
@@ -120,6 +123,7 @@ The standalone `tools/vlv-trace-html.py` script has been retired; see [Migrating
 
 ## Documentation
 
-- [skills/villv/SKILL.md](skills/villv/SKILL.md) — Default worker and parent orchestration rules.
+- [skills/villv/SKILL.md](skills/villv/SKILL.md) — Sole family entry point, entry routing, and skill selection index.
+- [skills/villv/references/execution.md](skills/villv/references/execution.md) — Shared `vlv` execution protocol: launcher, entry/claim/recovery, worker loop, and parent scheduling loop.
 - [skills/villv/adapters.md](skills/villv/adapters.md) — Harness mappings, topology contract, and Flows A–D.
 - [skills/villv/references/cli-reference.md](skills/villv/references/cli-reference.md) — [Versions & launcher (§1)](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables), [commands & output shapes (§2)](skills/villv/references/cli-reference.md#2-all-15-commands--flags), [budgets & predicates (§4)](skills/villv/references/cli-reference.md#4-budgets--scheduling-predicates), and [envelopes, warnings & errors (§5)](skills/villv/references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
