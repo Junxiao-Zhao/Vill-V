@@ -1,8 +1,70 @@
 # Vill-V
 
-Vill-V helps agents split work, track dependencies, and resume interrupted tasks. The `villv` skill guides the host, and the `vlv` CLI stores task state.
+Vill-V is a family of skills for coordinating AI agents across threads and sessions. Describe the outcome you want and how to judge it. Your agent can divide the work, decide which steps can run together, and verify the results.
 
-Source repository: `https://github.com/Junxiao-Zhao/Vill-V` (Rust crate at repo root, skill family at `skills/`).
+Your host runs the agents. The `vlv` CLI records assignments, dependencies, decisions, and reports in a local SQLite database. After an interruption or context reset, an agent can check what finished, what needs your input, and where to continue.
+
+[Installation](#installation) · [Skill family](#skill-family) · [CLI quick start](#cli-quick-start) · [Trace viewer](#trace-viewer)
+
+## Quick Start
+
+After [installation](#installation), give your agent a task in plain language. If your host needs an explicit skill name, ask it to use `villv`. For a simple task, the agent can answer directly without starting a run.
+
+### Audit eight modules and deliver one report
+
+> Audit these eight modules independently. Group duplicate findings by root cause.
+> Have a fresh reviewer challenge the evidence before you send me the final report.
+
+With `parallel-work`, one lead assigns non-overlapping groups of modules, checks coverage, and merges duplicate findings. The lead can then use `review-loop` in the same run to check the report, resolve objections, and verify revisions.
+
+### Investigate an idea that might fail
+
+> Can we cut CI time by 20% with dependency caching? Try at most three experiments
+> against the same baseline. If nothing works, tell me what you ruled out.
+
+With `research-loop`, each result informs the next experiment. The agent can stop early if another test would not change the decision. A report showing why no option met the target is a valid outcome.
+
+### Turn repeated work into a skill
+
+> Use `$reflexivity` to review the three [traces](#trace-viewer) I've attached from our last CI investigations.
+> Which checks actually needed to wait? Draft a skill for the next investigation.
+
+Suppose data preparation started after the build in all three runs. Did it have to? If the task records show that preparation used only a fixed dataset, the next team can prepare data while the build runs. Only the benchmark needs both outputs.
+
+`reflexivity` runs on explicit request and uses only the material you select. It can draft a new skill, suggest a small change to an existing one, or explain why the evidence warrants no change. You decide what to adopt.
+
+## Skill Family
+
+[villv](skills/villv/SKILL.md) helps an agent choose or combine the six collaboration skills. You can also invoke a skill directly. If a domain skill already covers the task, it takes priority and can reuse these skills.
+
+```mermaid
+flowchart TB
+    entry["villv"] -->|Coordinate work| work["parallel-work<br/>pipeline"]
+    entry -->|Evaluate results| assess["review-loop<br/>best-of-n"]
+    entry -->|Investigate| explore["hypothesis-testing<br/>research-loop"]
+    work --> state[("vlv · Shared run state")]
+    assess --> state
+    explore --> state
+    state -.->|Selected traces, on request| retro["reflexivity"]
+    retro -.->|If the evidence supports a change| draft["New or revised domain skill"]
+```
+
+| Skill | Use it when |
+| :--- | :--- |
+| [villv](skills/villv/SKILL.md) | You need help choosing a workflow, or a dispatched worker needs to claim its assignment. |
+| [parallel-work](skills/parallel-work/SKILL.md) | Independent tasks contribute to one deliverable that a single owner integrates. |
+| [pipeline](skills/pipeline/SKILL.md) | A step needs a specific input or approval from an earlier step. |
+| [review-loop](skills/review-loop/SKILL.md) | One draft or change needs independent review and a limited number of revisions. |
+| [best-of-n](skills/best-of-n/SKILL.md) | You need one winner from independent candidates judged by the same criteria. |
+| [hypothesis-testing](skills/hypothesis-testing/SKILL.md) | You need a verified solution and investigators can share clues to rule out competing explanations. |
+| [research-loop](skills/research-loop/SKILL.md) | Evidence guides the next round and a negative result is a valid outcome. |
+| [reflexivity](skills/reflexivity/SKILL.md) | You explicitly ask to extract or revise a workflow from selected runs. |
+
+### How the team works
+
+- **Delegate one level at a time.** Each lead assigns work only to direct reports, specifying the goal, inputs, boundaries, and acceptance criteria. A lead who takes on a subtask decides how to divide it further.
+- **Keep one shared run.** Agents combine skills in the same state directory. A worker claims its assigned task, and the parent checks the report against the agreed criteria. The [execution protocol](skills/villv/references/execution.md) explains how to recover that context.
+- **Test a rule before reusing it.** Let the team choose a structure for the first task. Across similar runs, look for evidence that a particular role or handoff changed the outcome. Check the proposed rule against counterexamples and try it on a case held out of the review. One-time permissions stay with the original run.
 
 ## Installation
 
@@ -10,9 +72,9 @@ Current paired release: **`0.1.0-beta.4`** (`vlv` binary + `skills/` family).
 
 > **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. `0.1.0-beta.2` and `0.1.0-beta.3` runs (schema v3) continue in place under the `0.1.0-beta.4` pair; `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
 
-**Dependencies**: Git, Rust/Cargo, and POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). Optional: `bash` and `jq` (Quick Start); Python 3 stdlib (only for `skills/reflexivity/scripts/compare.py`).
+Building from source requires Git and Rust/Cargo. The launcher uses POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). The [CLI quick start](#cli-quick-start) uses Bash and `jq`. Only the optional [trace comparison script](skills/reflexivity/scripts/compare.py) needs Python 3 and its standard library.
 
-Build from source and verify the pairing:
+Build the CLI from the [source repository](https://github.com/Junxiao-Zhao/Vill-V) and check that the launcher finds it.
 
 ```bash
 git clone https://github.com/Junxiao-Zhao/Vill-V.git
@@ -25,15 +87,20 @@ export VLV="$PWD/skills/villv/bin/vlv"
 "$VLV" trace --help
 ```
 
-Confirm `--version` prints `0.1.0-beta.4`, `show --help` lists `--brief`, and `trace --help` lists `--run` and `--html`. After exporting `VLV_BIN` and `VLV` above, you can switch to any directory and run Quick Start verbatim.
+Confirm `--version` prints `0.1.0-beta.4`, `show --help` lists `--brief`, and `trace --help` lists `--run` and `--html`. After exporting `VLV_BIN` and `VLV` above, you can run the [CLI quick start](#cli-quick-start) from any directory in the same shell.
 
-To install the skill family, copy or symlink `skills/villv/` and the 7 sibling skill directories (`parallel-work`, `pipeline`, `review-loop`, `best-of-n`, `hypothesis-testing`, `research-loop`, and explicit-request-only `reflexivity` with `allow_implicit_invocation: false`) side-by-side into your agent's skills root so all relative `../villv/...` and `../<member>/SKILL.md` links resolve cleanly. The 6 standalone pattern skills depend on the sibling `villv/` directory (launcher `bin/vlv`, `references/execution.md`, `adapters.md`, and `references/cli-reference.md`); `reflexivity` uses `bin/vlv`, `references/execution.md`, and `references/cli-reference.md`. Build or install the matching `vlv` binary separately and place it on `PATH` or point `VLV_BIN` to it. (For lookup order, environment variables, SQLite details, and schema rules, see [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables).)
+To make the family available to your agent, complete both steps.
 
-> **Optional host startup guidance:** If you want deterministic per-session entry checks (keeping simple tasks inline, deferring to matching domain skills, or selecting a Vill-V family skill), add a lightweight note to your own host startup instructions. Vill-V does not modify host configs or hooks and does not guarantee every host auto-loads skills from descriptions alone.
+1. Copy or symlink the eight directories inside [`skills/`](skills/) side by side into your host's skills directory. The other seven skills use the launcher and shared protocol in `villv/`. Keep the directory names intact so relative links resolve.
+2. Make the matching `vlv` binary available on the host's `PATH` or set `VLV_BIN` in the host's environment. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for lookup order and compatibility.
 
-## Quick Start
+Skill discovery varies by host. To check for a suitable workflow at the start of every session, you can add that instruction to your host's startup guidance. Vill-V leaves host settings and hooks untouched. `reflexivity` requires an explicit request (`allow_implicit_invocation: false`).
 
-**Prerequisites**: `bash`, `jq`, and `VLV_BIN`/`VLV` exported in [Installation](#installation). This single-shell POSIX example runs a flat direct-claim loop in an isolated temp directory using real command receipts; on multi-agent hosts, forward `$BRIEF` verbatim instead of claiming inline (for re-dispatch or script-held claims, see [execution.md](skills/villv/references/execution.md#dispatch-brief-forwarding) and [adapters.md](skills/villv/adapters.md#2-statehost-boundary--continuation-modes)).
+## CLI Quick Start
+
+To see what agents do behind the scenes, run this example in Bash with `jq` and the variables exported during [installation](#installation). One shell plays both parent and worker in a temporary state directory.
+
+When a separate worker will claim the task, forward `$BRIEF` verbatim after step 3. Let that worker perform steps 4 and 5, then continue at step 6 when it reports back. See [dispatch brief forwarding](skills/villv/references/execution.md#dispatch-brief-forwarding) and [continuation modes](skills/villv/adapters.md#2-statehost-boundary--continuation-modes) for re-dispatch and script-held claims.
 
 ```bash
 set -euo pipefail
@@ -79,21 +146,6 @@ CONTRACT_VERSION="$(jq -er '.data.contract_version' <<<"$RESUME")"
 "$VLV" --state "$STATE" tree --run "$RUN_ID" --all | jq '{runs: .data.runs, status_counts: .data.status_counts}'
 ```
 
-## Skill Family
-
-Check first whether zero selections can satisfy delivery: use [research-loop](skills/research-loop/SKILL.md) when a negative result is valid and evidence steers the next step or stop.
-
-| Skill | Choose When |
-| :--- | :--- |
-| [villv](skills/villv/SKILL.md) | Sole family entry point and `vlv spawn` worker brief target; routes fresh starts and hosts shared execution protocol & launcher |
-| [parallel-work](skills/parallel-work/SKILL.md) | Disjoint slices running in parallel and synthesized into one output by a single owner |
-| [pipeline](skills/pipeline/SKILL.md) | Ordered stages linked by real input, dependency, or acceptance gates (`--after`) |
-| [review-loop](skills/review-loop/SKILL.md) | One object undergoing independent review, revision, and bounded re-verification with a decision ledger |
-| [best-of-n](skills/best-of-n/SKILL.md) | Independent candidates scored against one rubric to pick a winner |
-| [hypothesis-testing](skills/hypothesis-testing/SKILL.md) | Competing hypotheses sharing findings and dynamic dead-end pruning when delivery requires validated solution(s) |
-| [research-loop](skills/research-loop/SKILL.md) | Evidence steers the next round or stopping point (zero selections allowed) |
-| [reflexivity](skills/reflexivity/SKILL.md) | Explicit request only: review user-selected Vill-V run records, falsify assumptions, and distill or revise domain skills |
-
 ## Harness Support
 
 Supports **T3 Code**, **Claude Code**, **Codex CLI**, and **Antigravity**.
@@ -118,7 +170,9 @@ Export a read-only JSON trace snapshot or a self-contained offline HTML report:
 "$VLV" --state "$STATE" trace --run "$RUN_ID" --html "$STATE/trace.html"
 ```
 
-`--html` writes a new self-contained offline HTML file (no Python or network required), emits a JSON export receipt on stdout, and never overwrites existing files. Both JSON and HTML exports include full task text, notes, asks, and local paths — handle exported files with the same permissions as the raw state DB.
+For a `$reflexivity` review, save the first command's JSON output and select the snapshots you want to compare. The `--html` command writes a new offline report and prints an export receipt. It requires no Python or network access and never overwrites an existing file.
+
+Both JSON and HTML exports include full task text, notes, asks, and local paths. Protect them with the same permissions as the original state database.
 
 The standalone `tools/vlv-trace-html.py` script has been retired; see [Migrating from tools/vlv-trace-html.py](skills/villv/references/cli-reference.md#migrating-from-toolsvlv-trace-htmlpy) for before/after commands and flag changes.
 
