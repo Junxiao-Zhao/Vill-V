@@ -41,7 +41,7 @@ Pick one route (one owner per `--as <id>`, `--attempt`, `--contract-version`):
   - Non-`root` `done`: needs `--attempt` + `--contract-version`; blocked by subtree open asks or `pending | active | failed` descendants. On `CONFLICT` `expected_contract_version` after `amend`, run `show <self>`, align work, and re-report with the new `contract_version`.
   - Non-`root` `failed`: needs `--attempt` (`--contract-version` ignored); allowed with `own_open_asks > 0` (auto-cancels them); blocked by `pending | active` descendants.
   - `root`: `--attempt` optional; omit `--contract-version` on `done`.
-- **`ask`**: `vlv ask <self> [--attempt <n>] --question "<q>" [--option "<o>"]... [--context-ref "<r>"]... --as <self>`. Keeps `active` (follow-up asks allowed); end turn cleanly. **Never `report failed` while awaiting human input.**
+- **`ask`**: `vlv ask <self> [--attempt <n>] --question "<q>" [--option "<o>"]... [--context-ref "<r>"]... --as <self>`. Stay `active` (follow-up asks allowed). Non-`root` nodes end their turn. The `root` follows [Human Escalation](#human-escalation--mutation-triggers). **Never `report failed` while awaiting human input.**
 - **`note add` / `note list`**:
   `vlv note add <node> [--attempt <n>] --content "<t>" [--scope run|subtree] [--topic "<tag>"] [--supersedes <old_id>] --as <actor>`
   `vlv note list [--run <run_id>] [--node <node_id>] [--scope run|subtree] [--topic "<tag>"] [--include-superseded] [--limit <n>]`
@@ -83,5 +83,6 @@ Whole-node gates (`can_report_done: true`, `report done`/`failed`) apply only wh
 
 ### Human Escalation & Mutation Triggers
 
-- **`root`-only escalation**: Check `vlv tree --run <run_id>`. If only `open_asks` block, present them to the human, invite a reply in `root`, and **end turn cleanly**. Answer in `root` only: `vlv answer <ask_id> [--attempt <n>] --text "<t>" [--option "<o>"] [--artifact "<r>"]... [--rationale "<r>"] --as <root_id>` (`root` never calls `resume` on itself).
+- **Only `root` presents open asks.** Read the original questions and options from `data.open_asks[]` in `vlv tree --run <run_id>`. Preserve them when asking the user. Prefer the harness's native question tool only when running in its main thread. If the tool is unavailable or `root` runs in a child thread, use plain text. If only open asks block progress, **end the turn cleanly** while awaiting a reply.
+- **Only `root` records the user's actual reply.** Run `vlv answer <ask_id> [--attempt <n>] --text "<t>" [--option "<o>"] [--artifact "<r>"]... [--rationale "<r>"] --as <root_id>` for the matching ask. Include `--option` only when the user selected one. The `root` never calls `resume` on itself.
 - **Mutations**: `amend` (contract `contract_version += 1` or `--drop-after`/`--add-after`: [`cli-reference.md` §2](cli-reference.md#2-all-15-commands--flags)); `fail --target-attempt <n>` + `retry` (leaf crash; containers with `pending | active` descendants use replacement `resume`: [`adapters.md` Flow C](../adapters.md#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover)); `cancel` (stop live units first, prune subtree, repair `affected_dependents`: [`adapters.md` Flow D](../adapters.md#flow-d-safe-early-pruning)).
