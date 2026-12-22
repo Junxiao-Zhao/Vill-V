@@ -495,7 +495,7 @@
         svg.onmousemove = (e) => {
           const rect = svg.getBoundingClientRect();
           const u = Math.max(0, Math.min(1, (((e.clientX - rect.left) / rect.width) * width - left) / w));
-          const time = p.fromNorm(u);
+          const time = Math.round(p.fromNorm(u));
           const active = new Map();
           for (const { branch, interval } of intervals) {
             if (interval.start_offset_ms <= time && time < interval.end_offset_ms)
