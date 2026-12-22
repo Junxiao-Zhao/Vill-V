@@ -220,16 +220,14 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         [&args.run],
         db::ask_from_row,
     )?;
-    let (notes, successors): (Vec<NoteRecord>, Vec<Option<String>>) = db::query(
+    let notes: Vec<(NoteRecord, Option<String>)> = db::query(
         &tx,
-        "SELECT n.*, EXISTS(SELECT 1 FROM notes s WHERE s.supersedes_note_id=n.id) AS superseded, \
-         (SELECT s.id FROM notes s WHERE s.supersedes_note_id=n.id) AS superseded_by_note_id \
-         FROM notes n WHERE n.run_id=?1 ORDER BY n.rowid",
+        "SELECT n.*, s.id IS NOT NULL AS superseded, s.id AS superseded_by_note_id \
+         FROM notes n LEFT JOIN notes s ON s.supersedes_note_id=n.id AND s.run_id=n.run_id \
+         WHERE n.run_id=?1 ORDER BY n.rowid",
         [&args.run],
         |r| Ok((db::note_from_row(r)?, r.get("superseded_by_note_id")?)),
-    )?
-    .into_iter()
-    .unzip();
+    )?;
     let mut events: Vec<Event> = db::query(
         &tx,
         "SELECT * FROM events WHERE run_id=?1 ORDER BY seq",
@@ -271,7 +269,7 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         .map(|(n, _)| &n.updated_at)
         .chain(asks.iter().map(|a| &a.created_at))
         .chain(asks.iter().filter_map(|a| a.answered_at.as_ref()))
-        .chain(notes.iter().map(|n| &n.created_at))
+        .chain(notes.iter().map(|(n, _)| &n.created_at))
     {
         let ms = millis(t)?;
         if ms > cutoff {
@@ -333,6 +331,9 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         }
     }
     for (n, d) in &deps {
+        if !index.contains_key(d) {
+            return Err(bad("dependency target missing from run"));
+        }
         items[*index.get(n).unwrap()].deps.push(d.clone());
     }
     let mut cancelled_asks: HashMap<String, String> = HashMap::new();
@@ -481,7 +482,7 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         }
     }
     let mut trace_notes = vec![];
-    for (note, successor) in notes.iter().zip(&successors) {
+    for (note, successor) in &notes {
         let (rel, hops) = relation(&items, &index, &note.node_id, &note.author_node_id)?;
         let mut v = serde_json::to_value(note).unwrap();
         v["superseded_by_note_id"] = json!(successor);
@@ -599,8 +600,8 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         "longest_branch": longest,
         "asks": ask_summary,
         "notes": {
-            "total": notes.len(), "active": notes.iter().filter(|n| !n.superseded).count(),
-            "superseded": notes.iter().filter(|n| n.superseded).count(),
+            "total": notes.len(), "active": notes.iter().filter(|(n, _)| !n.superseded).count(),
+            "superseded": notes.iter().filter(|(n, _)| n.superseded).count(),
             "ancestor_mounted": trace_notes.iter().filter(|n| n["author_relation"] == "ancestor").count(),
         },
         "amendments": {

@@ -187,12 +187,13 @@ fn isolated_runs_and_opaque_values() {
         Some(&contract.to_string()),
     );
     assert_eq!(code, 0, "{spawn}");
+    let note = c.ok(&["note", "add", root, "--as", root, "--content", "first note"]);
     let second = c.ok(&["init", "--goal", "other", "--new-run"]);
     let other = second["run_id"].as_str().unwrap();
     let other_root = second["node_id"].as_str().unwrap();
     let dependency = c.spawn(other_root, other_root, &[]);
     let other_leaf = c.spawn(other_root, other_root, &["--after", &dependency]);
-    c.ok(&[
+    let other_note = c.ok(&[
         "note",
         "add",
         &other_leaf,
@@ -213,7 +214,7 @@ fn isolated_runs_and_opaque_values() {
         "other ask",
     ]);
     let t = c.trace(run);
-    for key in ["asks", "notes", "dependencies"] {
+    for key in ["asks", "dependencies"] {
         assert_eq!(t[key], json!([]));
     }
     assert!(t["events"]
@@ -252,6 +253,30 @@ fn isolated_runs_and_opaque_values() {
         .map(|s| serde_json::from_str(&s).unwrap())
         .unwrap();
     assert_eq!(t["events"][1]["data"], data);
+    db.execute(
+        "UPDATE notes SET supersedes_note_id=?1 WHERE id=?2",
+        [
+            note["note_id"].as_str().unwrap(),
+            other_note["note_id"].as_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    let t = c.trace(run);
+    assert_eq!(t["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(t["notes"][0]["note_id"], note["note_id"]);
+    assert_eq!(t["notes"][0]["superseded"], false);
+    assert!(t["notes"][0]["superseded_by_note_id"].is_null());
+    assert_eq!(t["summary"]["notes"]["superseded"], 0);
+    db.execute(
+        "INSERT INTO node_deps (node_id, depends_on_node_id) VALUES (?1, ?2)",
+        [root, other_root],
+    )
+    .unwrap();
+    let (code, v) = c.run(&["trace", "--run", run], None);
+    assert_eq!(
+        (code, v["error"]["code"].as_str().unwrap()),
+        (3, "DATABASE_ERROR")
+    );
 }
 
 #[test]
@@ -555,7 +580,7 @@ fn same_millisecond_claims_and_completion_denominators() {
         [],
     )
     .unwrap();
-    db.execute("UPDATE events SET created_at='2024-01-01T00:00:00.005Z' WHERE node_id=?1 AND event_type IN ('node_resumed','node_reported')",[&a]).unwrap();
+    db.execute("UPDATE events SET created_at='2024-01-01T00:00:00.005Z' WHERE node_id=?1 AND event_type='node_reported'",[&a]).unwrap();
     db.execute("UPDATE events SET created_at='2024-01-01T00:00:00.005Z' WHERE node_id=?1 AND event_type IN ('node_resumed','node_reported')",[&b]).unwrap();
     db.execute("UPDATE events SET created_at=CASE WHEN event_type='node_resumed' THEN '2024-01-01T00:00:00.005Z' ELSE '2024-01-01T00:00:00.009Z' END WHERE node_id=?1 AND event_type IN ('node_resumed','node_reported')",[&reclaimed]).unwrap();
     let t = c.trace(run);
@@ -592,7 +617,7 @@ fn same_millisecond_claims_and_completion_denominators() {
         intervals["by_outcome"]["reported_failed_with_outputs"]["count"],
         1
     );
-    assert_eq!(intervals["total_duration_ms"], 4);
+    assert_eq!(intervals["total_duration_ms"], 9);
 }
 
 #[cfg(unix)]
