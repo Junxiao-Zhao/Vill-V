@@ -467,3 +467,10 @@ pub struct NoteListArgs {
     #[arg(long, default_value_t = 50)]
     pub limit: usize,
 }
+
+#[derive(Args)]
+pub struct TraceArgs {
+    /// Run ID (find available runs with tree --all)
+    #[arg(long)]
+    pub run: String,
+}

@@ -664,7 +664,7 @@ pub(crate) fn own_open_asks(conn: &Connection, id: &str) -> Result<Vec<String>, 
     )
 }
 
-fn note_from_row(row: &Row<'_>) -> rusqlite::Result<NoteRecord> {
+pub(crate) fn note_from_row(row: &Row<'_>) -> rusqlite::Result<NoteRecord> {
     Ok(NoteRecord {
         id: row.get("id")?,
         run_id: row.get("run_id")?,

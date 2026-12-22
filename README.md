@@ -100,10 +100,12 @@ See [adapters.md](skills/villv/adapters.md) for harness mappings, topology rules
 
 ## Trace Viewer
 
+Run `vlv --state "$STATE" trace --run "$RUN_ID"` to export a read-only JSON trace snapshot (includes full task text, notes, asks, and local paths — handle exported files with the same permissions as the raw state DB).
+
 From the repository root, run `python3 tools/vlv-trace-html.py "$STATE/villv.db" "$STATE/trace.html"` to export a self-contained HTML trace.
 
 ## Documentation
 
 - [skills/villv/SKILL.md](skills/villv/SKILL.md) — Default worker and parent orchestration rules.
 - [skills/villv/adapters.md](skills/villv/adapters.md) — Harness mappings, topology contract, and Flows A–D.
-- [skills/villv/references/cli-reference.md](skills/villv/references/cli-reference.md) — [Versions & launcher (§1)](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables), [commands & output shapes (§2)](skills/villv/references/cli-reference.md#2-all-14-commands--flags), [budgets & predicates (§4)](skills/villv/references/cli-reference.md#4-budgets--scheduling-predicates), and [envelopes, warnings & errors (§5)](skills/villv/references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
+- [skills/villv/references/cli-reference.md](skills/villv/references/cli-reference.md) — [Versions & launcher (§1)](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables), [commands & output shapes (§2)](skills/villv/references/cli-reference.md#2-all-15-commands--flags), [budgets & predicates (§4)](skills/villv/references/cli-reference.md#4-budgets--scheduling-predicates), and [envelopes, warnings & errors (§5)](skills/villv/references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).

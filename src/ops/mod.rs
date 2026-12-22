@@ -1,6 +1,7 @@
 pub mod collab;
 pub mod execution;
 pub mod lifecycle;
+pub mod trace;
 pub mod views;
 
 use std::{

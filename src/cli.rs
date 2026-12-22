@@ -14,9 +14,9 @@ use crate::{
     error::VlvError,
     model::{
         AmendArgs, AnswerArgs, AskArgs, CancelArgs, FailArgs, InitArgs, NextArgs, NoteAddArgs,
-        NoteListArgs, ReportArgs, ResumeArgs, RetryArgs, ShowArgs, SpawnArgs, TreeArgs,
+        NoteListArgs, ReportArgs, ResumeArgs, RetryArgs, ShowArgs, SpawnArgs, TraceArgs, TreeArgs,
     },
-    ops::{collab, execution, lifecycle, views},
+    ops::{collab, execution, lifecycle, trace, views},
     protocol::{render_error, render_success, resolve_state_dir, CommandOutput},
 };
 
@@ -63,6 +63,8 @@ enum Command {
     Show(ShowArgs),
     /// Inspect the task tree and open asks
     Tree(TreeArgs),
+    /// Inspect a run snapshot and its measurements
+    Trace(TraceArgs),
     /// Inspect the scheduling state of direct children
     Next(NextArgs),
     /// Submit a done or failed report
@@ -106,6 +108,7 @@ impl Command {
             Self::Resume(args) => ("resume", lifecycle::cmd_resume(state, actor, args)),
             Self::Show(args) => ("show", views::cmd_show(state, args)),
             Self::Tree(args) => ("tree", views::cmd_tree(state, args)),
+            Self::Trace(args) => ("trace", trace::cmd_trace(state, args)),
             Self::Next(args) => ("next", views::cmd_next(state, args)),
             Self::Report(args) => ("report", execution::cmd_report(state, actor, args)),
             Self::Fail(args) => ("fail", execution::cmd_fail(state, actor, args)),
@@ -225,6 +228,13 @@ fn clap_usage_error(args: &[OsString], error: &clap::Error) -> (String, VlvError
         .to_owned();
     if error.kind() == ErrorKind::MissingRequiredArgument {
         match command.as_str() {
+            "trace" if diagnostic.contains("--run <RUN>") => {
+                diagnostic = diagnostic.replacen(
+                    "--run <RUN>",
+                    "--run <RUN> (find runs with vlv tree --all)",
+                    1,
+                );
+            }
             "init" | "spawn" if diagnostic.contains("--goal <GOAL>") => {
                 diagnostic = diagnostic.replacen(
                     "--goal <GOAL>",

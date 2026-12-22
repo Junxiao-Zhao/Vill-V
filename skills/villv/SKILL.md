@@ -36,7 +36,7 @@ Routine leaf ops (`resume`, `report`, `ask`, `note add`, `note list` for require
 | :--- | :--- |
 | Routine leaf worker | **`SKILL.md` §§1–3 only (stop after §3)** |
 | `root` / parent (topology, host map, notify, handoff, crash, prune) | [`adapters.md`](adapters.md) |
-| Version/schema matrix, command shapes, `show --full`/`--brief`, note-hint edges, flags, axioms, errors | [`references/cli-reference.md`](references/cli-reference.md) |
+| Version/schema matrix, command shapes, `show --full`/`--brief`, `trace`, note-hint edges, flags, axioms, errors | [`references/cli-reference.md`](references/cli-reference.md) |
 | Partitions, DAGs, review | [`patterns/fan-out.md`](patterns/fan-out.md), [`patterns/pipeline.md`](patterns/pipeline.md), [`patterns/review-loop.md`](patterns/review-loop.md) |
 | Negative result accepted; evidence steers next step/stop | [`patterns/research-loop.md`](patterns/research-loop.md) |
 | Winner required | [`patterns/best-of-n.md`](patterns/best-of-n.md) (independent) or [`patterns/explore.md`](patterns/explore.md) (shared findings) |
@@ -49,7 +49,7 @@ Routine leaf ops (`resume`, `report`, `ask`, `note add`, `note list` for require
 - **Flat payloads & `NoteIndex`** (`--notes-limit 10` default):
   - `init`/`spawn`/`resume`/`show` return flat `data` (no `node` wrapper); `show --full` expands child reports, note bodies, `recent_events`, `subtree_asks_summary`.
   - Default `show`/`resume` omit note `content` **even when `omitted_notes == 0`**. Fetch required topics via `vlv note list --node <self> --topic "<tag>"` (raise `--limit` to `total_matching` if truncated).
-  - `latest_external_note_id` / `parent_latest_external_note_id`: newest non-superseded visible note not authored by this node (insertion order, or `null`); session-local hint only (no cursor, ACK, or wakeup; edges: [`cli-reference.md` §2](references/cli-reference.md#2-all-14-commands--flags)).
+  - `latest_external_note_id` / `parent_latest_external_note_id`: newest non-superseded visible note not authored by this node (insertion order, or `null`); session-local hint only (no cursor, ACK, or wakeup; edges: [`cli-reference.md` §2](references/cli-reference.md#2-all-15-commands--flags)).
 - **`report` & artifacts**:
   `vlv report <self> (--file <path|-> | --status <done|failed> --summary "<t>" [--output <s>]...) --as <self> [--attempt <n>] [--contract-version <v>]`
   - Write long reports once to a persistent path per attempt (e.g., `$STATE/artifacts/$RUN_ID/$NODE_ID/$ATTEMPT/<file>.md`; CLI does not manage dirs/retention) surviving worktree cleanup. Put known key upstream files/versions in `contract.inputs`, deliverables in `report.outputs` (referencing/loading a path ≠ usage/decision impact), and a concise `summary` (no duplicate body). When reproducibility matters, preserve reported originals and save revisions to new paths citing the prior version. Parents inspect artifacts against acceptance (`status: "done"` ≠ approval).
@@ -97,4 +97,4 @@ Whole-node gates (`can_report_done: true`, `report done`/`failed`) apply only wh
 ### Human Escalation & Mutation Triggers
 
 - **`root`-only escalation**: Check `vlv tree --run <run_id>`. If only `open_asks` block, present them to the human, invite a reply in `root`, and **end turn cleanly**. Answer in `root` only: `vlv answer <ask_id> [--attempt <n>] --text "<t>" [--option "<o>"] [--artifact "<r>"]... [--rationale "<r>"] --as <root_id>` (`root` never calls `resume` on itself).
-- **Mutations**: `amend` (contract `contract_version += 1` or `--drop-after`/`--add-after`: [`cli-reference.md` §2](references/cli-reference.md#2-all-14-commands--flags)); `fail --target-attempt <n>` + `retry` (leaf crash; containers with `pending | active` descendants use replacement `resume`: [`adapters.md` Flow C](adapters.md#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover)); `cancel` (stop live units first, prune subtree, repair `affected_dependents`: [`adapters.md` Flow D](adapters.md#flow-d-safe-early-pruning)).
+- **Mutations**: `amend` (contract `contract_version += 1` or `--drop-after`/`--add-after`: [`cli-reference.md` §2](references/cli-reference.md#2-all-15-commands--flags)); `fail --target-attempt <n>` + `retry` (leaf crash; containers with `pending | active` descendants use replacement `resume`: [`adapters.md` Flow C](adapters.md#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover)); `cancel` (stop live units first, prune subtree, repair `affected_dependents`: [`adapters.md` Flow D](adapters.md#flow-d-safe-early-pruning)).
