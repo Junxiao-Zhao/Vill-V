@@ -2,15 +2,15 @@
 
 Vill-V helps agents split work, track dependencies, and resume interrupted tasks. The `villv` skill guides the host, and the `vlv` CLI stores task state.
 
-Source repository: `https://github.com/Junxiao-Zhao/Vill-V` (Rust crate at repo root, standalone skill at `skills/villv/`, HTML trace exporter at `tools/vlv-trace-html.py`).
+Source repository: `https://github.com/Junxiao-Zhao/Vill-V` (Rust crate at repo root, standalone skill at `skills/villv/`).
 
 ## Installation
 
-Current paired release: **`0.1.0-beta.3`** (`vlv` binary + `skills/villv/`).
+Current paired release: **`0.1.0-beta.4`** (`vlv` binary + `skills/villv/`).
 
-> **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. `0.1.0-beta.2` runs continue in place under the new pairing; `0.1.0-beta.1` runs require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
+> **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. `0.1.0-beta.2` and `0.1.0-beta.3` runs (schema v3) continue in place under the `0.1.0-beta.4` pair; `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
 
-**Dependencies**: Git, Rust/Cargo, and POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). Optional: `bash` and `jq` (Quick Start), Python 3.10+ (trace viewer).
+**Dependencies**: Git, Rust/Cargo, and POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). Optional: `bash` and `jq` (Quick Start).
 
 Build from source and verify the pairing:
 
@@ -22,9 +22,10 @@ export VLV_BIN="$PWD/target/release/vlv"
 export VLV="$PWD/skills/villv/bin/vlv"
 "$VLV" --version
 "$VLV" show --help
+"$VLV" trace --help
 ```
 
-Confirm `--version` prints the matching release and `show --help` lists `--brief`. After exporting `VLV_BIN` and `VLV` above, you can switch to any directory and run Quick Start verbatim.
+Confirm `--version` prints `0.1.0-beta.4`, `show --help` lists `--brief`, and `trace --help` lists `--run` and `--html`. After exporting `VLV_BIN` and `VLV` above, you can switch to any directory and run Quick Start verbatim.
 
 To install the skill standalone, copy or symlink the entire `skills/villv/` directory into your agent's skills directory; build or install the matching `vlv` binary separately and place it on `PATH` or point `VLV_BIN` to it. (For lookup order, environment variables, SQLite details, and schema rules, see [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables).)
 
@@ -100,9 +101,22 @@ See [adapters.md](skills/villv/adapters.md) for harness mappings, topology rules
 
 ## Trace Viewer
 
-Run `"$VLV" --state "$STATE" trace --run "$RUN_ID"` to export a read-only JSON trace snapshot (includes full task text, notes, asks, and local paths — handle exported files with the same permissions as the raw state DB).
+Discover runs in a state directory (including completed ones) with:
 
-From the repository root, run `python3 tools/vlv-trace-html.py "$STATE/villv.db" "$STATE/trace.html"` to export a self-contained HTML trace.
+```bash
+"$VLV" --state "$STATE" tree --all
+```
+
+Export a read-only JSON trace snapshot or a self-contained offline HTML report:
+
+```bash
+"$VLV" --state "$STATE" trace --run "$RUN_ID"
+"$VLV" --state "$STATE" trace --run "$RUN_ID" --html "$STATE/trace.html"
+```
+
+`--html` writes a new self-contained offline HTML file (no Python or network required), emits a JSON export receipt on stdout, and never overwrites existing files. Both JSON and HTML exports include full task text, notes, asks, and local paths — handle exported files with the same permissions as the raw state DB.
+
+The standalone `tools/vlv-trace-html.py` script has been retired; see [Migrating from tools/vlv-trace-html.py](skills/villv/references/cli-reference.md#migrating-from-toolsvlv-trace-htmlpy) for before/after commands and flag changes.
 
 ## Documentation
 

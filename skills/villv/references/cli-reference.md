@@ -6,11 +6,12 @@ Reference for `vlv` (`vlv_schema: "vlv/v0.1.0-beta.1"`): version compatibility, 
 
 ### Version Compatibility Matrix
 
-| CLI Version | SQLite `user_version` | `vlv_schema` | `show --brief` | Launcher Accepts | Continuation & Compatibility |
-| :--- | :---: | :--- | :---: | :--- | :--- |
-| `0.1.0-beta.1` | `2` | `vlv/v0.1.0-beta.1` | No | Exact `0.1.0-beta.1` | Isolated from v3 (no migration); keep in original `--state <dir>` with paired Beta.1 launcher + binary. |
-| `0.1.0-beta.2` | `3` | `vlv/v0.1.0-beta.1` | Updated builds only | Exact `0.1.0-beta.2` | Same v3 schema as Beta.3; continues in place under Beta.3 pair. Rejects v2. |
-| `0.1.0-beta.3` | `3` | `vlv/v0.1.0-beta.1` | Yes | Exact `0.1.0-beta.3` | Continues Beta.2/Beta.3 v3 runs in place (and remains readable by Beta.2 pair). Rejects v2 / unknown schemas. |
+| CLI Version | SQLite `user_version` | `vlv_schema` | `show --brief` | `trace` | Launcher Accepts | Continuation & Compatibility |
+| :--- | :---: | :--- | :---: | :---: | :--- | :--- |
+| `0.1.0-beta.1` | `2` | `vlv/v0.1.0-beta.1` | No | No | Exact `0.1.0-beta.1` | Isolated from v3 (no migration); keep in original `--state <dir>` with paired Beta.1 launcher + binary. |
+| `0.1.0-beta.2` | `3` | `vlv/v0.1.0-beta.1` | Updated builds only | No | Exact `0.1.0-beta.2` | Same v3 schema as Beta.3 and Beta.4; continues in place under Beta.3/Beta.4 pair. Rejects v2. |
+| `0.1.0-beta.3` | `3` | `vlv/v0.1.0-beta.1` | Yes | No | Exact `0.1.0-beta.3` | Continues Beta.2/Beta.3 v3 runs in place, continues under Beta.4 pair, and remains readable by Beta.2 pair. Rejects v2 / unknown schemas. |
+| `0.1.0-beta.4` | `3` | `vlv/v0.1.0-beta.1` | Yes | Yes (JSON & `--html`) | Exact `0.1.0-beta.4` | Continues Beta.2/Beta.3/Beta.4 v3 runs in place and remains readable by Beta.2/Beta.3 pairs; adds read-only `trace` replacing retired `tools/vlv-trace-html.py`. Rejects v2 / unknown schemas. |
 
 ### Continuing Existing Runs
 
@@ -127,6 +128,39 @@ With `trace --run <run_id> --html <file>`, stdout emits the standard `vlv/v0.1.0
   "counts": { "nodes": 21, "events": 130, "notes": 10, "asks": 0, "dependencies": 0, "amendments": 0 }
 }
 ```
+
+### Migrating from tools/vlv-trace-html.py
+
+The standalone Python exporter `tools/vlv-trace-html.py` has been retired in `0.1.0-beta.4` and replaced by built-in `vlv trace`.
+
+Before (retired):
+
+```bash
+python3 tools/vlv-trace-html.py "$STATE/villv.db" "$STATE/trace.html" [--run "$RUN_ID"] [--utc | --tz-offset 8] [--gap-minutes 30]
+```
+
+After (POSIX):
+
+```bash
+"$VLV" --state "$STATE" tree --all
+"$VLV" --state "$STATE" trace --run "$RUN_ID"
+"$VLV" --state "$STATE" trace --run "$RUN_ID" --html "$STATE/trace.html"
+```
+
+After (Windows, `pwsh 7.3+`):
+
+```powershell
+& 'C:\path\to\skills\villv\bin\vlv.ps1' --state C:\path\to\state tree --all
+& 'C:\path\to\skills\villv\bin\vlv.ps1' --state C:\path\to\state trace --run $RunId
+& 'C:\path\to\skills\villv\bin\vlv.ps1' --state C:\path\to\state trace --run $RunId --html C:\path\to\state\trace.html
+```
+
+Key differences:
+- **`--state <dir>` instead of a `.db` path**: For a standalone `.db` snapshot, copy it read-only into a temporary directory as `villv.db` and pass that directory to `--state`.
+- **Explicit `--run <run_id>`**: Discover runs with `tree --all`; there is no implicit latest-run default.
+- **Non-overwrite HTML output & receipt**: `--html <file>` writes only to a new file (`CONFLICT`, exit `5`, if the target already exists) and emits a JSON export receipt on stdout.
+- **Interactive display controls**: Built-in HTML timezone (`Local` / `UTC` / custom offset) and display-only idle-gap folding replace `--utc`, `--tz-offset`, and `--gap-minutes`.
+- **No Python or checkout required**: Run `trace` directly through the paired `vlv` launcher and binary.
 
 ### `NoteIndex` vs. Bodies & `latest_external_note_id`
 
