@@ -50,6 +50,57 @@ impl Cli {
     fn trace(&self, run: &str) -> Value {
         self.ok(&["trace", "--run", run])
     }
+    fn export(&self, run: &str) -> (Value, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.html");
+        let (code, envelope) = self.run(
+            &["trace", "--run", run, "--html", path.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(envelope["vlv_schema"], "vlv/v0.1.0-beta.1");
+        assert_eq!(envelope["command"], "trace");
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(envelope["warnings"], json!([]));
+        let html = std::fs::read_to_string(&path).unwrap();
+        let receipt = &envelope["data"];
+        assert_eq!(receipt["format"], "html");
+        assert_eq!(
+            receipt["html_path"],
+            path.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(receipt["bytes_written"], html.len());
+        let embedded = html
+            .split_once("<script id=\"vlv-trace-data\" type=\"application/json\">")
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0;
+        assert!(!embedded.contains('<'));
+        let mut snapshot: Value = serde_json::from_str(embedded).unwrap();
+        for key in ["source", "observed_at", "run", "window"] {
+            assert_eq!(receipt[key], snapshot[key]);
+        }
+        for key in [
+            "nodes",
+            "events",
+            "notes",
+            "asks",
+            "dependencies",
+            "amendments",
+        ] {
+            assert_eq!(
+                receipt["counts"][key],
+                snapshot[key].as_array().unwrap().len()
+            );
+        }
+        let mut ordinary = self.trace(run);
+        snapshot.as_object_mut().unwrap().remove("observed_at");
+        ordinary.as_object_mut().unwrap().remove("observed_at");
+        assert_eq!(snapshot, ordinary);
+        (snapshot, html)
+    }
 }
 #[test]
 fn real_workflow_and_event_history() {
@@ -61,6 +112,7 @@ fn real_workflow_and_event_history() {
     c.ok(&["resume", &branch, "--as", &branch, "--attempt", "0"]);
     let leaf = c.spawn(&branch, &branch, &["--attempt", "1"]);
     let cancelled = c.spawn(root, root, &[]);
+    c.ok(&["note", "add", &leaf, "--as", root, "--content", "ancestor"]);
     c.ok(&["resume", &leaf, "--as", &leaf, "--attempt", "0"]);
     let ask = c.ok(&[
         "ask",
@@ -104,7 +156,7 @@ fn real_workflow_and_event_history() {
         "/missing",
     ]);
     c.ok(&["cancel", &cancelled, "--as", root]);
-    let t = c.trace(run);
+    let (t, _) = c.export(run);
     assert_eq!(t["tree"]["shape"], "mixed_depth");
     assert_eq!(t["summary"]["leaf_outcomes"]["done_after_reclaim"], 1);
     assert_eq!(t["summary"]["leaf_outcomes"]["cancelled_unclaimed"], 1);
@@ -118,6 +170,8 @@ fn real_workflow_and_event_history() {
     assert_eq!(n["intervals"][0]["outcome"], "reclaimed");
     assert_eq!(n["intervals"][1]["outcome"], "reported_done");
     assert_eq!(n["report_revisions"][0]["attempt"], 2);
+    assert_eq!(t["notes"][0]["author_relation"], "ancestor");
+    assert_eq!(t["notes"][0]["relation_hops"], 2);
     assert_eq!(t["asks"][0]["status"], "answered");
     assert_eq!(t["asks"][0]["options"], json!(["x"]));
     assert_eq!(t["asks"][0]["context_refs"], json!(["/missing"]));
@@ -415,7 +469,8 @@ fn notes_amendments_open_and_missing_cancel_history() {
         "--question",
         "waiting",
     ]);
-    let open = c.trace(run);
+    let (open, _) = c.export(run);
+    assert_eq!(open["tree"]["shape"], "flat");
     assert_eq!(open["summary"]["open_claim_interval_count"], 1);
     assert_eq!(
         open["branches"][0]["span_end_offset_ms"],
@@ -634,7 +689,7 @@ fn readonly_directory_snapshot_does_not_change_files() {
     let before = std::fs::read(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
     std::fs::set_permissions(c.0.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let t = c.trace(run);
+    let (t, _) = c.export(run);
     assert_eq!(t["tree"]["shape"], "single_root");
     assert_eq!(t["tree"]["total_leaves"], 1);
     assert_eq!(t["summary"]["leaf_outcomes"]["total_leaves"], 0);
@@ -729,7 +784,7 @@ fn dependency_amendments_and_opaque_reports_are_preserved() {
         "--add-after",
         &dependency,
     ]);
-    let t = c.trace(run);
+    let (t, _) = c.export(run);
     assert_eq!(
         t["dependencies"],
         json!([{"node_id":leaf,"depends_on_node_id":dependency}])
@@ -873,4 +928,126 @@ fn container_cancel_closes_child_and_open_snapshot_progresses_to_done() {
         "reported_done"
     );
     assert_eq!(find(&after, &child)["intervals"][0]["outcome"], "cancelled");
+}
+
+#[test]
+fn html_escapes_arbitrary_values_and_stays_offline() {
+    let c = Cli::new();
+    let text = "</script> </ScRiPt > </SCRIPT> <!-- --> <img src=x onerror=1> __VLV_TRACE_JSON__ & \" Unicode 雪 \u{2028}\u{2029}";
+    let init = c.ok(&["init", "--goal", text]);
+    let run = init["run_id"].as_str().unwrap();
+    let root = init["node_id"].as_str().unwrap();
+    let contract = json!({"goal":text,"inputs":[{"text":text,"number":9007199254740993_u64}]});
+    let (code, spawned) = c.run(
+        &["spawn", root, "--as", root, "--contract", "-"],
+        Some(&contract.to_string()),
+    );
+    assert_eq!(code, 0, "{spawned}");
+    let leaf = spawned["data"]["node_id"].as_str().unwrap();
+    c.ok(&["note", "add", leaf, "--as", root, "--content", text]);
+    c.ok(&["resume", leaf, "--as", leaf, "--attempt", "0"]);
+    let ask = c.ok(&[
+        "ask",
+        leaf,
+        "--as",
+        leaf,
+        "--attempt",
+        "1",
+        "--question",
+        text,
+    ]);
+    c.ok(&[
+        "answer",
+        ask["ask_id"].as_str().unwrap(),
+        "--as",
+        root,
+        "--text",
+        text,
+    ]);
+    c.ok(&[
+        "report",
+        leaf,
+        "--as",
+        leaf,
+        "--attempt",
+        "1",
+        "--contract-version",
+        "1",
+        "--status",
+        "done",
+        "--summary",
+        text,
+    ]);
+    let (snapshot, html) = c.export(run);
+    assert_eq!(snapshot["nodes"][0]["contract"]["goal"], text);
+    assert_eq!(
+        snapshot["nodes"][1]["contract"]["inputs"],
+        contract["inputs"]
+    );
+    assert_eq!(snapshot["notes"][0]["content"], text);
+    assert_eq!(snapshot["asks"][0]["question"], text);
+    assert_eq!(snapshot["nodes"][1]["last_report"]["summary"], text);
+    assert!(!html.contains("http://") && !html.contains("https://"));
+}
+
+#[test]
+fn html_rejects_existing_or_invalid_paths_without_overwriting() {
+    let c = Cli::new();
+    let init = c.init();
+    let run = init["run_id"].as_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing");
+    std::fs::write(&existing, b"original").unwrap();
+    let db = c.0.path().join("villv.db");
+    let db_before = std::fs::read(&db).unwrap();
+    for path in [&existing, dir.path(), db.as_path()] {
+        let (code, result) = c.run(
+            &["trace", "--run", run, "--html", path.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(
+            (code, result["error"]["code"].as_str().unwrap()),
+            (5, "CONFLICT")
+        );
+    }
+    assert_eq!(std::fs::read(existing).unwrap(), b"original");
+    assert_eq!(std::fs::read(db).unwrap(), db_before);
+    let (code, result) = c.run(&["trace", "--run", run, "--html", ""], None);
+    assert_eq!(
+        (code, result["error"]["code"].as_str().unwrap()),
+        (2, "USAGE_ERROR")
+    );
+    let missing = dir.path().join("missing/report.html");
+    let (code, result) = c.run(
+        &["trace", "--run", run, "--html", missing.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        (code, result["error"]["code"].as_str().unwrap()),
+        (3, "IO_ERROR")
+    );
+}
+
+#[test]
+fn html_database_errors_never_create_output() {
+    let c = Cli::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.html");
+    let target = path.to_str().unwrap();
+    let check = |run: &str, expected: (i32, &str)| {
+        let (code, result) = c.run(&["trace", "--run", run, "--html", target], None);
+        assert_eq!((code, result["error"]["code"].as_str().unwrap()), expected);
+        assert!(!path.exists());
+    };
+    check("missing", (4, "NOT_FOUND"));
+    let init = c.init();
+    let run = init["run_id"].as_str().unwrap();
+    check("missing", (4, "NOT_FOUND"));
+    let db = c.db();
+    db.pragma_update(None, "user_version", 2).unwrap();
+    check(run, (3, "UNSUPPORTED_SCHEMA_VERSION"));
+    db.pragma_update(None, "user_version", 3).unwrap();
+    db.execute("DELETE FROM events WHERE run_id=?1", [run])
+        .unwrap();
+    check(run, (3, "DATABASE_ERROR"));
 }

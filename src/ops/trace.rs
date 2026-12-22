@@ -9,6 +9,8 @@ use rusqlite::params;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    fs::OpenOptions,
+    io::{self, Write},
     path::Path,
 };
 
@@ -203,21 +205,106 @@ fn interval_summary(items: &[&Item]) -> Value {
     json!({"scope":"non_root_leaf_claim_intervals","total_intervals":count,"total_duration_ms":duration,"by_outcome":by})
 }
 
+const TRACE_HTML_TEMPLATE: &str = include_str!("trace.html");
+
+fn escape_html_json(snapshot: &Value) -> String {
+    let mut escaped = String::new();
+    for c in snapshot.to_string().chars() {
+        match c {
+            '<' => escaped.push_str("\\u003c"),
+            '>' => escaped.push_str("\\u003e"),
+            '&' => escaped.push_str("\\u0026"),
+            '\u{2028}' => escaped.push_str("\\u2028"),
+            '\u{2029}' => escaped.push_str("\\u2029"),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvError> {
+    let snapshot = build_trace_snapshot(state, &args.run)?;
+    let Some(html_path) = args.html else {
+        return Ok(output("trace", snapshot));
+    };
+    let (prefix, suffix) = TRACE_HTML_TEMPLATE
+        .split_once("__VLV_TRACE_JSON__")
+        .unwrap();
+    let html = format!("{prefix}{}{suffix}", escape_html_json(&snapshot));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&html_path)
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                VlvError::conflict(
+                    format!(
+                        "output HTML file already exists: {}; choose a new path",
+                        html_path.display()
+                    ),
+                    json!({"path": html_path.to_string_lossy()}),
+                )
+            } else {
+                VlvError::rule_rejected(
+                    "IO_ERROR",
+                    format!(
+                        "failed to create HTML output {}: {err}",
+                        html_path.display()
+                    ),
+                    json!({"path": html_path.to_string_lossy(), "io_error": err.to_string()}),
+                )
+            }
+        })?;
+    file.write_all(html.as_bytes())
+        .and_then(|_| file.flush())
+        .map_err(|err| {
+            VlvError::rule_rejected(
+                "IO_ERROR",
+                format!(
+                    "failed to write HTML output {}; newly created file may be incomplete: {err}",
+                    html_path.display()
+                ),
+                json!({"path": html_path.to_string_lossy(), "io_error": err.to_string()}),
+            )
+        })?;
+    let resolved = match std::fs::canonicalize(&html_path) {
+        Ok(path) => path,
+        Err(_) if html_path.is_absolute() => html_path,
+        Err(_) => std::env::current_dir()?.join(html_path),
+    };
+    Ok(output(
+        "trace",
+        json!({
+            "format": "html", "html_path": resolved.to_string_lossy(), "bytes_written": html.len(),
+            "source": snapshot["source"], "observed_at": snapshot["observed_at"],
+            "run": snapshot["run"], "window": snapshot["window"],
+            "counts": {
+                "nodes": snapshot["nodes"].as_array().unwrap().len(),
+                "events": snapshot["events"].as_array().unwrap().len(),
+                "notes": snapshot["notes"].as_array().unwrap().len(),
+                "asks": snapshot["asks"].as_array().unwrap().len(),
+                "dependencies": snapshot["dependencies"].as_array().unwrap().len(),
+                "amendments": snapshot["amendments"].as_array().unwrap().len(),
+            }
+        }),
+    ))
+}
+
+fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
     let mut conn = db::open_db_readonly(state)?;
     let tx = conn.transaction()?;
-    let run = db::get_run(&tx, &args.run)?;
+    let run = db::get_run(&tx, run_id)?;
     let rows: Vec<(NodeRecord, Option<String>)> = db::query(
         &tx,
         "SELECT * FROM nodes WHERE run_id = ?1 ORDER BY rowid",
-        [&args.run],
+        [run_id],
         |r| Ok((db::node_from_row(r)?, r.get("idempotency_key")?)),
     )?;
-    let deps: Vec<(String,String)> = db::query(&tx,"SELECT d.node_id,d.depends_on_node_id FROM node_deps d JOIN nodes n ON n.id=d.node_id WHERE n.run_id=?1 ORDER BY d.node_id,d.depends_on_node_id",[&args.run],|r| Ok((r.get(0)?,r.get(1)?)))?;
+    let deps: Vec<(String,String)> = db::query(&tx,"SELECT d.node_id,d.depends_on_node_id FROM node_deps d JOIN nodes n ON n.id=d.node_id WHERE n.run_id=?1 ORDER BY d.node_id,d.depends_on_node_id",[run_id],|r| Ok((r.get(0)?,r.get(1)?)))?;
     let asks: Vec<AskRecord> = db::query(
         &tx,
         "SELECT * FROM asks WHERE run_id=?1 ORDER BY rowid",
-        [&args.run],
+        [run_id],
         db::ask_from_row,
     )?;
     let notes: Vec<(NoteRecord, Option<String>)> = db::query(
@@ -225,13 +312,13 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         "SELECT n.*, s.id IS NOT NULL AS superseded, s.id AS superseded_by_note_id \
          FROM notes n LEFT JOIN notes s ON s.supersedes_note_id=n.id AND s.run_id=n.run_id \
          WHERE n.run_id=?1 ORDER BY n.rowid",
-        [&args.run],
+        [run_id],
         |r| Ok((db::note_from_row(r)?, r.get("superseded_by_note_id")?)),
     )?;
     let mut events: Vec<Event> = db::query(
         &tx,
         "SELECT * FROM events WHERE run_id=?1 ORDER BY seq",
-        params![args.run],
+        params![run_id],
         |r| {
             Ok(Event {
                 seq: r.get("seq")?,
@@ -653,36 +740,53 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
     let trace_events:Vec<Value>=events.iter().map(|e|json!({"event_seq":e.seq,"run_id":run.id,"node_id":e.node,"event_type":e.kind,"actor_node_id":e.actor,"created_at":e.at,"offset_ms":e.offset,"data":e.data})).collect();
     let root = &items[root_index];
     let path = std::fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
-    Ok(output(
-        "trace",
-        json!({
-            "source": source(&path),
-            "observed_at": db::now_rfc3339(),
-            "run": {
-                "run_id": run.id, "root_node_id": run.root_node_id,
-                "root_status": root.record.status, "workspace": run.workspace,
-                "max_depth": run.max_depth, "created_at": run.created_at,
-            },
-            "window": {
-                "start_at": run.created_at, "last_event_seq": last_seq, "last_event_at": last_at,
-                "cutoff_at": cutoff_at, "wall_ms": wall, "duration_unit": "ms",
-            },
-            "tree": tree,
-            "summary": summary,
-            "branches": branches,
-            "nodes": trace_nodes,
-            "dependencies": deps.iter().map(|(n,d)|json!({"node_id": n,"depends_on_node_id": d})).collect::<Vec<_>>(),
-            "amendments": amendments,
-            "asks": trace_asks,
-            "notes": trace_notes,
-            "events": trace_events,
-        }),
-    ))
+    Ok(json!({
+        "source": source(&path),
+        "observed_at": db::now_rfc3339(),
+        "run": {
+            "run_id": run.id, "root_node_id": run.root_node_id,
+            "root_status": root.record.status, "workspace": run.workspace,
+            "max_depth": run.max_depth, "created_at": run.created_at,
+        },
+        "window": {
+            "start_at": run.created_at, "last_event_seq": last_seq, "last_event_at": last_at,
+            "cutoff_at": cutoff_at, "wall_ms": wall, "duration_unit": "ms",
+        },
+        "tree": tree,
+        "summary": summary,
+        "branches": branches,
+        "nodes": trace_nodes,
+        "dependencies": deps.iter().map(|(n,d)|json!({"node_id": n,"depends_on_node_id": d})).collect::<Vec<_>>(),
+        "amendments": amendments,
+        "asks": trace_asks,
+        "notes": trace_notes,
+        "events": trace_events,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn html_template_and_escaping() {
+        assert_eq!(TRACE_HTML_TEMPLATE.matches("__VLV_TRACE_JSON__").count(), 1);
+        assert!(TRACE_HTML_TEMPLATE.contains(
+            "<script id=\"vlv-trace-data\" type=\"application/json\">__VLV_TRACE_JSON__</script>"
+        ));
+        assert!(TRACE_HTML_TEMPLATE.contains("<title>Vill-V Trace</title>"));
+        let value = json!([
+            "</script>",
+            "</ScRiPt >",
+            "</SCRIPT>",
+            "<!--",
+            "-->",
+            "&",
+            "\u{2028}\u{2029}"
+        ]);
+        let escaped = escape_html_json(&value);
+        assert!(!escaped.contains(['<', '>', '&', '\u{2028}', '\u{2029}']));
+        assert_eq!(serde_json::from_str::<Value>(&escaped).unwrap(), value);
+    }
     #[cfg(unix)]
     #[test]
     fn source_handles_non_utf8_paths() {

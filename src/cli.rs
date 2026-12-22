@@ -63,7 +63,7 @@ enum Command {
     Show(ShowArgs),
     /// Inspect the task tree and open asks
     Tree(TreeArgs),
-    /// Inspect a run snapshot and its measurements
+    /// Inspect a run snapshot and its measurements, or export offline HTML
     Trace(TraceArgs),
     /// Inspect the scheduling state of direct children
     Next(NextArgs),

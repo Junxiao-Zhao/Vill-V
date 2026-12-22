@@ -1,0 +1,910 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Vill-V Trace</title>
+    <style>
+      :root { color-scheme: light dark; --bg: #f4f6fa; --panel: #fff; --text: #1d2738; --muted: #627089; --line: #dce2eb; --accent: #5265cb;
+        --accent2: #238b80; --warn: #a76c18; --shade: #e8ebf8; --bar: #6679d3; }
+      @media (prefers-color-scheme: dark) {
+      :root { --bg: #111722; --panel: #1b2432; --text: #e5eaf3; --muted: #a1aec0; --line: #354154; --accent: #a3b0ff; --accent2: #6dd1bf;
+        --warn: #f3c26c; --shade: #303b57; --bar: #8698f0; }
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+      main { max-width: 1500px; margin: auto; padding: 20px; min-width: 0; }
+      #meta { overflow-wrap: anywhere; }
+      h1,
+      h2,
+      h3 { line-height: 1.2; margin: 0 0 10px; }
+      h1 { font-size: 24px; overflow-wrap: anywhere; }
+      h2 { font-size: 18px; }
+      h3 { font-size: 15px; }
+      .muted { color: var(--muted); }
+      .mono,
+      pre { font-family: ui-monospace, monospace; }
+      pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; font-size: 12px; }
+      button,
+      input,
+      select { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; max-width: 100%; }
+      button { cursor: pointer; }
+      button:hover,
+      .active { border-color: var(--accent); color: var(--accent); }
+      label { display: inline-flex; align-items: center; gap: 6px; }
+      .controls,
+      .filters,
+      .tabs { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
+      .panel,
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 15px; min-width: 0; }
+      .panel { margin: 16px 0; }
+      .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+      .card strong { display: block; font-size: 19px; }
+      .card p { margin: 5px 0; overflow-wrap: anywhere; }
+      .card > .muted { overflow-wrap: anywhere; word-break: break-word; }
+      #struct-list { max-height: 360px; overflow-y: auto; }
+      #branches .branch-summary { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; min-width: 200px; max-width: 360px; }
+      .badge { display: inline-block; border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; font-size: 11px; margin: 2px; color: var(--muted); }
+      .warning { border-color: var(--warn); color: var(--warn); }
+      .banner { border-left: 4px solid var(--warn); }
+      .table-wrap { overflow: auto; max-width: 100%; }
+      table { border-collapse: collapse; width: 100%; font-size: 12px; }
+      th,
+      td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); padding: 7px; overflow-wrap: anywhere; }
+      th { color: var(--muted); white-space: nowrap; }
+      tr.clickable { cursor: pointer; }
+      tr.clickable:hover { background: var(--shade); }
+      .link { border: 0; padding: 0; background: none; color: var(--accent); text-align: left; }
+      .item { border-top: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
+      details > summary { cursor: pointer; color: var(--accent); }
+      .hidden { display: none !important; }
+      .explorer { display: grid; grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr); gap: 12px; }
+      .gantt-viewport { overflow: auto; max-width: 100%; max-height: 570px; border: 1px solid var(--line); border-radius: 6px; }
+      .gantt-inner { min-width: 900px; }
+      .axis,
+      .g-row { display: grid; grid-template-columns: 200px minmax(700px, 1fr); }
+      .axis { position: sticky; top: 0; z-index: 2; background: var(--panel); border-bottom: 1px solid var(--line); }
+      .axis-track { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); }
+      .g-row { height: 34px; border-bottom: 1px solid var(--line); cursor: pointer; }
+      .g-row.selected { background: var(--shade); }
+      .g-label { padding: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .g-track { position: relative; border-left: 1px solid var(--line); }
+      .bar,
+      .mark,
+      .gap,
+      .wait { position: absolute; }
+      .bar { top: 9px; height: 15px; background: var(--bar); border-radius: 3px; min-width: 3px; }
+      .bar.open { background: var(--accent2); }
+      .bar.reclaimed { background: var(--warn); }
+      .mark { top: 8px; width: 7px; height: 18px; background: var(--warn); transform: translateX(-50%); }
+      .wait { top: 16px; height: 2px; background: var(--muted); }
+      .gap { top: 0; bottom: 0; background: var(--shade); opacity: 0.6; }
+      .chart { width: 100%; height: 210px; display: block; }
+      .chart text { fill: var(--muted); font-size: 10px; }
+      .tooltip { position: fixed; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 7px; z-index: 5; }
+      .notice { color: var(--accent); min-height: 1.5em; }
+      .inspector { max-height: 680px; overflow: auto; }
+      .small { font-size: 12px; }
+      .barline { height: 8px; display: flex; min-width: 100px; }
+      .barline span { height: 100%; }
+      .nowrap { white-space: nowrap; }
+      @media (max-width: 900px) {
+      .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .explorer { grid-template-columns: minmax(0, 1fr); }
+      }
+      @media (max-width: 600px) {
+      main { padding: 10px; }
+      .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+      .card { padding: 10px; }
+      .card strong { font-size: 16px; }
+      .panel { padding: 10px; }
+      }
+      :root { --success: #23865a; --info: #168ca3; --warning: #c38a25; --warning-alt: #df7832; --failure: #d44848; --ancestor-failure: #ad3a69;
+        --cancelled: #bd7882; --span: #6679d3; }
+      @media (prefers-color-scheme: dark) {
+      :root { --success: #54c58a; --info: #62c8dc; --warning: #efbd59; --warning-alt: #f59a59; --failure: #f16c6c; --ancestor-failure: #e46b9a;
+        --cancelled: #cb8992; --span: #9aabff; }
+      }
+      .legend { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 10px 0; color: var(--muted); font-size: 11px; }
+      .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+      .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+      .gantt-inner { min-width: 760px; }
+      .axis,
+      .g-row { grid-template-columns: 160px minmax(600px, 1fr); }
+      .axis { min-height: 32px; align-items: center; z-index: 3; }
+      .axis-track { position: relative; height: 31px; display: block; }
+      .axis-track span { position: absolute; top: 7px; transform: translateX(-50%); white-space: nowrap; }
+      .axis-track span:first-child { transform: none; }
+      .axis-track span:last-child { transform: translateX(-100%); }
+      .g-group { padding: 5px 8px; background: var(--shade); color: var(--text); font-weight: 650; font-size: 12px; }
+      .bar.reported_done { background: var(--success); }
+      .bar.open { background: var(--info); }
+      .bar.reclaimed { background: var(--warning); }
+      .bar.reported_failed_with_outputs { background: var(--warning-alt); }
+      .bar.reported_failed_without_outputs { background: var(--failure); }
+      .bar.failed_by_ancestor { background: var(--ancestor-failure); }
+      .bar.cancelled { background: var(--cancelled); }
+      .bar.span { background: var(--span); height: 8px; top: 12px; opacity: 0.65; }
+      .gap { opacity: 1; background: repeating-linear-gradient(-45deg, transparent 0 4px, var(--line) 4px 6px); border-left: 1px dashed var(--muted);
+        border-right: 1px dashed var(--muted); pointer-events: none; }
+      .gap-label { position: absolute; top: 0; left: 50%; transform: translateX(-50%); font-size: 9px; white-space: nowrap; color: var(--muted); }
+      .inspector { min-width: 0; }
+      @media (max-width: 600px) {
+      .gantt-inner { min-width: 720px; }
+        .axis,
+      .g-row { grid-template-columns: 120px minmax(600px, 1fr); }
+      }
+    </style>
+  </head>
+  <body>
+    <script id="vlv-trace-data" type="application/json">__VLV_TRACE_JSON__</script>
+    <main>
+      <header>
+        <h1 id="title"></h1>
+        <div id="meta" class="muted"></div>
+        <div class="controls">
+          <label>Timezone <select id="tz"><option>Local</option><option>UTC</option><option>Custom</option></select></label>
+          <label id="offset-label" class="hidden">Offset <input id="offset" value="+08:00" size="7" placeholder="+08:00" /></label>
+          <label>Gap folding <select id="fold">
+            <option value="0">Off</option><option value="5">5m</option><option value="15">15m</option>
+            <option value="30">30m</option><option value="60">60m</option>
+          </select></label>
+          <span id="tz-error" class="warning"></span>
+        </div>
+      </header>
+      <div id="banner" class="panel banner hidden"></div>
+      <div id="kpis" class="grid"></div>
+      <section class="panel">
+        <h2>Claim-Interval Concurrency</h2>
+        <div class="muted small">Non-root leaf claim intervals, stacked by branch. Shaded spans mark ask waits and folded gaps.</div>
+        <div id="chart-legend" class="legend"></div>
+        <svg id="chart" class="chart" role="img" aria-label="Claim interval concurrency"></svg>
+        <div id="chart-empty" class="muted"></div>
+      </section>
+      <section class="panel"><h2 id="branch-title"></h2><div class="table-wrap" id="branches"></div></section>
+      <section id="structure" class="panel">
+        <h2>Structure</h2><div id="struct-filters" class="filters"></div><div id="struct-list"></div>
+      </section>
+      <section class="panel">
+        <h2>Explorer</h2>
+        <div class="tabs">
+          <button data-tab="gantt">Gantt</button><button data-tab="nodes">Nodes</button>
+          <button data-tab="notes">Notes</button><button data-tab="events">Events</button>
+        </div>
+        <div id="tab-gantt">
+          <div class="filters">
+            <label>Branch <select id="branch-filter"></select></label>
+            <label>Status <select id="status-filter">
+              <option value="all">All</option><option>done</option><option>active</option><option>pending</option>
+              <option>failed</option><option>cancelled</option><option>retried</option><option>open-interval</option>
+            </select></label>
+            <label>Search <input id="g-search" /></label>
+          </div>
+          <div id="gantt-legend" class="legend"></div><div id="notice" class="notice small"></div>
+          <div class="explorer">
+            <div>
+              <div id="g-count" class="muted small"></div>
+              <div class="gantt-viewport"><div class="gantt-inner">
+                <div class="axis"><span id="axis-zone">Node</span><div id="axis" class="axis-track"></div></div>
+                <div id="rows"></div>
+              </div></div>
+            </div>
+            <aside id="inspector" class="inspector"></aside>
+          </div>
+        </div>
+        <div id="tab-nodes" class="hidden">
+          <label>Search <input id="node-search" /></label><div id="nodes" class="table-wrap"></div>
+        </div>
+        <div id="tab-notes" class="hidden">
+          <div class="filters">
+            <label>Topology <select id="note-filter">
+              <option value="all">All</option><option value="ancestor">Ancestor notes</option>
+              <option value="self_run">Self run</option><option value="self_subtree">Self subtree</option>
+            </select></label>
+            <label><input type="checkbox" id="superseded" checked /> Show superseded</label>
+            <label>Search <input id="note-search" /></label>
+          </div>
+          <div id="notes"></div>
+        </div>
+        <div id="tab-events" class="hidden">
+          <div class="filters">
+            <label>Type <select id="event-type"></select></label><label>Search <input id="event-search" /></label>
+            <label>Jump to #seq <input id="event-jump" size="8" /></label><button id="jump">Go</button>
+          </div>
+          <div id="event-count"></div><div class="table-wrap" id="events"></div>
+          <div class="filters">
+            <button data-page="first">First</button><button data-page="prev">Prev</button>
+            <button data-page="next">Next</button><button data-page="last">Last</button>
+          </div>
+        </div>
+      </section>
+    </main>
+    <div id="tooltip" class="tooltip hidden"></div>
+    <script>
+      "use strict";
+      const raw = document.getElementById("vlv-trace-data").textContent;
+      const TRACE = JSON.parse(raw, (k, v, ctx) =>
+        typeof JSON.rawJSON === "function" &&
+        typeof v === "number" &&
+        typeof ctx?.source === "string" &&
+        /^-?\d+$/.test(ctx.source) &&
+        String(v) !== ctx.source
+          ? JSON.rawJSON(ctx.source)
+          : v,
+      );
+      const { run, tree, window: win, summary, branches, nodes, dependencies, amendments, asks, notes, events } = TRACE;
+      const byId = new Map(nodes.map((n) => [n.node_id, n]));
+      const bySeq = new Map(events.map((e) => [e.event_seq, e]));
+      const root = byId.get(run.root_node_id);
+      document.title = "Vill-V Trace — " + root.contract.goal;
+      const $ = (id) => document.getElementById(id);
+      const esc = (v) =>
+        String(v ?? "").replace(
+          /[&<>"']/g,
+          (c) =>
+            ({
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              '"': "&quot;",
+              "'": "&#39;",
+            })[c],
+        );
+      const json = (v) => JSON.stringify(v, null, 2);
+      const pre = (v) => `<pre>${esc(json(v))}</pre>`;
+      const link = (id) => (id == null ? "—" : `<button class="link" data-node="${esc(id)}">${esc(id)}</button>`);
+      const badge = (s) => `<span class="badge">${esc(s)}</span>`;
+      const rawMs = (ms) => `${Number(ms).toLocaleString()} ms`;
+      function duration(ms) {
+        if (ms < 1000) return `${ms}ms`;
+        if (ms < 60000) return `${(ms / 1000).toFixed(1).replace(/\.0$/, "")}s`;
+        const seconds = Math.round(ms / 1000);
+        const hours = Math.floor(seconds / 3600);
+        const minutes = Math.floor((seconds % 3600) / 60);
+        return `${hours ? `${hours}h` : ""}${minutes}m${seconds % 60}s`;
+      }
+      const exactDuration = (ms) => `${duration(ms)} (${rawMs(ms)})`;
+      const outcomes = {
+        reported_done: ["Reported done", "var(--success)"],
+        open: ["Open", "var(--info)"],
+        reclaimed: ["Reclaimed", "var(--warning)"],
+        reported_failed_with_outputs: ["Failed with outputs", "var(--warning-alt)"],
+        reported_failed_without_outputs: ["Failed without outputs", "var(--failure)"],
+        failed_by_ancestor: ["Failed by ancestor", "var(--ancestor-failure)"],
+        cancelled: ["Cancelled", "var(--cancelled)"],
+      };
+      const branchColors = ["#7286e8", "#35a899", "#d59643", "#c9689c", "#9072be", "#68a457"];
+      const searchText = new Map([...nodes, ...notes, ...events].map((record) => [record, JSON.stringify(record).toLowerCase()]));
+      const legendItem = (label, color) =>
+        `<span class="legend-item"><span class="swatch" style="background:${color}"></span>${esc(label)}</span>`;
+      $("gantt-legend").innerHTML =
+        Object.values(outcomes)
+          .map(([label, color]) => legendItem(label, color))
+          .join("") +
+        legendItem("Root / branch span", "var(--span)") +
+        legendItem("Unclaimed", "var(--warning)");
+      const start = Date.parse(win.start_at);
+      let offsetMinutes = 480,
+        page = 0,
+        structFilter = "all",
+        selected = root.node_id,
+        tab = "gantt";
+      const ancestors = notes.filter((n) => n.author_relation === "ancestor");
+      const times = [...new Set([0, win.wall_ms, ...events.map((e) => e.offset_ms)])].sort((a, b) => a - b);
+      const gaps = times
+        .slice(1)
+        .map((t, i) => [times[i], t])
+        .filter(([a, b]) => b - a > 1800000);
+      $("fold").value = gaps.length ? "30" : "0";
+      function clock(ms) {
+        const date = new Date(start + ms);
+        if ($("tz").value === "Local") return date.toLocaleTimeString();
+        if ($("tz").value === "UTC") return date.toISOString().slice(11, 19);
+        return new Date(date.getTime() + offsetMinutes * 60000).toISOString().slice(11, 19);
+      }
+      function compactClock(ms, multiDay) {
+        const local = $("tz").value === "Local";
+        const date = new Date(start + ms + ($("tz").value === "Custom" ? offsetMinutes * 60000 : 0));
+        const part = (name) => String(date[`${local ? "get" : "getUTC"}${name}`]()).padStart(2, "0");
+        return `${multiDay ? `${String(Number(part("Month")) + 1).padStart(2, "0")}-${part("Date")} ` : ""}${part("Hours")}:${part("Minutes")}`;
+      }
+      function timezoneLabel() { return $("tz").value === "Custom" ? offsetLabel() : $("tz").value; }
+      function offsetLabel() {
+        const sign = offsetMinutes < 0 ? "-" : "+";
+        const value = Math.abs(offsetMinutes);
+        return `UTC${sign}${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`;
+      }
+      function fmt(t) {
+        if (!t) return "—";
+        const d = new Date(t);
+        if ($("tz").value === "Local") return d.toLocaleString() + " Local";
+        if ($("tz").value === "UTC") return d.toISOString().replace("T", " ").replace("Z", " UTC");
+        return new Date(d.getTime() + offsetMinutes * 60000).toISOString().replace("T", " ").replace("Z", ` ${offsetLabel()}`);
+      }
+      function projection() {
+        const threshold = Number($("fold").value) * 60000;
+        const folded = threshold
+          ? times
+              .slice(1)
+              .map((t, i) => [times[i], t])
+              .filter(([a, b]) => b - a > threshold)
+          : [];
+        const gapDuration = folded.reduce((sum, [a, b]) => sum + b - a, 0);
+        const activeDuration = win.wall_ms - gapDuration;
+        const gapFraction = folded.length ? Math.min(0.25, folded.length * 0.045) : 0;
+        const gapWidth = gapFraction / (folded.length || 1);
+        const segments = [];
+        let time = 0,
+          norm = 0;
+        for (const [a, b] of folded) {
+          const width = activeDuration ? ((a - time) / activeDuration) * (1 - gapFraction) : 0;
+          segments.push({ t0: time, t1: a, u0: norm, u1: norm + width });
+          norm += width;
+          segments.push({ t0: a, t1: b, u0: norm, u1: norm + gapWidth });
+          norm += gapWidth;
+          time = b;
+        }
+        segments.push({ t0: time, t1: win.wall_ms, u0: norm, u1: 1 });
+        // A completely idle window has no active portion to receive the remaining space.
+        if (!activeDuration && folded.length) {
+          segments[1].u1 = 1;
+          segments[2].u0 = 1;
+        }
+        function interpolate(value, from, to) {
+          let lo = 0,
+            hi = segments.length - 1;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (segments[mid][from + "1"] < value) lo = mid + 1;
+            else hi = mid;
+          }
+          const segment = segments[lo];
+          const length = segment[from + "1"] - segment[from + "0"];
+          return length
+            ? segment[to + "0"] + ((value - segment[from + "0"]) / length) * (segment[to + "1"] - segment[to + "0"])
+            : segment[to + "0"];
+        }
+        const toNorm = (t) => (win.wall_ms ? interpolate(t, "t", "u") : 0);
+        const fromNorm = (u) => (win.wall_ms ? interpolate(u, "u", "t") : 0);
+        // The equivalent linear span is a display scale, not a measured duration.
+        const span = activeDuration && folded.length ? activeDuration / (1 - gapFraction) : win.wall_ms;
+        return { folded, span, toNorm, fromNorm, pct: (t) => 100 * toNorm(t) };
+      }
+      function detail(title, value) {
+        return `<details><summary>${esc(title)}</summary>${pre(value)}</details>`;
+      }
+      function header() {
+        $("title").textContent = root.contract.goal;
+        $("meta").textContent =
+          `${run.run_id} · ${TRACE.source.db_path} · workspace ${run.workspace ?? "—"} · ${fmt(win.start_at)} → ${fmt(win.cutoff_at)} · last event #${win.last_event_seq} at ${fmt(win.last_event_at)} · observed ${fmt(TRACE.observed_at)} · ${tree.shape}, depth ${tree.max_depth}`;
+        const open = !["done", "cancelled"].includes(run.root_status) || summary.open_claim_interval_count > 0 || summary.asks.open > 0;
+        $("banner").classList.toggle("hidden", !open);
+        $("banner").textContent =
+          `In-progress snapshot at cutoff #${win.last_event_seq} / ${fmt(win.cutoff_at)}. ${summary.open_claim_interval_count} open claim intervals and ${summary.asks.open} open asks. Open intervals are measured to cutoff, not failed.`;
+        const o = summary.leaf_outcomes,
+          c = summary.leaf_claim_intervals,
+          p = projection();
+        $("kpis").innerHTML =
+          `<div class="card"><span class="muted">Run Window & Tree</span><strong>${esc(exactDuration(win.wall_ms))} raw</strong><p>${tree.total_nodes} nodes · ${Object.entries(tree.status_counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([status, count]) => `${esc(json(count))} ${esc(status)}`).join(" · ")} · ${summary.events.total} events</p>${p.folded.length ? `<p>Display-folded span: ${esc(duration(p.span))}</p>` : ""}</div>
+  <div class="card">
+          <span class="muted">Leaf Outcomes · ${esc(o.denominator_unit)}</span>
+          <strong>${o.total_leaves ? `${o.done_total} / ${o.total_leaves} done` : "No non-root leaves"}</strong>
+          <p>First-pass ${o.done_first_pass} · reclaimed ${o.done_after_reclaim} · retried ${o.done_after_retry}</p>
+          <p>Active ${o.active} · pending ${o.pending} · failed ${o.failed} · cancelled unclaimed ${o.cancelled_unclaimed} / after claim ${o.cancelled_after_claim}</p>
+          </div>
+  <div class="card"><span class="muted">Leaf Claim Intervals · ${esc(c.scope)}</span><strong>${c.total_intervals} · ${esc(exactDuration(c.total_duration_ms))} raw</strong><p>${Object.entries(
+    c.by_outcome,
+  )
+    .map(([k, v]) => `${esc(k)}: ${v.count} / ${esc(exactDuration(v.duration_ms))}`)
+    .join(" · ")}</p></div>
+  <div class="card">
+          <span class="muted">Concurrency & Structure</span>
+          <strong>Peak ${summary.claim_concurrency.peak} at ${esc(fmt(summary.claim_concurrency.peak_at))}</strong>
+          <p>Asks ${summary.asks.total} · ${esc(exactDuration(summary.asks.total_wait_ms))} raw per_ask_sum</p>
+          <p>Ancestor notes ${summary.notes.ancestor_mounted} · amendments ${summary.amendments.total} · deps ${summary.dependencies.current_edges} · retries ${summary.retries.total_node_retries}</p>
+          </div>`;
+      }
+      function chart() {
+        const svg = $("chart"),
+          p = projection();
+        const intervals = nodes
+          .filter((n) => !n.is_root && n.is_leaf)
+          .flatMap((n) => n.intervals.map((i) => ({ branch: n.branch_id, interval: i })));
+        $("chart-empty").textContent = intervals.length ? "" : "No non-root leaf claim intervals.";
+        $("chart-legend").innerHTML =
+          branches.map((b, i) => legendItem(b.node_id, branchColors[i % branchColors.length])).join("") +
+          '<span class="legend-item">◆ Ancestor note</span><span class="legend-item">│ Amendment</span>' +
+          '<span class="legend-item">● Run note</span><span class="legend-item">▧ Ask wait</span>' +
+          '<span class="legend-item">● Peak</span>' + `<span>Time: ${esc(timezoneLabel())}</span>`;
+        if (!intervals.length) {
+          svg.innerHTML = "";
+          return;
+        }
+        const width = Math.max(svg.clientWidth, 300),
+          height = 230;
+        const left = 34,
+          right = 12,
+          top = 22,
+          bottom = 32,
+          w = width - left - right,
+          h = height - top - bottom;
+        const px = (t) => left + w * p.toNorm(t);
+        const max = Math.max(4, Math.ceil(summary.claim_concurrency.peak / 4) * 4),
+          py = (v) => top + h - (h * v) / max;
+        const order = new Map(branches.map((b, i) => [b.node_id, i]));
+        const changes = intervals
+          .flatMap(({ branch, interval: i }) => [
+            { time: i.start_offset_ms, branch, delta: 1 },
+            { time: i.end_offset_ms, branch, delta: -1 },
+          ])
+          .sort((a, b) => a.time - b.time);
+        // Bucket changes by horizontal pixel, then sweep once. Sub-pixel spans are
+        // represented by the last state in their pixel; hover uses exact intervals.
+        const points = [], counts = new Map();
+        let cursor = 0, previousX = left, html = "";
+        while (cursor < changes.length) {
+          const x = Math.round(px(changes[cursor].time));
+          if (x > previousX) points.push({ x0: previousX, x1: x, counts: new Map(counts) });
+          while (cursor < changes.length && Math.round(px(changes[cursor].time)) === x) {
+            const { branch, delta } = changes[cursor++];
+            const count = (counts.get(branch) || 0) + delta;
+            if (count) counts.set(branch, count); else counts.delete(branch);
+          }
+          previousX = x;
+        }
+        if (previousX < left + w) points.push({ x0: previousX, x1: left + w, counts: new Map(counts) });
+        html +=
+          '<defs><pattern id="gap-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line y2="6" stroke="var(--line)" stroke-width="2"/></pattern></defs>';
+        for (let i = 0; i <= 4; i++) {
+          const value = (max * i) / 4,
+            y = py(value);
+          html += `<line x1="${left}" x2="${width - right}" y1="${y}" y2="${y}" stroke="var(--line)"/>`;
+          html += `<text x="${left - 5}" y="${y + 3}" text-anchor="end">${Number(value.toFixed(2))}</text>`;
+        }
+        for (const point of points) {
+          let base = 0;
+          for (const [branch, count] of [...point.counts].sort((a, b) => order.get(a[0]) - order.get(b[0]))) {
+            const index = order.get(branch);
+            html += `<rect x="${point.x0}" y="${py(base + count)}" width="${point.x1 - point.x0}" height="${py(base) - py(base + count)}" fill="${branchColors[index % branchColors.length]}" opacity=".76"/>`;
+            base += count;
+          }
+        }
+        for (const a of asks) {
+          html += `<rect x="${px(a.created_offset_ms)}" y="${top}" width="${Math.max(1, px(a.end_offset_ms) - px(a.created_offset_ms))}" height="${h}" fill="var(--warning)" opacity=".13"><title>Ask wait: ${esc(exactDuration(a.wait_ms))}</title></rect>`;
+        }
+        for (const [a, b] of p.folded) {
+          const x0 = px(a),
+            x1 = px(b);
+          html += `<rect x="${x0}" y="${top}" width="${x1 - x0}" height="${h}" fill="url(#gap-hatch)"/>`;
+          html += `<path d="M${x0} ${top}v${h} M${x1} ${top}v${h}" stroke="var(--muted)" stroke-dasharray="3 3"/>`;
+          html += `<text x="${(x0 + x1) / 2}" y="${top + h - 5}" text-anchor="middle">|| ${esc(duration(b - a))}</text>`;
+        }
+        for (const n of ancestors)
+          html += `<path d="M ${px(n.created_offset_ms)} ${top} l 4 4 l -4 4 l -4 -4 Z" fill="var(--warning)"><title>Ancestor note ${esc(n.note_id)}</title></path>`;
+        for (const a of amendments)
+          html += `<line x1="${px(a.offset_ms)}" x2="${px(a.offset_ms)}" y1="${top}" y2="${top + 10}" stroke="var(--accent)"><title>Amendment #${a.event_seq}</title></line>`;
+        for (const n of notes.filter((n) => n.scope === "run"))
+          html += `<circle cx="${px(n.created_offset_ms)}" cy="${top + 13}" r="3" fill="var(--info)"><title>Run note ${esc(n.note_id)}</title></circle>`;
+        const peak = summary.claim_concurrency;
+        if (peak.peak_at) {
+          const x = px(peak.peak_offset_ms),
+            y = py(peak.peak);
+          html += `<circle cx="${x}" cy="${y}" r="4" fill="var(--text)"/><text x="${Math.min(width - 70, x + 6)}" y="${Math.max(top + 10, y - 6)}">Peak ${peak.peak}</text>`;
+        }
+        const ticks = width < 520 ? 3 : width < 550 ? 4 : 7;
+        const multiDay = win.wall_ms >= 86400000 || compactClock(0, true).slice(0, 5) !== compactClock(win.wall_ms, true).slice(0, 5);
+        for (let i = 0; i < ticks; i++) {
+          const u = i / (ticks - 1),
+            anchor = i === 0 ? "start" : i === ticks - 1 ? "end" : "middle";
+          html += `<text x="${left + w * u}" y="${height - 7}" text-anchor="${anchor}">${esc(width < 520 ? compactClock(p.fromNorm(u), multiDay) : clock(p.fromNorm(u)))}</text>`;
+        }
+        svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+        svg.innerHTML = html;
+        svg.onmousemove = (e) => {
+          const rect = svg.getBoundingClientRect();
+          const u = Math.max(0, Math.min(1, (((e.clientX - rect.left) / rect.width) * width - left) / w));
+          const time = p.fromNorm(u);
+          const active = new Map();
+          for (const { branch, interval } of intervals) {
+            if (interval.start_offset_ms <= time && time < interval.end_offset_ms)
+              active.set(branch, (active.get(branch) || 0) + 1);
+          }
+          const total = [...active.values()].reduce((a, b) => a + b, 0);
+          const lines = [...active].sort((a, b) => order.get(a[0]) - order.get(b[0])).map(([id, count]) => `${id}: ${count}`);
+          const tip = $("tooltip");
+          tip.textContent = `${fmt(new Date(start + time).toISOString())} · ${total} active claimed leaves${lines.length ? " · " + lines.join(" · ") : ""}`;
+          tip.style.left = `${e.clientX + 12}px`;
+          tip.style.top = `${e.clientY + 12}px`;
+          tip.classList.remove("hidden");
+        };
+        svg.onmouseleave = () => $("tooltip").classList.add("hidden");
+      }
+      function branchTable() {
+        $("branch-title").textContent = tree.shape === "flat" ? "Direct Leaves (Flat Tree)" : "Branches";
+        if (tree.shape === "single_root") {
+          $("branches").innerHTML = '<p class="muted">Single-root tree: no branches.</p>';
+          return;
+        }
+        const flat = tree.shape === "flat";
+        $("branches").innerHTML =
+          `<table><thead><tr><th>Node / key</th><th>Status</th><th>Raw span</th><th>Attempts / retries / version</th><th>${flat ? "Claims / raw duration" : "Leaf outcomes / claim intervals"}</th><th>Ancestor notes / amendments</th><th>Summary / goal</th></tr></thead><tbody>${branches
+            .map((b) => {
+              const n = byId.get(b.node_id),
+                o = b.leaf_outcomes,
+                ci = b.leaf_claim_intervals;
+              const bars = Object.entries(ci.by_outcome)
+                .map(
+                  ([k, v]) =>
+                    `<span style="width:${ci.total_duration_ms ? (100 * v.duration_ms) / ci.total_duration_ms : 0}%;background:${outcomes[k][1]}" title="${esc(k)}: ${v.count}, ${esc(exactDuration(v.duration_ms))}"></span>`,
+                )
+                .join("");
+              const stats = flat
+                ? `${ci.total_intervals} / ${esc(exactDuration(ci.total_duration_ms))} raw<div class="barline">${bars}</div>`
+                : `${o.done_first_pass} first-pass / ${o.done_after_reclaim} reclaimed / ${o.done_after_retry} retried / ${o.done_total} done / ${o.total_leaves} total<br>open ${o.active + o.pending} · failed ${o.failed} · cancelled ${o.cancelled_unclaimed + o.cancelled_after_claim}<div class="barline">${bars}</div>`;
+              return `<tr class="clickable" data-branch="${esc(b.node_id)}">
+          <td>${link(b.node_id)} ${esc(b.idempotency_key)} ${b.is_leaf ? badge("leaf") : ""} ${summary.longest_branch?.node_id === b.node_id ? badge("longest branch") : ""} ${b.is_open ? badge("open") : ""}</td>
+          <td>${esc(b.status)}</td>
+          <td>${esc(exactDuration(b.wall_ms))}</td>
+          <td>${b.attempt} / ${b.retry_total} / ${b.contract_version}</td>
+          <td>${stats}</td>
+          <td>${b.ancestor_note_count} / ${b.amendment_count}</td>
+          <td><div class="branch-summary" title="${esc(n.last_report?.summary || b.goal)}">${esc(n.last_report?.summary || b.goal)}</div></td>
+          </tr>`;
+            })
+            .join("")}</tbody></table>`;
+      }
+      const structural = [
+        ...ancestors.map((data) => ({ kind: "ancestor", data })),
+        ...amendments.map((data) => ({ kind: "amends", data })),
+        ...asks.map((data) => ({ kind: "asks", data })),
+        ...dependencies.map((data) => ({ kind: "deps", data })),
+      ];
+      function noteCard(n) {
+        return `<div class="item">
+          <strong>${esc(n.note_id)}</strong>
+          ${badge(n.author_relation)} ${badge(`${n.relation_hops} hops`)} ${badge(n.scope)} ${n.superseded_by_note_id ? badge(`superseded by ${n.superseded_by_note_id}`) : ""} ${n.supersedes_note_id ? badge(`supersedes ${n.supersedes_note_id}`) : ""}<div>Author ${link(n.author_node_id)} · node ${link(n.node_id)} · ${esc(fmt(n.created_at))} · ${esc(n.topic)}</div>
+          <pre>${esc(n.content)}</pre>
+          </div>`;
+      }
+      function askCard(a) {
+        return `<div class="item"><strong>Ask ${esc(a.ask_id)}</strong> ${badge(a.status)} ${link(a.node_id)} · ${esc(fmt(a.created_at))} → ${esc(fmt(a.ended_at))} · ${esc(exactDuration(a.wait_ms))} raw wait ${detail("Full ask details", a)}</div>`;
+      }
+      function structure() {
+        $("structure").classList.toggle("hidden", !structural.length);
+        const opts = [
+          ["all", "All", structural.length],
+          ["ancestor", "Ancestor notes", ancestors.length],
+          ["amends", "Amends", amendments.length],
+          ["asks", "Asks", asks.length],
+          ["deps", "Deps", dependencies.length],
+        ];
+        $("struct-filters").innerHTML = opts
+          .map(
+            ([id, label, count]) =>
+              `<button data-struct="${id}" class="${structFilter === id ? "active" : ""}">${label} (${count})</button>`,
+          )
+          .join("");
+        $("struct-list").innerHTML = structural
+          .filter((x) => structFilter === "all" || x.kind === structFilter)
+          .map(({ kind, data: d }) => {
+            if (kind === "ancestor") return noteCard(d);
+            if (kind === "asks") return askCard(d);
+            if (kind === "deps") return `<div class="item">Dependency ${link(d.node_id)} → ${link(d.depends_on_node_id)}</div>`;
+            return `<div class="item">${badge(d.event_type)} #${d.event_seq} · ${link(d.actor_node_id)} → ${link(d.node_id)} · version ${d.contract_version} · ${esc(fmt(d.created_at))}<div>add_after ${esc(json(d.add_after))} · drop_after ${esc(json(d.drop_after))}</div>${d.event_type === "contract_amended" ? detail("Contract revision", bySeq.get(d.event_seq).data.contract) : ""}</div>`;
+          })
+          .join("");
+      }
+      function matches(n) {
+        const branch = $("branch-filter").value,
+          status = $("status-filter").value,
+          q = $("g-search").value.trim().toLowerCase();
+        return (
+          (branch === "all" || n.branch_id === branch || n.node_id === branch) &&
+          (status === "all" ||
+            (status === "retried"
+              ? n.retry_count > 0
+              : status === "open-interval"
+                ? n.intervals.some((i) => i.outcome === "open")
+                : n.status === status)) &&
+          (!q ||
+            [n.node_id, n.idempotency_key, n.contract.goal, n.last_report?.summary].some((v) =>
+              String(v ?? "")
+                .toLowerCase()
+                .includes(q),
+            ))
+        );
+      }
+      function gantt() {
+        const p = projection(),
+          list = nodes.filter(matches);
+        $("g-count").textContent = `Showing ${list.length} / ${nodes.length} nodes`;
+        $("axis-zone").textContent = `Node · ${timezoneLabel()}`;
+        $("axis").innerHTML = Array.from(
+          { length: 5 },
+          (_, i) => `<span style="left:${i * 25}%">${esc(clock(p.fromNorm(i / 4)))}</span>`,
+        ).join("");
+        const groups = [root, ...branches.map((b) => byId.get(b.node_id)).sort(
+          (a, b) => a.depth - b.depth || a.created_offset_ms - b.created_offset_ms || a.node_id.localeCompare(b.node_id))];
+        const row = (n) => {
+          let marks = p.folded
+            .map(
+              ([a, b]) =>
+                `<div class="gap" style="left:${p.pct(a)}%;width:${p.pct(b) - p.pct(a)}%"><span class="gap-label">|| ${esc(duration(b - a))}</span></div>`,
+            )
+            .join("");
+          if (!n.is_leaf || n.is_root) {
+            marks += `<div class="bar span" style="left:${p.pct(n.created_offset_ms)}%;width:${p.pct(["done", "cancelled"].includes(n.status) ? n.updated_offset_ms : win.wall_ms) - p.pct(n.created_offset_ms)}%" title="Node span"></div>`;
+          }
+          if (n.intervals.length) {
+            const first = n.intervals[0];
+            marks += `<div class="wait" style="left:${p.pct(n.created_offset_ms)}%;width:${Math.max(0, p.pct(first.start_offset_ms) - p.pct(n.created_offset_ms))}%"></div>`;
+            for (const i of n.intervals)
+              marks += `<div class="bar ${esc(i.outcome)}" style="left:${p.pct(i.start_offset_ms)}%;width:${Math.max(0.2, p.pct(i.end_offset_ms) - p.pct(i.start_offset_ms))}%" title="Attempt ${i.attempt}: ${esc(i.outcome)}, ${esc(exactDuration(i.duration_ms))} raw"></div>`;
+          } else if (n.is_leaf) {
+            marks += `<div class="mark" style="left:${p.pct(n.created_offset_ms)}%" title="Unclaimed"></div>`;
+          }
+          for (const x of ancestors.filter((x) => x.node_id === n.node_id))
+            marks += `<div class="mark" style="left:${p.pct(x.created_offset_ms)}%" title="Ancestor note ${esc(x.note_id)}"></div>`;
+          for (const x of amendments.filter((x) => x.node_id === n.node_id))
+            marks += `<div class="mark" style="left:${p.pct(x.offset_ms)}%;background:var(--accent)" title="Amendment #${x.event_seq}"></div>`;
+          return `<div class="g-row ${selected === n.node_id ? "selected" : ""}" data-row="${esc(n.node_id)}"><div class="g-label">${esc(n.node_id)} · ${esc(n.idempotency_key)}</div><div class="g-track">${marks}</div></div>`;
+        };
+        $("rows").innerHTML = groups
+          .map((group) => {
+            const members = list
+              .filter((n) => (group.is_root ? n.is_root : n.branch_id === group.node_id || n.node_id === group.node_id))
+              .sort((a, b) => a.depth - b.depth || a.created_offset_ms - b.created_offset_ms || a.node_id.localeCompare(b.node_id));
+            return members.length
+              ? `<div class="g-group">${group.is_root ? "Root" : "Branch"} · ${esc(group.node_id)}</div>${members.map(row).join("")}`
+              : "";
+          })
+          .join("");
+      }
+      function inspector() {
+        const n = byId.get(selected),
+          nodeNotes = notes.filter((x) => x.node_id === n.node_id),
+          nodeAsks = asks.filter((x) => x.node_id === n.node_id),
+          nodeEvents = events.filter((x) => x.node_id === n.node_id);
+        const ids = (name, values) => `<div>${name}: ${values.length ? values.map(link).join(", ") : "—"}</div>`;
+        $("inspector").innerHTML =
+          `<h3>Node Inspector · ${esc(n.node_id)}</h3>${badge(n.status)} ${n.last_report_attempt != null && !n.last_report_matches_current_attempt ? `<span class="badge warning">last report attempt #${n.last_report_attempt} != current attempt #${n.attempt}</span>` : ""}
+  <div>Parent: ${link(n.parent_id)} · Branch: ${link(n.branch_id)}</div>${ids("Children", n.child_ids)}${ids("Dependencies", n.dep_ids)}
+  <div>Depth ${n.depth} · attempt ${n.attempt} · retries ${n.retry_count} · contract version ${n.contract_version} · key ${esc(n.idempotency_key)}</div><div>Created ${esc(fmt(n.created_at))} · claimed ${esc(fmt(n.claimed_at))} · updated ${esc(fmt(n.updated_at))}</div>
+  ${detail("Current Contract", n.contract)}${detail("Last report", n.last_report)}
+  <h3>Claim Intervals</h3>
+          <div class="table-wrap">
+          <table>
+          <thead>
+          <tr>
+          <th>Attempt</th>
+          <th>Events</th>
+          <th>Times</th>
+          <th>Raw duration / ask wait</th>
+          <th>Outcome / outputs</th>
+          </tr>
+          </thead>
+          <tbody>${n.intervals.map((i) => `<tr>
+          <td>${i.attempt}</td>
+          <td>#${i.start_event_seq} → ${i.end_event_seq == null ? "cutoff" : `#${i.end_event_seq}`}</td>
+          <td>${esc(fmt(i.started_at))} → ${esc(fmt(i.ended_at || win.cutoff_at))}</td>
+          <td>${esc(exactDuration(i.duration_ms))} / ${esc(exactDuration(i.ask_wait_ms))}</td>
+          <td>${esc(i.outcome)} / ${i.has_registered_outputs}</td>
+          </tr>`).join("")}</tbody>
+          </table>
+          </div>
+  <details><summary>Contract Revisions (${n.contract_revisions.length})</summary>${n.contract_revisions.map((r) => detail(`#${r.event_seq} · version ${r.contract_version} · ${fmt(r.created_at)}`, bySeq.get(r.event_seq).data.contract)).join("")}</details>
+  <details><summary>Report Revisions (${n.report_revisions.length})</summary><p class="muted">External output paths are uninspected references.</p>${n.report_revisions.map((r) => detail(`#${r.event_seq} · attempt ${r.attempt} · ${fmt(r.created_at)}`, bySeq.get(r.event_seq).data.report)).join("")}</details>
+  <details>
+          <summary>Notes (${nodeNotes.length})</summary>${nodeNotes.map(noteCard).join("")}</details>
+          <details>
+          <summary>Asks (${nodeAsks.length})</summary>${nodeAsks.map(askCard).join("")}</details>
+          <details>
+          <summary>Events (${nodeEvents.length})</summary>${nodeEvents.map((e) => `<div class="item">
+          <button class="link" data-event="${e.event_seq}">#${e.event_seq}</button> ${esc(e.event_type)} · ${esc(fmt(e.created_at))}${detail("Raw data", e.data)}</div>`).join("")}</details>`;
+      }
+      function switchTab(name) {
+        tab = name;
+        document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+        for (const id of ["gantt", "nodes", "notes", "events"]) $(`tab-${id}`).classList.toggle("hidden", id !== name);
+      }
+      function revealNode(id) {
+        const n = byId.get(id);
+        switchTab("gantt");
+        selected = id;
+        if (!matches(n)) {
+          $("branch-filter").value = "all";
+          $("status-filter").value = "all";
+          $("g-search").value = "";
+          $("notice").textContent = "Filters cleared to reveal the selected node.";
+        } else $("notice").textContent = "";
+        gantt();
+        inspector();
+        const rowEl = [...$("rows").querySelectorAll("[data-row]")].find((r) => r.dataset.row === id);
+        if (rowEl) rowEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+      function nodeTable() {
+        const q = $("node-search").value.toLowerCase(),
+          list = nodes.filter((n) => searchText.get(n).includes(q));
+        $("nodes").innerHTML =
+          `<p>${list.length} / ${nodes.length} nodes</p>
+          <table>
+          <thead>
+          <tr>
+          <th>Node</th>
+          <th>Branch</th>
+          <th>Status</th>
+          <th>Depth</th>
+          <th>Attempt / retry / version</th>
+          <th>Claims</th>
+          <th>Goal / summary</th>
+          </tr>
+          </thead>
+          <tbody>${list.map((n) => `<tr class="clickable" data-row="${esc(n.node_id)}">
+          <td>${esc(n.node_id)} ${esc(n.idempotency_key)}</td>
+          <td>${esc(n.branch_id)}</td>
+          <td>${esc(n.status)}</td>
+          <td>${n.depth}</td>
+          <td>${n.attempt} / ${n.retry_count} / ${n.contract_version}</td>
+          <td>${n.claim_count}</td>
+          <td>${esc(n.contract.goal)}<br>${esc(n.last_report?.summary)}</td>
+          </tr>`).join("")}</tbody>
+          </table>`;
+      }
+      function noteTable() {
+        const f = $("note-filter").value,
+          q = $("note-search").value.toLowerCase();
+        $("notes").innerHTML = notes
+          .filter(
+            (n) =>
+              ($("superseded").checked || !n.superseded) &&
+              (!q || searchText.get(n).includes(q)) &&
+              (f === "all" ||
+                (f === "ancestor" ? n.author_relation === "ancestor" : n.author_relation === "self" && n.scope === f.slice(5))),
+          )
+          .map(noteCard)
+          .join("");
+      }
+      function filteredEvents() {
+        const t = $("event-type").value,
+          q = $("event-search").value.trim().toLowerCase();
+        return events.filter(
+          (e) =>
+            (t === "all" || e.event_type === t) &&
+            (!q || String(e.event_seq).includes(q.replace(/^#/, "")) || searchText.get(e).includes(q)),
+        );
+      }
+      function eventTable() {
+        const list = filteredEvents(),
+          pages = Math.max(1, Math.ceil(list.length / 100));
+        page = Math.min(page, pages - 1);
+        const rows = list.slice(page * 100, page * 100 + 100);
+        $("event-count").textContent =
+          `Showing ${list.length ? page * 100 + 1 : 0}–${Math.min((page + 1) * 100, list.length)} of ${list.length}`;
+        $("events").innerHTML =
+          `<table><thead><tr><th>Seq</th><th>Time</th><th>Type</th><th>Node</th><th>Actor</th><th>Data</th></tr></thead><tbody>${rows.map((e) => `<tr id="event-${e.event_seq}"><td>#${e.event_seq}</td><td>${esc(fmt(e.created_at))}</td><td>${esc(e.event_type)}</td><td>${link(e.node_id)}</td><td>${link(e.actor_node_id)}</td><td>${detail("Raw data", e.data)}</td></tr>`).join("")}</tbody></table>`;
+      }
+      function jumpEvent(seq) {
+        const index = events.findIndex((e) => String(e.event_seq) === String(seq).replace(/^#/, ""));
+        if (index < 0) {
+          $("event-count").textContent = "Event not found.";
+          return;
+        }
+        switchTab("events");
+        $("event-type").value = "all";
+        $("event-search").value = "";
+        page = Math.floor(index / 100);
+        eventTable();
+        $(`event-${events[index].event_seq}`).scrollIntoView({
+          block: "nearest",
+        });
+      }
+      function render() {
+        header();
+        chart();
+        branchTable();
+        structure();
+        gantt();
+        inspector();
+        nodeTable();
+        noteTable();
+        eventTable();
+      }
+      $("branch-filter").innerHTML =
+        '<option value="all">All</option>' + branches.map((b) => `<option value="${esc(b.node_id)}">${esc(b.node_id)}</option>`).join("");
+      $("event-type").innerHTML =
+        '<option value="all">All event types</option>' +
+        [...new Set(events.map((e) => e.event_type))]
+          .sort()
+          .map((t) => `<option value="${esc(t)}">${esc(t)}</option>`)
+          .join("");
+      document.addEventListener("click", (e) => {
+        const b = e.target.closest("button"),
+          row = e.target.closest("[data-row]"),
+          branch = e.target.closest("[data-branch]");
+        if (b?.dataset.node) {
+          revealNode(b.dataset.node);
+          return;
+        }
+        if (b?.dataset.event) {
+          jumpEvent(b.dataset.event);
+          return;
+        }
+        if (b?.dataset.tab) {
+          switchTab(b.dataset.tab);
+          return;
+        }
+        if (b?.dataset.struct) {
+          structFilter = b.dataset.struct;
+          structure();
+          return;
+        }
+        if (b?.dataset.page) {
+          const last = Math.max(0, Math.ceil(filteredEvents().length / 100) - 1);
+          page = {
+            first: 0,
+            prev: Math.max(0, page - 1),
+            next: Math.min(last, page + 1),
+            last,
+          }[b.dataset.page];
+          eventTable();
+          return;
+        }
+        if (row) {
+          selected = row.dataset.row;
+          if (tab === "nodes") revealNode(selected);
+          else {
+            gantt();
+            inspector();
+          }
+          return;
+        }
+        if (branch) {
+          $("branch-filter").value = $("branch-filter").value === branch.dataset.branch ? "all" : branch.dataset.branch;
+          selected = branch.dataset.branch;
+          switchTab("gantt");
+          gantt();
+          inspector();
+        }
+      });
+      for (const id of ["branch-filter", "status-filter", "g-search"]) $(id).addEventListener("input", gantt);
+      $("node-search").addEventListener("input", nodeTable);
+      for (const id of ["note-filter", "superseded", "note-search"]) $(id).addEventListener("input", noteTable);
+      for (const id of ["event-type", "event-search"])
+        $(id).addEventListener("input", () => {
+          page = 0;
+          eventTable();
+        });
+      $("jump").addEventListener("click", () => jumpEvent($("event-jump").value.trim()));
+      $("event-jump").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") jumpEvent(e.target.value.trim());
+      });
+      $("tz").addEventListener("change", () => {
+        $("offset-label").classList.toggle("hidden", $("tz").value !== "Custom");
+        render();
+      });
+      $("offset").addEventListener("input", () => {
+        const m = $("offset")
+          .value.trim()
+          .match(/^(?:UTC)?([+-]?)(\d{1,2})(?::([0-5]\d))?$/i);
+        if (!m || Number(m[2]) > 23) {
+          $("tz-error").textContent = "Use an offset such as +08:00 or -5.";
+          return;
+        }
+        offsetMinutes = (m[1] === "-" ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3] || 0));
+        $("tz-error").textContent = "";
+        render();
+      });
+      $("fold").addEventListener("change", render);
+      let lastChartWidth = 0;
+      new ResizeObserver((entries) => {
+        const width = entries[0].contentRect.width;
+        if (Math.abs(width - lastChartWidth) > 2) {
+          lastChartWidth = width;
+          chart();
+        }
+      }).observe($("chart"));
+      switchTab("gantt");
+      render();
+    </script>
+  </body>
+</html>

@@ -473,4 +473,7 @@ pub struct TraceArgs {
     /// Run ID (find available runs with tree --all)
     #[arg(long)]
     pub run: String,
+    /// Write a self-contained offline HTML report to a new file and emit a JSON receipt
+    #[arg(long, value_name = "FILE")]
+    pub html: Option<PathBuf>,
 }
