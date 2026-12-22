@@ -60,11 +60,10 @@
       .hidden { display: none !important; }
       .explorer { display: grid; grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr); gap: 12px; }
       .gantt-viewport { overflow: auto; max-width: 100%; max-height: 570px; border: 1px solid var(--line); border-radius: 6px; }
-      .gantt-inner { min-width: 900px; }
       .axis,
-      .g-row { display: grid; grid-template-columns: 200px minmax(700px, 1fr); }
-      .axis { position: sticky; top: 0; z-index: 2; background: var(--panel); border-bottom: 1px solid var(--line); }
-      .axis-track { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); }
+      .g-row { display: grid; }
+      .axis { position: sticky; top: 0; background: var(--panel); border-bottom: 1px solid var(--line); }
+      .axis-track { font-size: 10px; color: var(--muted); }
       .g-row { height: 34px; border-bottom: 1px solid var(--line); cursor: pointer; }
       .g-row.selected { background: var(--shade); }
       .g-label { padding: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -74,11 +73,9 @@
       .gap,
       .wait { position: absolute; }
       .bar { top: 9px; height: 15px; background: var(--bar); border-radius: 3px; min-width: 3px; }
-      .bar.open { background: var(--accent2); }
-      .bar.reclaimed { background: var(--warn); }
       .mark { top: 8px; width: 7px; height: 18px; background: var(--warn); transform: translateX(-50%); }
       .wait { top: 16px; height: 2px; background: var(--muted); }
-      .gap { top: 0; bottom: 0; background: var(--shade); opacity: 0.6; }
+      .gap { top: 0; bottom: 0; }
       .chart { width: 100%; height: 210px; display: block; }
       .chart text { fill: var(--muted); font-size: 10px; }
       .tooltip { position: fixed; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 7px; z-index: 5; }
@@ -274,7 +271,8 @@
         cancelled: ["Cancelled", "var(--cancelled)"],
       };
       const branchColors = ["#7286e8", "#35a899", "#d59643", "#c9689c", "#9072be", "#68a457"];
-      const searchText = new Map([...nodes, ...notes, ...events].map((record) => [record, JSON.stringify(record).toLowerCase()]));
+      const searchText = new Map([...nodes, ...notes].map((record) => [record, JSON.stringify(record).toLowerCase()]));
+      const eventSearch = new Map(events.map((e) => [e, [e.node_id, e.actor_node_id, e.event_type, JSON.stringify(e.data)].join(" ").toLowerCase()]));
       const legendItem = (label, color) =>
         `<span class="legend-item"><span class="swatch" style="background:${color}"></span>${esc(label)}</span>`;
       $("gantt-legend").innerHTML =
@@ -291,11 +289,7 @@
         tab = "gantt";
       const ancestors = notes.filter((n) => n.author_relation === "ancestor");
       const times = [...new Set([0, win.wall_ms, ...events.map((e) => e.offset_ms)])].sort((a, b) => a - b);
-      const gaps = times
-        .slice(1)
-        .map((t, i) => [times[i], t])
-        .filter(([a, b]) => b - a > 1800000);
-      $("fold").value = gaps.length ? "30" : "0";
+      $("fold").value = times.some((t, i) => i > 0 && t - times[i - 1] > 1800000) ? "30" : "0";
       function clock(ms) {
         const date = new Date(start + ms);
         if ($("tz").value === "Local") return date.toLocaleTimeString();
@@ -307,6 +301,9 @@
         const date = new Date(start + ms + ($("tz").value === "Custom" ? offsetMinutes * 60000 : 0));
         const part = (name) => String(date[`${local ? "get" : "getUTC"}${name}`]()).padStart(2, "0");
         return `${multiDay ? `${String(Number(part("Month")) + 1).padStart(2, "0")}-${part("Date")} ` : ""}${part("Hours")}:${part("Minutes")}`;
+      }
+      function isMultiDay() {
+        return win.wall_ms >= 86400000 || compactClock(0, true).slice(0, 5) !== compactClock(win.wall_ms, true).slice(0, 5);
       }
       function timezoneLabel() { return $("tz").value === "Custom" ? offsetLabel() : $("tz").value; }
       function offsetLabel() {
@@ -331,7 +328,7 @@
           : [];
         const gapDuration = folded.reduce((sum, [a, b]) => sum + b - a, 0);
         const activeDuration = win.wall_ms - gapDuration;
-        const gapFraction = folded.length ? Math.min(0.25, folded.length * 0.045) : 0;
+        const gapFraction = folded.length ? (activeDuration === 0 ? 1 : Math.min(0.25, folded.length * 0.045)) : 0;
         const gapWidth = gapFraction / (folded.length || 1);
         const segments = [];
         let time = 0,
@@ -345,11 +342,6 @@
           time = b;
         }
         segments.push({ t0: time, t1: win.wall_ms, u0: norm, u1: 1 });
-        // A completely idle window has no active portion to receive the remaining space.
-        if (!activeDuration && folded.length) {
-          segments[1].u1 = 1;
-          segments[2].u0 = 1;
-        }
         function interpolate(value, from, to) {
           let lo = 0,
             hi = segments.length - 1;
@@ -421,7 +413,7 @@
           return;
         }
         const width = Math.max(svg.clientWidth, 300),
-          height = 230;
+          height = 210;
         const left = 34,
           right = 12,
           top = 22,
@@ -492,11 +484,11 @@
           html += `<circle cx="${x}" cy="${y}" r="4" fill="var(--text)"/><text x="${Math.min(width - 70, x + 6)}" y="${Math.max(top + 10, y - 6)}">Peak ${peak.peak}</text>`;
         }
         const ticks = width < 520 ? 3 : width < 550 ? 4 : 7;
-        const multiDay = win.wall_ms >= 86400000 || compactClock(0, true).slice(0, 5) !== compactClock(win.wall_ms, true).slice(0, 5);
+        const multiDay = isMultiDay();
         for (let i = 0; i < ticks; i++) {
           const u = i / (ticks - 1),
             anchor = i === 0 ? "start" : i === ticks - 1 ? "end" : "middle";
-          html += `<text x="${left + w * u}" y="${height - 7}" text-anchor="${anchor}">${esc(width < 520 ? compactClock(p.fromNorm(u), multiDay) : clock(p.fromNorm(u)))}</text>`;
+          html += `<text x="${left + w * u}" y="${height - 7}" text-anchor="${anchor}">${esc(multiDay || width < 520 ? compactClock(p.fromNorm(u), multiDay) : clock(p.fromNorm(u)))}</text>`;
         }
         svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
         svg.innerHTML = html;
@@ -621,7 +613,7 @@
         $("axis-zone").textContent = `Node · ${timezoneLabel()}`;
         $("axis").innerHTML = Array.from(
           { length: 5 },
-          (_, i) => `<span style="left:${i * 25}%">${esc(clock(p.fromNorm(i / 4)))}</span>`,
+          (_, i) => `<span style="left:${i * 25}%">${esc(isMultiDay() ? compactClock(p.fromNorm(i / 4), true) : clock(p.fromNorm(i / 4)))}</span>`,
         ).join("");
         const groups = [root, ...branches.map((b) => byId.get(b.node_id)).sort(
           (a, b) => a.depth - b.depth || a.created_offset_ms - b.created_offset_ms || a.node_id.localeCompare(b.node_id))];
@@ -640,7 +632,7 @@
             marks += `<div class="wait" style="left:${p.pct(n.created_offset_ms)}%;width:${Math.max(0, p.pct(first.start_offset_ms) - p.pct(n.created_offset_ms))}%"></div>`;
             for (const i of n.intervals)
               marks += `<div class="bar ${esc(i.outcome)}" style="left:${p.pct(i.start_offset_ms)}%;width:${Math.max(0.2, p.pct(i.end_offset_ms) - p.pct(i.start_offset_ms))}%" title="Attempt ${i.attempt}: ${esc(i.outcome)}, ${esc(exactDuration(i.duration_ms))} raw"></div>`;
-          } else if (n.is_leaf) {
+          } else if (n.is_leaf && !n.is_root) {
             marks += `<div class="mark" style="left:${p.pct(n.created_offset_ms)}%" title="Unclaimed"></div>`;
           }
           for (const x of ancestors.filter((x) => x.node_id === n.node_id))
@@ -767,11 +759,11 @@
       function filteredEvents() {
         const t = $("event-type").value,
           q = $("event-search").value.trim().toLowerCase();
-        return events.filter(
-          (e) =>
-            (t === "all" || e.event_type === t) &&
-            (!q || String(e.event_seq).includes(q.replace(/^#/, "")) || searchText.get(e).includes(q)),
-        );
+        const typed = events.filter((e) => t === "all" || e.event_type === t);
+        if (/^#\d+$/.test(q)) return typed.filter((e) => String(e.event_seq) === q.slice(1));
+        if (/^\d+$/.test(q) && typed.some((e) => String(e.event_seq) === q))
+          return typed.filter((e) => String(e.event_seq) === q);
+        return typed.filter((e) => eventSearch.get(e).includes(q));
       }
       function eventTable() {
         const list = filteredEvents(),
