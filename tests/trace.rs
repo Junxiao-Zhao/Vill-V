@@ -83,6 +83,8 @@ fn real_workflow_and_event_history() {
         root,
         "--text",
         "yes",
+        "--artifact",
+        "artifact://a path?x=1&y=2",
     ]);
     c.ok(&["resume", &leaf, "--as", &leaf, "--attempt", "1"]);
     c.ok(&[
@@ -117,6 +119,12 @@ fn real_workflow_and_event_history() {
     assert_eq!(n["intervals"][1]["outcome"], "reported_done");
     assert_eq!(n["report_revisions"][0]["attempt"], 2);
     assert_eq!(t["asks"][0]["status"], "answered");
+    assert_eq!(t["asks"][0]["options"], json!(["x"]));
+    assert_eq!(t["asks"][0]["context_refs"], json!(["/missing"]));
+    assert_eq!(
+        t["asks"][0]["artifact_refs"],
+        json!(["artifact://a path?x=1&y=2"])
+    );
     assert!(t["events"].as_array().unwrap().len() > 5);
     assert!(t["window"]["last_event_seq"].is_i64());
     for n in t["nodes"].as_array().unwrap() {
@@ -181,7 +189,33 @@ fn isolated_runs_and_opaque_values() {
     assert_eq!(code, 0, "{spawn}");
     let second = c.ok(&["init", "--goal", "other", "--new-run"]);
     let other = second["run_id"].as_str().unwrap();
+    let other_root = second["node_id"].as_str().unwrap();
+    let dependency = c.spawn(other_root, other_root, &[]);
+    let other_leaf = c.spawn(other_root, other_root, &["--after", &dependency]);
+    c.ok(&[
+        "note",
+        "add",
+        &other_leaf,
+        "--as",
+        other_root,
+        "--content",
+        "other note",
+    ]);
+    c.ok(&["resume", &dependency, "--as", &dependency, "--attempt", "0"]);
+    c.ok(&[
+        "ask",
+        &dependency,
+        "--as",
+        &dependency,
+        "--attempt",
+        "1",
+        "--question",
+        "other ask",
+    ]);
     let t = c.trace(run);
+    for key in ["asks", "notes", "dependencies"] {
+        assert_eq!(t[key], json!([]));
+    }
     assert!(t["events"]
         .as_array()
         .unwrap()
@@ -195,6 +229,20 @@ fn isolated_runs_and_opaque_values() {
     assert_ne!(run, other);
     assert_eq!(t["nodes"][1]["contract"]["inputs"], contract["inputs"]);
     let db = c.db();
+    let seqs: Vec<i64> = db
+        .prepare("SELECT seq FROM events WHERE run_id=?1 ORDER BY seq")
+        .unwrap()
+        .query_map([run], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let trace_seqs: Vec<i64> = t["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event_seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(trace_seqs, seqs);
     let data: Value = db
         .query_row(
             "SELECT data_json FROM events WHERE run_id=?1 AND event_type='node_spawned'",
@@ -433,6 +481,7 @@ fn same_millisecond_claims_and_completion_denominators() {
     let a = c.spawn(root, root, &[]);
     let b = c.spawn(root, root, &[]);
     let d = c.spawn(root, root, &["--max-retries", "3"]);
+    let reclaimed = c.spawn(root, root, &[]);
     for id in [&a, &b] {
         c.ok(&["resume", id, "--as", id, "--attempt", "0"]);
         c.ok(&[
@@ -481,6 +530,22 @@ fn same_millisecond_claims_and_completion_denominators() {
         "--summary",
         "done",
     ]);
+    c.ok(&["resume", &reclaimed, "--as", &reclaimed, "--attempt", "0"]);
+    c.ok(&["resume", &reclaimed, "--as", &reclaimed, "--attempt", "1"]);
+    c.ok(&[
+        "report",
+        &reclaimed,
+        "--as",
+        &reclaimed,
+        "--attempt",
+        "2",
+        "--contract-version",
+        "1",
+        "--status",
+        "done",
+        "--summary",
+        "done",
+    ]);
     let db = c.db();
     db.execute("UPDATE runs SET created_at='2024-01-01T00:00:00.000Z'", [])
         .unwrap();
@@ -491,7 +556,8 @@ fn same_millisecond_claims_and_completion_denominators() {
     )
     .unwrap();
     db.execute("UPDATE events SET created_at='2024-01-01T00:00:00.005Z' WHERE node_id=?1 AND event_type IN ('node_resumed','node_reported')",[&a]).unwrap();
-    db.execute("UPDATE events SET created_at=CASE WHEN event_type='node_resumed' THEN '2024-01-01T00:00:00.005Z' ELSE '2024-01-01T00:00:00.009Z' END WHERE node_id=?1 AND event_type IN ('node_resumed','node_reported')",[&b]).unwrap();
+    db.execute("UPDATE events SET created_at='2024-01-01T00:00:00.005Z' WHERE node_id=?1 AND event_type IN ('node_resumed','node_reported')",[&b]).unwrap();
+    db.execute("UPDATE events SET created_at=CASE WHEN event_type='node_resumed' THEN '2024-01-01T00:00:00.005Z' ELSE '2024-01-01T00:00:00.009Z' END WHERE node_id=?1 AND event_type IN ('node_resumed','node_reported')",[&reclaimed]).unwrap();
     let t = c.trace(run);
     assert_eq!(t["summary"]["claim_concurrency"]["peak"], 1);
     let o = &t["summary"]["leaf_outcomes"];
@@ -502,10 +568,26 @@ fn same_millisecond_claims_and_completion_denominators() {
             o["done_total"].as_i64().unwrap(),
             o["total_leaves"].as_i64().unwrap()
         ),
-        (2, 1, 3, 3)
+        (2, 1, 4, 4)
     );
+    assert_eq!(o["done_after_reclaim"], 1);
+    let node = t["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["node_id"] == reclaimed)
+        .unwrap();
+    assert_eq!(node["intervals"].as_array().unwrap().len(), 2);
+    assert_eq!(node["intervals"][0]["outcome"], "reclaimed");
+    assert_eq!(node["intervals"][0]["start_offset_ms"], 5);
+    assert_eq!(node["intervals"][0]["end_offset_ms"], 5);
+    assert_eq!(node["intervals"][0]["duration_ms"], 0);
+    assert_eq!(node["intervals"][1]["outcome"], "reported_done");
+    assert_eq!(node["intervals"][1]["start_offset_ms"], 5);
+    assert_eq!(node["intervals"][1]["end_offset_ms"], 9);
+    assert_eq!(node["intervals"][1]["duration_ms"], 4);
     let intervals = &t["summary"]["leaf_claim_intervals"];
-    assert_eq!(intervals["total_intervals"], 4);
+    assert_eq!(intervals["total_intervals"], 6);
     assert_eq!(
         intervals["by_outcome"]["reported_failed_with_outputs"]["count"],
         1
@@ -673,4 +755,97 @@ fn dependency_amendments_and_opaque_reports_are_preserved() {
         .find(|e| &e["event_seq"] == seq)
         .unwrap();
     assert_eq!(event["data"]["report"], report);
+}
+
+#[test]
+fn corrupt_tree_and_required_history_fields_are_database_errors() {
+    for corruption in [
+        "self_parent",
+        "missing_parent",
+        "spawn_goal",
+        "report_summary",
+        "claimed_at",
+    ] {
+        let c = Cli::new();
+        let init = c.init();
+        let run = init["run_id"].as_str().unwrap();
+        let root = init["node_id"].as_str().unwrap();
+        let leaf = c.spawn(root, root, &[]);
+        c.ok(&["resume", &leaf, "--as", &leaf, "--attempt", "0"]);
+        c.ok(&[
+            "report",
+            &leaf,
+            "--as",
+            &leaf,
+            "--attempt",
+            "1",
+            "--contract-version",
+            "1",
+            "--status",
+            "done",
+            "--summary",
+            "done",
+        ]);
+        let db = c.db();
+        match corruption {
+            "self_parent" => db.execute("UPDATE nodes SET parent_id=id WHERE id=?1", [&leaf]),
+            "missing_parent" => db.execute("UPDATE nodes SET parent_id=NULL WHERE id=?1", [&leaf]),
+            "spawn_goal" => db.execute("UPDATE events SET data_json=json_remove(data_json,'$.contract.goal') WHERE node_id=?1 AND event_type='node_spawned'", [&leaf]),
+            "report_summary" => db.execute("UPDATE events SET data_json=json_remove(data_json,'$.report.summary') WHERE node_id=?1 AND event_type='node_reported'", [&leaf]),
+            "claimed_at" => db.execute("UPDATE nodes SET claimed_at='bad' WHERE id=?1", [&leaf]),
+            _ => unreachable!(),
+        }.unwrap();
+        let (code, v) = c.run(&["trace", "--run", run], None);
+        assert_eq!(
+            (code, v["error"]["code"].as_str().unwrap()),
+            (3, "DATABASE_ERROR"),
+            "{corruption}"
+        );
+    }
+}
+
+#[test]
+fn container_cancel_closes_child_and_open_snapshot_progresses_to_done() {
+    let c = Cli::new();
+    let init = c.init();
+    let run = init["run_id"].as_str().unwrap();
+    let root = init["node_id"].as_str().unwrap();
+    let container = c.spawn(root, root, &[]);
+    c.ok(&["resume", &container, "--as", &container, "--attempt", "0"]);
+    let child = c.spawn(&container, &container, &["--attempt", "1"]);
+    c.ok(&["resume", &child, "--as", &child, "--attempt", "0"]);
+    let completed = c.spawn(root, root, &[]);
+    c.ok(&["resume", &completed, "--as", &completed, "--attempt", "0"]);
+    let before = c.trace(run);
+    let find = |t: &Value, id: &str| {
+        t["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find(&before, &completed)["intervals"][0]["outcome"], "open");
+    c.ok(&[
+        "report",
+        &completed,
+        "--as",
+        &completed,
+        "--attempt",
+        "1",
+        "--contract-version",
+        "1",
+        "--status",
+        "done",
+        "--summary",
+        "done",
+    ]);
+    c.ok(&["cancel", &container, "--as", root]);
+    let after = c.trace(run);
+    assert_eq!(
+        find(&after, &completed)["intervals"][0]["outcome"],
+        "reported_done"
+    );
+    assert_eq!(find(&after, &child)["intervals"][0]["outcome"], "cancelled");
 }

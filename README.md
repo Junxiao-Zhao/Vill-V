@@ -100,7 +100,7 @@ See [adapters.md](skills/villv/adapters.md) for harness mappings, topology rules
 
 ## Trace Viewer
 
-Run `vlv --state "$STATE" trace --run "$RUN_ID"` to export a read-only JSON trace snapshot (includes full task text, notes, asks, and local paths — handle exported files with the same permissions as the raw state DB).
+Run `"$VLV" --state "$STATE" trace --run "$RUN_ID"` to export a read-only JSON trace snapshot (includes full task text, notes, asks, and local paths — handle exported files with the same permissions as the raw state DB).
 
 From the repository root, run `python3 tools/vlv-trace-html.py "$STATE/villv.db" "$STATE/trace.html"` to export a self-contained HTML trace.
 

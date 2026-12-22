@@ -2,7 +2,7 @@ use super::output;
 use crate::{
     db,
     error::VlvError,
-    model::{AskRecord, AskStatus, NodeRecord, NoteRecord, TraceArgs},
+    model::{AskRecord, AskStatus, NodeRecord, NodeStatus, NoteRecord, TraceArgs},
     protocol::CommandOutput,
 };
 use rusqlite::params;
@@ -106,7 +106,8 @@ fn array<'a>(v: &'a Value, key: &str) -> Result<&'a Vec<Value>, VlvError> {
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, VlvError> {
     field(v, key)?
         .as_str()
-        .ok_or_else(|| bad(format!("event field {key} must be a string")))
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| bad(format!("event field {key} must be a non-blank string")))
 }
 fn number(v: &Value, key: &str) -> Result<u64, VlvError> {
     field(v, key)?
@@ -148,25 +149,31 @@ fn relation(
 fn outcomes(items: &[&Item]) -> Value {
     let mut v = json!({"denominator_unit":"non_root_leaf_nodes","total_leaves":items.len(),"done_first_pass":0,"done_after_reclaim":0,"done_after_retry":0,"done_total":0,"active":0,"pending":0,"failed":0,"cancelled_unclaimed":0,"cancelled_after_claim":0});
     for n in items {
-        let key = match n.record.status.as_str() {
-            "done" if n.record.retry_count > 0 => "done_after_retry",
-            "done" if n.intervals.iter().any(|i| i["outcome"] == "reclaimed") => {
+        let key = match n.record.status {
+            NodeStatus::Done if n.record.retry_count > 0 => "done_after_retry",
+            NodeStatus::Done if n.intervals.iter().any(|i| i["outcome"] == "reclaimed") => {
                 "done_after_reclaim"
             }
-            "done" => "done_first_pass",
-            "cancelled" if n.intervals.is_empty() => "cancelled_unclaimed",
-            "cancelled" => "cancelled_after_claim",
-            "active" => "active",
-            "pending" => "pending",
-            "failed" => "failed",
-            _ => unreachable!(),
+            NodeStatus::Done => "done_first_pass",
+            NodeStatus::Cancelled if n.intervals.is_empty() => "cancelled_unclaimed",
+            NodeStatus::Cancelled => "cancelled_after_claim",
+            NodeStatus::Active => "active",
+            NodeStatus::Pending => "pending",
+            NodeStatus::Failed => "failed",
         };
         v[key] = json!(v[key].as_u64().unwrap() + 1);
-        if n.record.status.as_str() == "done" {
+        if n.record.status == NodeStatus::Done {
             v["done_total"] = json!(v["done_total"].as_u64().unwrap() + 1);
         }
     }
     v
+}
+fn source(path: &Path) -> Value {
+    json!({
+        "state_dir": path.to_string_lossy(),
+        "db_path": path.join(db::DB_FILENAME).to_string_lossy(),
+        "schema_version": db::CURRENT_SCHEMA_VERSION,
+    })
 }
 fn interval_summary(items: &[&Item]) -> Value {
     let names = [
@@ -213,7 +220,16 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         [&args.run],
         db::ask_from_row,
     )?;
-    let notes: Vec<NoteRecord> = db::query(&tx,"SELECT n.*, EXISTS(SELECT 1 FROM notes s WHERE s.supersedes_note_id=n.id) AS superseded FROM notes n WHERE n.run_id=?1 ORDER BY n.rowid",[&args.run],db::note_from_row)?;
+    let (notes, successors): (Vec<NoteRecord>, Vec<Option<String>>) = db::query(
+        &tx,
+        "SELECT n.*, EXISTS(SELECT 1 FROM notes s WHERE s.supersedes_note_id=n.id) AS superseded, \
+         (SELECT s.id FROM notes s WHERE s.supersedes_note_id=n.id) AS superseded_by_note_id \
+         FROM notes n WHERE n.run_id=?1 ORDER BY n.rowid",
+        [&args.run],
+        |r| Ok((db::note_from_row(r)?, r.get("superseded_by_note_id")?)),
+    )?
+    .into_iter()
+    .unzip();
     let mut events: Vec<Event> = db::query(
         &tx,
         "SELECT * FROM events WHERE run_id=?1 ORDER BY seq",
@@ -237,10 +253,22 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
     let start = millis(&run.created_at)?;
     let mut cutoff = start;
     let mut cutoff_at = run.created_at.clone();
-    for t in events
+    for e in &mut events {
+        let ms = millis(&e.at)?;
+        e.offset = ms - start;
+        if ms > cutoff {
+            cutoff = ms;
+            cutoff_at = e.at.clone();
+        }
+    }
+    for (n, _) in &rows {
+        if let Some(claimed_at) = &n.claimed_at {
+            millis(claimed_at)?;
+        }
+    }
+    for t in rows
         .iter()
-        .map(|e| &e.at)
-        .chain(rows.iter().map(|(n, _)| &n.updated_at))
+        .map(|(n, _)| &n.updated_at)
         .chain(asks.iter().map(|a| &a.created_at))
         .chain(asks.iter().filter_map(|a| a.answered_at.as_ref()))
         .chain(notes.iter().map(|n| &n.created_at))
@@ -252,9 +280,6 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         }
     }
     let wall = (cutoff - start).max(0);
-    for e in &mut events {
-        e.offset = millis(&e.at)? - start;
-    }
     let mut items: Vec<Item> = rows
         .into_iter()
         .map(|(record, key)| Item {
@@ -273,10 +298,27 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         .enumerate()
         .map(|(i, n)| (n.record.id.clone(), i))
         .collect();
+    let root_index = *index
+        .get(&run.root_node_id)
+        .ok_or_else(|| bad("run root missing"))?;
     for i in 0..items.len() {
-        if let Some(p) = items[i].record.parent_id.clone() {
-            let pi = *index.get(&p).ok_or_else(|| bad("node parent missing"))?;
-            let id = items[i].record.id.clone();
+        let node = &items[i].record;
+        if i == root_index {
+            if node.parent_id.is_some() || node.depth != 0 {
+                return Err(bad("run root must have no parent and depth zero"));
+            }
+        } else {
+            let parent = node
+                .parent_id
+                .as_ref()
+                .ok_or_else(|| bad("non-root node missing parent"))?;
+            let pi = *index
+                .get(parent)
+                .ok_or_else(|| bad("node parent missing"))?;
+            if node.depth.checked_sub(1) != Some(items[pi].record.depth) {
+                return Err(bad("node depth must be one greater than its parent"));
+            }
+            let id = node.id.clone();
             items[pi].children.push(id);
         }
     }
@@ -303,9 +345,7 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         ) {
             let id = id.ok_or_else(|| bad("contract event missing node"))?;
             let version = number(&e.data, "contract_version")?;
-            field(&e.data, "contract")?
-                .as_object()
-                .ok_or_else(|| bad("invalid contract payload"))?;
+            text(field(&e.data, "contract")?, "goal")?;
             items[*index.get(id).ok_or_else(||bad("unknown event node"))?].contracts.push(json!({"event_seq":e.seq,"contract_version":version,"event_type":e.kind,"actor_node_id":e.actor,"created_at":e.at}));
         }
         if matches!(e.kind.as_str(), "contract_amended" | "deps_amended") {
@@ -326,6 +366,7 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         if e.kind == "node_reported" {
             let id = id.ok_or_else(|| bad("report missing node"))?;
             let report = field(&e.data, "report")?;
+            text(report, "summary")?;
             let status = text(report, "status")?;
             let has = !array(report, "outputs")?.is_empty();
             let outcome = match status {
@@ -440,13 +481,10 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         }
     }
     let mut trace_notes = vec![];
-    for note in &notes {
+    for (note, successor) in notes.iter().zip(&successors) {
         let (rel, hops) = relation(&items, &index, &note.node_id, &note.author_node_id)?;
         let mut v = serde_json::to_value(note).unwrap();
-        v["superseded_by_note_id"] = json!(notes
-            .iter()
-            .find(|n| n.supersedes_note_id.as_deref() == Some(note.id.as_str()))
-            .map(|n| &n.id));
+        v["superseded_by_note_id"] = json!(successor);
         v["author_relation"] = json!(rel);
         v["relation_hops"] = json!(hops);
         v["created_offset_ms"] = json!(millis(&note.created_at)? - start);
@@ -517,7 +555,25 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
             millis(&n.record.updated_at)? - start
         };
         let ids: BTreeSet<&str> = members.iter().map(|x| x.record.id.as_str()).collect();
-        branches.push(json!({"node_id":n.record.id,"idempotency_key":n.key,"goal":n.record.contract.goal,"status":n.record.status,"attempt":n.record.attempt,"contract_version":n.record.contract_version,"is_leaf":n.children.is_empty(),"descendant_count":members.len()-1,"created_offset_ms":created,"span_end_offset_ms":end,"wall_ms":(end-created).max(0),"is_open":is_open,"retry_total":members.iter().map(|x|x.record.retry_count as usize).sum::<usize>(),"ancestor_note_count":trace_notes.iter().filter(|x|ids.contains(x["node_id"].as_str().unwrap()) && x["author_relation"]=="ancestor").count(),"amendment_count":amendments.iter().filter(|x|ids.contains(x["node_id"].as_str().unwrap())).count(),"leaf_outcomes":outcomes(&branch_leaves),"leaf_claim_intervals":interval_summary(&branch_leaves)}));
+        branches.push(json!({
+            "node_id": n.record.id,
+            "idempotency_key": n.key,
+            "goal": n.record.contract.goal,
+            "status": n.record.status,
+            "attempt": n.record.attempt,
+            "contract_version": n.record.contract_version,
+            "is_leaf": n.children.is_empty(),
+            "descendant_count": members.len() - 1,
+            "created_offset_ms": created,
+            "span_end_offset_ms": end,
+            "wall_ms": (end - created).max(0),
+            "is_open": is_open,
+            "retry_total": members.iter().map(|x|x.record.retry_count as usize).sum::<usize>(),
+            "ancestor_note_count": trace_notes.iter().filter(|x|ids.contains(x["node_id"].as_str().unwrap()) && x["author_relation"]=="ancestor").count(),
+            "amendment_count": amendments.iter().filter(|x|ids.contains(x["node_id"].as_str().unwrap())).count(),
+            "leaf_outcomes": outcomes(&branch_leaves),
+            "leaf_claim_intervals": interval_summary(&branch_leaves),
+        }));
     }
     let longest = branches
         .iter()
@@ -532,22 +588,112 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         ask_summary[&key] = json!(ask_summary[&key].as_i64().unwrap() + ms);
         ask_summary["total_wait_ms"] = json!(ask_summary["total_wait_ms"].as_i64().unwrap() + ms);
     }
-    let summary = json!({"leaf_outcomes":outcomes(&leaves),"leaf_claim_intervals":interval_summary(&leaves),"open_claim_interval_count":items.iter().flat_map(|n|&n.intervals).filter(|i|i["outcome"]=="open").count(),"claim_concurrency":{"scope":"non_root_leaf_claim_intervals","peak":peak,"peak_at":peak_at,"peak_offset_ms":peak_offset},"longest_branch":longest,"asks":ask_summary,"notes":{"total":notes.len(),"active":notes.iter().filter(|n|!n.superseded).count(),"superseded":notes.iter().filter(|n|n.superseded).count(),"ancestor_mounted":trace_notes.iter().filter(|n|n["author_relation"]=="ancestor").count()},"amendments":{"total":amendments.len(),"contract_amended":amendments.iter().filter(|a|a["event_type"]=="contract_amended").count(),"deps_amended":amendments.iter().filter(|a|a["event_type"]=="deps_amended").count()},"dependencies":{"current_edges":deps.len()},"events":{"total":events.len()},"retries":{"total_node_retries":items.iter().map(|n|n.record.retry_count as usize).sum::<usize>(),"nodes_retried":items.iter().filter(|n|n.record.retry_count>0).count()}});
-    let trace_nodes:Vec<Value>=items.iter().map(|n|->Result<Value,VlvError>{Ok(json!({"node_id":n.record.id,"run_id":n.record.run_id,"parent_id":n.record.parent_id,"depth":n.record.depth,"branch_id":n.branch,"child_ids":n.children,"is_root":n.record.parent_id.is_none(),"is_leaf":n.children.is_empty(),"status":n.record.status,"attempt":n.record.attempt,"retry_count":n.record.retry_count,"contract_version":n.record.contract_version,"idempotency_key":n.key,"contract":n.record.contract,"last_report":n.record.last_report,"last_report_attempt":n.record.last_report_attempt,"last_report_matches_current_attempt":n.record.last_report_attempt.map(|x|x==n.record.attempt).unwrap_or(false),"claimed_at":n.record.claimed_at,"created_at":n.record.created_at,"updated_at":n.record.updated_at,"created_offset_ms":millis(&n.record.created_at)?-start,"updated_offset_ms":millis(&n.record.updated_at)?-start,"dep_ids":n.deps,"claim_count":n.intervals.len(),"intervals":n.intervals,"contract_revisions":n.contracts,"report_revisions":n.reports}))}).collect::<Result<_,_>>()?;
+    let summary = json!({
+        "leaf_outcomes": outcomes(&leaves),
+        "leaf_claim_intervals": interval_summary(&leaves),
+        "open_claim_interval_count": items.iter().flat_map(|n|&n.intervals).filter(|i|i["outcome"]=="open").count(),
+        "claim_concurrency": {
+            "scope": "non_root_leaf_claim_intervals", "peak": peak,
+            "peak_at": peak_at, "peak_offset_ms": peak_offset,
+        },
+        "longest_branch": longest,
+        "asks": ask_summary,
+        "notes": {
+            "total": notes.len(), "active": notes.iter().filter(|n| !n.superseded).count(),
+            "superseded": notes.iter().filter(|n| n.superseded).count(),
+            "ancestor_mounted": trace_notes.iter().filter(|n| n["author_relation"] == "ancestor").count(),
+        },
+        "amendments": {
+            "total": amendments.len(),
+            "contract_amended": amendments.iter().filter(|a| a["event_type"] == "contract_amended").count(),
+            "deps_amended": amendments.iter().filter(|a| a["event_type"] == "deps_amended").count(),
+        },
+        "dependencies": {"current_edges": deps.len()},
+        "events": {"total": events.len()},
+        "retries": {
+            "total_node_retries": items.iter().map(|n| n.record.retry_count as usize).sum::<usize>(),
+            "nodes_retried": items.iter().filter(|n| n.record.retry_count > 0).count(),
+        },
+    });
+    let trace_nodes: Vec<Value> = items
+        .iter()
+        .map(|n| -> Result<Value, VlvError> {
+            Ok(json!({
+                "node_id": n.record.id,
+                "run_id": n.record.run_id,
+                "parent_id": n.record.parent_id,
+                "depth": n.record.depth,
+                "branch_id": n.branch,
+                "child_ids": n.children,
+                "is_root": n.record.parent_id.is_none(),
+                "is_leaf": n.children.is_empty(),
+                "status": n.record.status,
+                "attempt": n.record.attempt,
+                "retry_count": n.record.retry_count,
+                "contract_version": n.record.contract_version,
+                "idempotency_key": n.key,
+                "contract": n.record.contract,
+                "last_report": n.record.last_report,
+                "last_report_attempt": n.record.last_report_attempt,
+                "last_report_matches_current_attempt": n.record.last_report_attempt.map(|x| x == n.record.attempt).unwrap_or(false),
+                "claimed_at": n.record.claimed_at,
+                "created_at": n.record.created_at,
+                "updated_at": n.record.updated_at,
+                "created_offset_ms": millis(&n.record.created_at)? - start,
+                "updated_offset_ms": millis(&n.record.updated_at)? - start,
+                "dep_ids": n.deps,
+                "claim_count": n.intervals.len(),
+                "intervals": n.intervals,
+                "contract_revisions": n.contracts,
+                "report_revisions": n.reports,
+            }))
+        })
+        .collect::<Result<_, _>>()?;
     let trace_events:Vec<Value>=events.iter().map(|e|json!({"event_seq":e.seq,"run_id":run.id,"node_id":e.node,"event_type":e.kind,"actor_node_id":e.actor,"created_at":e.at,"offset_ms":e.offset,"data":e.data})).collect();
-    let root = &items[*index
-        .get(&run.root_node_id)
-        .ok_or_else(|| bad("run root missing"))?];
+    let root = &items[root_index];
     let path = std::fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
     Ok(output(
         "trace",
-        json!({"source":{"state_dir":path,"db_path":path.join(db::DB_FILENAME),"schema_version":db::CURRENT_SCHEMA_VERSION},"observed_at":db::now_rfc3339(),"run":{"run_id":run.id,"root_node_id":run.root_node_id,"root_status":root.record.status,"workspace":run.workspace,"max_depth":run.max_depth,"created_at":run.created_at},"window":{"start_at":run.created_at,"last_event_seq":last_seq,"last_event_at":last_at,"cutoff_at":cutoff_at,"wall_ms":wall,"duration_unit":"ms"},"tree":tree,"summary":summary,"branches":branches,"nodes":trace_nodes,"dependencies":deps.iter().map(|(n,d)|json!({"node_id":n,"depends_on_node_id":d})).collect::<Vec<_>>(),"amendments":amendments,"asks":trace_asks,"notes":trace_notes,"events":trace_events}),
+        json!({
+            "source": source(&path),
+            "observed_at": db::now_rfc3339(),
+            "run": {
+                "run_id": run.id, "root_node_id": run.root_node_id,
+                "root_status": root.record.status, "workspace": run.workspace,
+                "max_depth": run.max_depth, "created_at": run.created_at,
+            },
+            "window": {
+                "start_at": run.created_at, "last_event_seq": last_seq, "last_event_at": last_at,
+                "cutoff_at": cutoff_at, "wall_ms": wall, "duration_unit": "ms",
+            },
+            "tree": tree,
+            "summary": summary,
+            "branches": branches,
+            "nodes": trace_nodes,
+            "dependencies": deps.iter().map(|(n,d)|json!({"node_id": n,"depends_on_node_id": d})).collect::<Vec<_>>(),
+            "amendments": amendments,
+            "asks": trace_asks,
+            "notes": trace_notes,
+            "events": trace_events,
+        }),
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn source_handles_non_utf8_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bad-\xff"));
+        let value = source(path);
+        assert_eq!(value["state_dir"], "/tmp/bad-\u{fffd}");
+        assert_eq!(
+            value["db_path"],
+            format!("/tmp/bad-\u{fffd}/{}", db::DB_FILENAME)
+        );
+    }
     #[test]
     fn timestamps() {
         assert!(millis(&db::now_rfc3339()).is_ok());
