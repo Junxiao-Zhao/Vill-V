@@ -10,7 +10,7 @@ Current paired release: **`0.1.0-beta.4`** (`vlv` binary + `skills/` family).
 
 > **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. `0.1.0-beta.2` and `0.1.0-beta.3` runs (schema v3) continue in place under the `0.1.0-beta.4` pair; `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
 
-**Dependencies**: Git, Rust/Cargo, and POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). Optional: `bash` and `jq` (Quick Start).
+**Dependencies**: Git, Rust/Cargo, and POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). Optional: `bash` and `jq` (Quick Start); Python 3 stdlib (only for `skills/reflexivity/scripts/compare.py`).
 
 Build from source and verify the pairing:
 
@@ -27,7 +27,7 @@ export VLV="$PWD/skills/villv/bin/vlv"
 
 Confirm `--version` prints `0.1.0-beta.4`, `show --help` lists `--brief`, and `trace --help` lists `--run` and `--html`. After exporting `VLV_BIN` and `VLV` above, you can switch to any directory and run Quick Start verbatim.
 
-To install the skill family, copy or symlink `skills/villv/` and the 6 sibling skill directories (`parallel-work`, `pipeline`, `review-loop`, `best-of-n`, `hypothesis-testing`, `research-loop`) side-by-side into your agent's skills root so all relative `../villv/...` and `../<member>/SKILL.md` links resolve cleanly. The 6 standalone pattern skills depend on the sibling `villv/` directory (launcher `bin/vlv`, `references/execution.md`, `adapters.md`, and `references/cli-reference.md`). Build or install the matching `vlv` binary separately and place it on `PATH` or point `VLV_BIN` to it. (For lookup order, environment variables, SQLite details, and schema rules, see [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables).)
+To install the skill family, copy or symlink `skills/villv/` and the 7 sibling skill directories (`parallel-work`, `pipeline`, `review-loop`, `best-of-n`, `hypothesis-testing`, `research-loop`, and explicit-request-only `reflexivity` with `allow_implicit_invocation: false`) side-by-side into your agent's skills root so all relative `../villv/...` and `../<member>/SKILL.md` links resolve cleanly. The 6 standalone pattern skills depend on the sibling `villv/` directory (launcher `bin/vlv`, `references/execution.md`, `adapters.md`, and `references/cli-reference.md`); `reflexivity` uses `bin/vlv`, `references/execution.md`, and `references/cli-reference.md`. Build or install the matching `vlv` binary separately and place it on `PATH` or point `VLV_BIN` to it. (For lookup order, environment variables, SQLite details, and schema rules, see [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables).)
 
 > **Optional host startup guidance:** If you want deterministic per-session entry checks (keeping simple tasks inline, deferring to matching domain skills, or selecting a Vill-V family skill), add a lightweight note to your own host startup instructions. Vill-V does not modify host configs or hooks and does not guarantee every host auto-loads skills from descriptions alone.
 
@@ -92,6 +92,7 @@ Check first whether zero selections can satisfy delivery: use [research-loop](sk
 | [best-of-n](skills/best-of-n/SKILL.md) | Independent candidates scored against one rubric to pick a winner |
 | [hypothesis-testing](skills/hypothesis-testing/SKILL.md) | Competing hypotheses sharing findings and dynamic dead-end pruning when delivery requires validated solution(s) |
 | [research-loop](skills/research-loop/SKILL.md) | Evidence steers the next round or stopping point (zero selections allowed) |
+| [reflexivity](skills/reflexivity/SKILL.md) | Explicit request only: review user-selected Vill-V run records, falsify assumptions, and distill or revise domain skills |
 
 ## Harness Support
 

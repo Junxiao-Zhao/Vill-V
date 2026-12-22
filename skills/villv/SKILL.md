@@ -1,6 +1,6 @@
 ---
 name: villv
-description: Entry point for the Vill-V multi-agent orchestration family and already-dispatched vlv worker briefs (Load skill villv.). Use to choose or combine structured collaboration skills (parallel-work, pipeline, review-loop, best-of-n, hypothesis-testing, research-loop) when work needs durable task state, parallel fan-out, staged dependencies, bounded review, or resumable human gates via vlv CLI. Do not invoke or run vlv init for simple single-session tasks that one agent can complete directly.
+description: Entry point for the Vill-V multi-agent orchestration family and already-dispatched vlv worker briefs (Load skill villv.). Use to choose or combine structured collaboration skills (parallel-work, pipeline, review-loop, best-of-n, hypothesis-testing, research-loop) when work needs durable task state, parallel fan-out, staged dependencies, bounded review, or resumable human gates via vlv CLI; also lists explicit-request-only reflexivity for user-selected run retrospectives. Do not invoke or run vlv init for simple single-session tasks that one agent can complete directly.
 ---
 
 # Vill-V — Multi-Agent Orchestration Family
@@ -29,6 +29,7 @@ Check first whether zero selections can satisfy delivery: use [`research-loop`](
 | [`best-of-n`](../best-of-n/SKILL.md) | Independent candidates scored against one rubric to pick a winner (zero-qualifying fails) | Shared dead-end boards or valid negative exits |
 | [`hypothesis-testing`](../hypothesis-testing/SKILL.md) | Competing hypotheses sharing findings and dynamic dead-end pruning when delivery requires validated solution(s) | Independent scoring or valid zero-selection exits |
 | [`research-loop`](../research-loop/SKILL.md) | Evidence steers the next round or stopping point; a justified zero-selection/negative result satisfies `done` | Work requiring a winning candidate to succeed |
+| [`reflexivity`](../reflexivity/SKILL.md) | Explicit request only: review user-selected Vill-V run records, falsify assumptions, and distill or revise domain skills | Live task orchestration, unrequested history scanning, or implicit invocation |
 
 ## 3. Shared Protocol & Reference Routing (Load on Demand)
 

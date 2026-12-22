@@ -1,0 +1,6 @@
+interface:
+  display_name: "Reflexivity"
+  short_description: "Distill domain skills from selected Vill-V runs"
+  default_prompt: "Use $reflexivity to analyze the Vill-V runs I select, distill reusable organizational rules, and check transfer to an unseen task."
+policy:
+  allow_implicit_invocation: false
