@@ -76,7 +76,7 @@ flowchart TB
 
 ## Installation
 
-Current paired release: **`0.1.0-beta.5`** (`vlv` binary + `skills/` family, SQLite `user_version = 4`, `vlv_schema = "vlv/v0.1.0-beta.1"`).
+Current paired release: **`0.1.0-beta.5`** (`vlv` binary + `skills/` family, SQLite `user_version = 4`).
 
 > **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. New runs start on schema v4 (`vlv resource` pools/cooldowns/leases, `run_active_nodes` in `next`, and trace resource summaries). `0.1.0-beta.5` reads v3 runs (`0.1.0-beta.2`–`0.1.0-beta.4`) read-only (`show`, `tree`, `trace`, `next`, `note list`, `resource status`) without mutating them; writes against v3 continue under paired `0.1.0-beta.4` binaries. `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
 
@@ -157,7 +157,7 @@ CONTRACT_VERSION="$(jq -er '.data.contract_version' <<<"$RESUME")"
 
 ## Harness Support
 
-Supports **T3 Code**, **Claude Code**, **Codex CLI**, and **Antigravity**.
+Vill-V is decoupled from any specific agent harness: `vlv` stores zero host handles, so it works with **any** harness that can run shell commands and dispatch or resume agent sessions. Ready-made capability mappings are included for **T3 Code**, **Claude Code**, **Codex CLI**, and **Antigravity**.
 
 - Use `init --max-depth 1` when `root` dispatches and accepts workers directly.
 - When stage leads dispatch workers and accept their results, prefer nested dispatch if [both nesting preconditions](skills/villv/adapters.md#1-topology-contract) hold. Use `init --max-depth <n>` with `n > 1` to cover the deepest planned node. Check concurrency limits for the dispatch method you will use.
