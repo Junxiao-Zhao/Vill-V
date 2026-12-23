@@ -26,6 +26,7 @@ pub const DEFAULT_TIER_ORDER: &[&str] = &["light", "standard", "strong"];
 pub(crate) struct ProviderRow {
     pub provider_id: String,
     pub disabled: bool,
+    pub priority: i32,
     pub filter_mode: ResourceFilterMode,
     pub patterns: Vec<String>,
     pub updated_at: String,
@@ -227,14 +228,14 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
     let mut providers = BTreeMap::new();
     for row in db::query(
         conn,
-        "SELECT provider_id, disabled, filter_mode, patterns_json, updated_at
-         FROM resource_providers WHERE run_id = ?1 ORDER BY provider_id",
+        "SELECT provider_id, disabled, priority, filter_mode, patterns_json, updated_at
+         FROM resource_providers WHERE run_id = ?1 ORDER BY priority, provider_id",
         [run_id],
         |r| {
             let mode_str: String = r.get("filter_mode")?;
             let filter_mode = mode_str.parse::<ResourceFilterMode>().map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
-                    2,
+                    3,
                     rusqlite::types::Type::Text,
                     Box::new(e),
                 )
@@ -242,6 +243,7 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
             Ok(ProviderRow {
                 provider_id: r.get("provider_id")?,
                 disabled: r.get::<_, i64>("disabled")? != 0,
+                priority: r.get("priority")?,
                 filter_mode,
                 patterns: db::json_column(r, "patterns_json")?,
                 updated_at: r.get("updated_at")?,
@@ -553,9 +555,7 @@ fn require_actor<'a>(actor: Option<&'a str>, command: &str) -> Result<&'a str, V
     })
 }
 
-fn validate_policy_input(
-    input: &ResourcePolicyInput,
-) -> Result<(Vec<String>, BTreeMap<String, Vec<String>>), VlvError> {
+fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, VlvError> {
     let tier_order = match &input.tier_order {
         Some(list) => {
             if list.is_empty() {
@@ -637,7 +637,6 @@ fn validate_policy_input(
         }
     }
 
-    let mut resolved_prefers = BTreeMap::new();
     for (role_name, role) in &input.roles {
         if role_name.trim().is_empty() {
             return Err(VlvError::usage(
@@ -656,45 +655,70 @@ fn validate_policy_input(
                 ));
             }
         }
-        let mut expanded = Vec::new();
-        let mut seen_ids = HashSet::new();
         for pref in &role.prefer {
-            if input.resources.contains_key(pref) {
-                if seen_ids.insert(pref.clone()) {
-                    expanded.push(pref.clone());
-                }
-                continue;
-            }
-            let mut matched: Vec<(i32, std::cmp::Reverse<u32>, &str)> = input
+            let matches_resource = input.resources.contains_key(pref);
+            let matches_model = input
                 .resources
-                .iter()
-                .filter(|(_, r)| r.model.as_deref() == Some(pref.as_str()))
-                .map(|(rid, r)| {
-                    let prio = r
-                        .provider
-                        .as_deref()
-                        .and_then(|pid| input.providers.get(pid))
-                        .map_or(DEFAULT_PROVIDER_PRIORITY, |p| p.priority);
-                    (prio, std::cmp::Reverse(r.capacity), rid.as_str())
-                })
-                .collect();
-            if matched.is_empty() {
+                .values()
+                .any(|r| r.model.as_deref() == Some(pref.as_str()));
+            if !matches_resource && !matches_model {
                 return Err(VlvError::usage(
-                    format!("role {role_name:?} references unknown resource or model {pref:?} in prefer"),
+                    format!(
+                        "role {role_name:?} references unknown resource or model {pref:?} in prefer"
+                    ),
                     json!({"role_name": role_name, "resource_id": pref}),
                 ));
             }
-            matched.sort();
-            for (_, _, rid) in matched {
-                if seen_ids.insert(rid.to_owned()) {
-                    expanded.push(rid.to_owned());
-                }
-            }
         }
-        resolved_prefers.insert(role_name.clone(), expanded);
     }
 
-    Ok((tier_order, resolved_prefers))
+    Ok(tier_order)
+}
+
+fn expand_role_prefer(pool: &PoolState, role: &RoleRow, now_ms: i64) -> Vec<String> {
+    let mut expanded = Vec::new();
+    let mut seen = HashSet::new();
+    for pref in &role.prefer {
+        if pool.resources.contains_key(pref) {
+            if seen.insert(pref.clone()) {
+                expanded.push(pref.clone());
+            }
+            continue;
+        }
+        let mut matched: Vec<(i32, std::cmp::Reverse<usize>, usize, std::cmp::Reverse<u32>, &str)> =
+            pool.resources
+                .values()
+                .filter(|r| r.model.as_deref() == Some(pref.as_str()))
+                .map(|r| {
+                    let prio = r
+                        .provider_id
+                        .as_deref()
+                        .and_then(|pid| pool.providers.get(pid))
+                        .map_or(DEFAULT_PROVIDER_PRIORITY, |p| p.priority);
+                    let eff = evaluate_resource(pool, r, now_ms);
+                    (
+                        prio,
+                        std::cmp::Reverse(eff.available_slots),
+                        eff.active_leases,
+                        std::cmp::Reverse(r.capacity),
+                        r.resource_id.as_str(),
+                    )
+                })
+                .collect();
+        if matched.is_empty() {
+            if seen.insert(pref.clone()) {
+                expanded.push(pref.clone());
+            }
+            continue;
+        }
+        matched.sort();
+        for (_, _, _, _, rid) in matched {
+            if seen.insert(rid.to_owned()) {
+                expanded.push(rid.to_owned());
+            }
+        }
+    }
+    expanded
 }
 
 pub fn cmd_set(
@@ -703,7 +727,7 @@ pub fn cmd_set(
     args: ResourceSetArgs,
 ) -> Result<CommandOutput, VlvError> {
     let policy: ResourcePolicyInput = read_json(&args.file, "resource_policy")?;
-    let (tier_order, resolved_prefers) = validate_policy_input(&policy)?;
+    let tier_order = validate_policy_input(&policy)?;
 
     let mut conn = db::open_db_existing(state_dir)?;
     db::with_write_tx(&mut conn, |tx| {
@@ -771,12 +795,13 @@ pub fn cmd_set(
                 (ResourceFilterMode::None, &[][..])
             };
             tx.execute(
-                "INSERT INTO resource_providers(run_id, provider_id, disabled, filter_mode, patterns_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO resource_providers(run_id, provider_id, disabled, priority, filter_mode, patterns_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     run.id,
                     pid,
                     i64::from(p.disabled),
+                    p.priority,
                     mode.as_str(),
                     json!(patterns).to_string(),
                     now
@@ -833,10 +858,6 @@ pub fn cmd_set(
 
         tx.execute("DELETE FROM resource_roles WHERE run_id = ?1", [&run.id])?;
         for (role_name, role) in &policy.roles {
-            let resolved = resolved_prefers
-                .get(role_name)
-                .map(Vec::as_slice)
-                .unwrap_or(role.prefer.as_slice());
             tx.execute(
                 "INSERT INTO resource_roles(run_id, role_name, min_tier, prefer_json, allow_scarce,
                                             heterogeneous, on_exhausted, updated_at)
@@ -845,7 +866,7 @@ pub fn cmd_set(
                     run.id,
                     role_name,
                     role.min_tier,
-                    json!(resolved).to_string(),
+                    json!(role.prefer).to_string(),
                     i64::from(role.allow_scarce),
                     i64::from(role.heterogeneous),
                     role.on_exhausted.as_str(),
@@ -1045,13 +1066,15 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
         args.resource.as_deref(),
         args.node.as_deref(),
     );
-    let providers: Vec<Value> = pool
-        .providers
-        .values()
+    let mut provider_list: Vec<&ProviderRow> = pool.providers.values().collect();
+    provider_list.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.provider_id.cmp(&b.provider_id)));
+    let providers: Vec<Value> = provider_list
+        .into_iter()
         .map(|p| {
             json!({
                 "provider_id": p.provider_id,
                 "disabled": p.disabled,
+                "priority": p.priority,
                 "filter_mode": p.filter_mode,
                 "patterns": p.patterns,
                 "updated_at": p.updated_at,
@@ -1090,6 +1113,7 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
                 "role_name": r.role_name,
                 "min_tier": r.min_tier,
                 "prefer": r.prefer,
+                "resolved_prefer": expand_role_prefer(&pool, r, now_ms),
                 "allow_scarce": r.allow_scarce,
                 "heterogeneous": r.heterogeneous,
                 "on_exhausted": r.on_exhausted,
@@ -1321,7 +1345,8 @@ fn evaluate_select<'a>(
     let mut skipped = Vec::new();
     let mut next_expiry: Option<(i64, String)> = None;
 
-    for pref_id in &role.prefer {
+    let resolved_prefer = expand_role_prefer(pool, role, now_ms);
+    for pref_id in &resolved_prefer {
         let Some(res) = pool.resources.get(pref_id) else {
             skipped.push(json!({"resource_id": pref_id, "reason": "not_found"}));
             continue;

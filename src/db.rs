@@ -111,6 +111,7 @@ CREATE TABLE resource_providers (
     run_id TEXT NOT NULL REFERENCES runs(id),
     provider_id TEXT NOT NULL,
     disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)),
+    priority INTEGER NOT NULL DEFAULT 100,
     filter_mode TEXT NOT NULL CHECK(filter_mode IN ('none','allowlist','denylist')),
     patterns_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL,

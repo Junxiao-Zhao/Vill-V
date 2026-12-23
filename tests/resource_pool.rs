@@ -827,15 +827,20 @@ fn orthogonal_model_and_provider_priority_expansion() {
             "prov-tie-b": { "priority": 15 }
         },
         "resources": {
-            "low-m1":  { "provider": "prov-low",   "model": "model-1", "tier": "strong", "capacity": 2 },
-            "high-m1": { "provider": "prov-high",  "model": "model-1", "tier": "strong", "capacity": 4 },
-            "tie-a-m2": { "provider": "prov-tie-a", "model": "model-2", "tier": "strong", "capacity": 1 },
-            "tie-b-m2": { "provider": "prov-tie-b", "model": "model-2", "tier": "strong", "capacity": 3 }
+            "low-m1":   { "provider": "prov-low",   "model": "model-1", "tier": "strong", "capacity": 2 },
+            "high-m1":  { "provider": "prov-high",  "model": "model-1", "tier": "strong", "capacity": 2 },
+            "tie-a-m2": { "provider": "prov-tie-a", "model": "model-2", "tier": "strong", "capacity": 2 },
+            "tie-b-m2": { "provider": "prov-tie-b", "model": "model-2", "tier": "strong", "capacity": 2 }
         },
         "roles": {
             "review": {
                 "min_tier": "strong",
                 "prefer": ["model-1", "model-2"],
+                "on_exhausted": "pause_wait"
+            },
+            "tie_only": {
+                "min_tier": "strong",
+                "prefer": ["model-2"],
                 "on_exhausted": "pause_wait"
             },
             "pinned": {
@@ -850,26 +855,74 @@ fn orthogonal_model_and_provider_priority_expansion() {
         &serde_json::to_string(&policy).unwrap(),
     );
 
-    // Check resolved prefer ordering in status:
-    // model-1 -> high-m1 (prio 10) before low-m1 (prio 20)
-    // model-2 -> tie-b-m2 (prio 15, cap 3) before tie-a-m2 (prio 15, cap 1)
+    // Provider priority is persisted and exposed in resource status
     let st = c.ok(&["resource", "status"]);
+    let providers = st["providers"].as_array().unwrap();
+    let prios: Vec<(&str, i64)> = providers
+        .iter()
+        .map(|p| (p["provider_id"].as_str().unwrap(), p["priority"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        prios,
+        vec![
+            ("prov-high", 10),
+            ("prov-tie-a", 15),
+            ("prov-tie-b", 15),
+            ("prov-low", 20),
+        ]
+    );
+
+    // Roles preserve raw declared prefer AND expose live resolved_prefer
     let roles = st["roles"].as_array().unwrap();
     let review = roles.iter().find(|r| r["role_name"] == "review").unwrap();
+    assert_eq!(review["prefer"], json!(["model-1", "model-2"]));
     assert_eq!(
-        review["prefer"],
-        json!(["high-m1", "low-m1", "tie-b-m2", "tie-a-m2"])
+        review["resolved_prefer"],
+        json!(["high-m1", "low-m1", "tie-a-m2", "tie-b-m2"])
     );
     // Pinned exact resource_id takes precedence and deduplicates against subsequent model expansion
     let pinned = roles.iter().find(|r| r["role_name"] == "pinned").unwrap();
-    assert_eq!(pinned["prefer"], json!(["low-m1", "high-m1"]));
+    assert_eq!(pinned["prefer"], json!(["low-m1", "model-1"]));
+    assert_eq!(pinned["resolved_prefer"], json!(["low-m1", "high-m1"]));
 
-    // Select picks high-m1 first; cooling down prov-high automatically fails over to low-m1 (same model!)
-    let s1 = c.ok(&["resource", "select", "--role", "review"]);
-    assert_eq!(s1["selected"]["resource_id"], "high-m1");
+    // Spawn two worker nodes to test runtime load-balancing across equal-priority peers vs strict priority ordering
+    let n2 = c.ok(&["spawn", "n1", "--goal", "w1", "--as", "n1"])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let n3 = c.ok(&["spawn", "n1", "--goal", "w2", "--as", "n1"])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Equal-priority peers (prov-tie-a == prov-tie-b == 15) balance dynamically by headroom / active leases
+    let t1 = c.ok(&[
+        "resource", "select", "--role", "tie_only", "--acquire", "--for", &n2, "--as", "n1",
+    ]);
+    assert_eq!(t1["selected"]["resource_id"], "tie-a-m2");
+    let t2 = c.ok(&[
+        "resource", "select", "--role", "tie_only", "--acquire", "--for", &n3, "--as", "n1",
+    ]);
+    assert_eq!(t2["selected"]["resource_id"], "tie-b-m2");
+    c.ok(&["resource", "release", "--all", "--for", &n2, "--as", "n1"]);
+    c.ok(&["resource", "release", "--all", "--for", &n3, "--as", "n1"]);
+
+    // Strictly higher-priority provider (10 < 20) still wins even when partially loaded
+    let h1 = c.ok(&[
+        "resource", "select", "--role", "review", "--acquire", "--for", &n2, "--as", "n1",
+    ]);
+    assert_eq!(h1["selected"]["resource_id"], "high-m1");
+    let h2 = c.ok(&[
+        "resource", "select", "--role", "review", "--acquire", "--for", &n3, "--as", "n1",
+    ]);
+    assert_eq!(h2["selected"]["resource_id"], "high-m1");
+    c.ok(&["resource", "release", "--all", "--for", &n2, "--as", "n1"]);
+    c.ok(&["resource", "release", "--all", "--for", &n3, "--as", "n1"]);
+
+    // Cooling down prov-high automatically fails over to low-m1 (same model!)
     c.ok(&[
         "resource", "cooldown", "prov-high", "--scope", "provider",
-        "--for", "30m", "--reason", "quota", "--as", "n1"
+        "--for", "30m", "--reason", "quota", "--as", "n1",
     ]);
     let s2 = c.ok(&["resource", "select", "--role", "review"]);
     assert_eq!(s2["selected"]["resource_id"], "low-m1");
