@@ -469,6 +469,37 @@ fn scenario_2_quota_group_cooldown_and_probing_cap_one_anti_thundering_herd() {
 
     // Full capacity restored -> Worker 2 can now acquire strong-a
     c.ok(&["resource", "acquire", "strong-a", "--as", &w2, "--attempt", &att2]);
+
+    // Regression M1: explicit --scope resource cooldown on a resource with quota_group is cleared by default --scope auto recover
+    c.ok(&[
+        "resource", "cooldown", "fast-worker", "--scope", "resource", "--for", "1h", "--reason",
+        "single resource limit", "--as", &root,
+    ]);
+    let rec_m1 = c.ok(&["resource", "recover", "fast-worker", "--as", &root]);
+    assert_eq!(rec_m1["scope_type"], "resource");
+    assert_eq!(rec_m1["scope_id"], "fast-worker");
+    assert_eq!(rec_m1["already_available"], false);
+    let st_m1 = c.ok(&["resource", "status", "--resource", "fast-worker"]);
+    assert_eq!(st_m1["resources"][0]["health"], "available");
+
+    // Regression M2: resource set --reset-health emits resource_recovered so trace closes cooldown_intervals
+    c.ok(&[
+        "resource", "cooldown", "strong-b", "--scope", "resource", "--for", "1h", "--reason",
+        "reset test", "--as", &root,
+    ]);
+    c.ok_stdin(
+        &["resource", "set", "--file", "-", "--reset-health", "--as", &root],
+        &sample_policy().to_string(),
+    );
+    let tr_m2 = c.ok(&["trace", "--run", &run]);
+    assert_eq!(tr_m2["summary"]["resources"]["active_cooldowns"], 0);
+    let intervals = tr_m2["summary"]["resources"]["cooldown_intervals"]
+        .as_array()
+        .unwrap();
+    assert!(
+        intervals.iter().all(|i| i["ended_at"].is_string()),
+        "all cooldown intervals must be closed after --reset-health: {intervals:?}"
+    );
 }
 
 #[test]

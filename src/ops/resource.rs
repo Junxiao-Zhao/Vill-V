@@ -722,7 +722,8 @@ pub fn cmd_set(
             ));
         }
 
-        let now = db::now_rfc3339();
+        let now_ms = db::now_epoch_ms();
+        let now = db::format_epoch_ms_rfc3339(now_ms);
         tx.execute(
             "UPDATE runs SET tier_order_json = ?1 WHERE id = ?2",
             params![json!(tier_order).to_string(), run.id],
@@ -818,7 +819,47 @@ pub fn cmd_set(
         }
 
         let reset_cooldowns = if args.reset_health {
-            tx.execute("DELETE FROM resource_cooldowns WHERE run_id = ?1", [&run.id])?
+            let existing_cds: Vec<(String, String, String)> = db::query(
+                tx,
+                "SELECT scope_type, scope_id, cooldown_until
+                 FROM resource_cooldowns WHERE run_id = ?1 ORDER BY scope_type, scope_id",
+                [&run.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let deleted =
+                tx.execute("DELETE FROM resource_cooldowns WHERE run_id = ?1", [&run.id])?;
+            for (scope_type, scope_id, cooldown_until) in &existing_cds {
+                let is_unexpired = db::parse_rfc3339_epoch_ms(cooldown_until)
+                    .is_ok_and(|until_ms| now_ms < until_ms);
+                let cleared_from = if is_unexpired { "cooldown" } else { "probing" };
+                let affected: Vec<&str> = policy
+                    .resources
+                    .iter()
+                    .filter(|(rid, r)| match scope_type.as_str() {
+                        "resource" => rid.as_str() == scope_id.as_str(),
+                        "quota_group" => r.quota_group.as_deref() == Some(scope_id.as_str()),
+                        "provider" => r.provider.as_deref() == Some(scope_id.as_str()),
+                        _ => false,
+                    })
+                    .map(|(rid, _)| rid.as_str())
+                    .collect();
+                db::append_event(
+                    tx,
+                    &run.id,
+                    Some(&actor_node.id),
+                    "resource_recovered",
+                    Some(&actor_node.id),
+                    &json!({
+                        "scope_type": scope_type,
+                        "scope_id": scope_id,
+                        "cleared_from": cleared_from,
+                        "reason": "reset_health",
+                        "affected_resources": affected,
+                    }),
+                    &now,
+                )?;
+            }
+            deleted
         } else {
             0
         };
@@ -1582,7 +1623,8 @@ pub fn cmd_release(
             WriteAction::ResourceRelease,
         )?;
 
-        let now = db::now_rfc3339();
+        let now_ms = db::now_epoch_ms();
+        let now = db::format_epoch_ms_rfc3339(now_ms);
         let leases = if args.all {
             db::release_leases_for_nodes(
                 tx,
@@ -1730,8 +1772,11 @@ pub fn cmd_cooldown(
 ) -> Result<CommandOutput, VlvError> {
     required_text(&args.reason, "--reason")?;
     let actor_id = require_actor(actor, "resource cooldown")?;
-    let now_ms = db::now_epoch_ms();
-    let until_ms = match (&args.until, &args.for_duration) {
+    enum ParsedCooldownTime {
+        Until(i64),
+        For(i64),
+    }
+    let parsed_time = match (&args.until, &args.for_duration) {
         (Some(until), None) => {
             let parsed = db::parse_rfc3339_epoch_ms(until).map_err(|msg| {
                 VlvError::usage(
@@ -1739,23 +1784,9 @@ pub fn cmd_cooldown(
                     json!({"argument": "--until", "value": until}),
                 )
             })?;
-            if parsed <= now_ms {
-                return Err(VlvError::usage(
-                    format!("--until timestamp {until:?} must be in the future"),
-                    json!({"argument": "--until", "value": until}),
-                ));
-            }
-            parsed
+            ParsedCooldownTime::Until(parsed)
         }
-        (None, Some(dur)) => {
-            let delta = parse_duration_ms(dur)?;
-            now_ms.checked_add(delta).ok_or_else(|| {
-                VlvError::usage(
-                    "cooldown duration overflows timestamp range",
-                    json!({"argument": "--for", "value": dur}),
-                )
-            })?
-        }
+        (None, Some(dur)) => ParsedCooldownTime::For(parse_duration_ms(dur)?),
         _ => {
             return Err(VlvError::usage(
                 "resource cooldown requires exactly one of --until <RFC3339> or --for <DURATION>",
@@ -1763,9 +1794,6 @@ pub fn cmd_cooldown(
             ));
         }
     };
-    let until_str = db::format_epoch_ms_rfc3339(until_ms);
-    let now_str = db::format_epoch_ms_rfc3339(now_ms);
-    let remaining_ms = (until_ms - now_ms).max(0);
 
     let mut conn = db::open_db_existing(state_dir)?;
     db::with_write_tx(&mut conn, |tx| {
@@ -1781,9 +1809,53 @@ pub fn cmd_cooldown(
             WriteAction::ResourceCooldown,
         )?;
 
+        let now_ms = db::now_epoch_ms();
+        let until_ms = match parsed_time {
+            ParsedCooldownTime::Until(parsed) => {
+                if parsed <= now_ms {
+                    return Err(VlvError::usage(
+                        format!(
+                            "--until timestamp {:?} must be in the future",
+                            args.until.as_deref().unwrap_or("")
+                        ),
+                        json!({"argument": "--until", "value": args.until}),
+                    ));
+                }
+                parsed
+            }
+            ParsedCooldownTime::For(delta) => now_ms.checked_add(delta).ok_or_else(|| {
+                VlvError::usage(
+                    "cooldown duration overflows timestamp range",
+                    json!({"argument": "--for", "value": args.for_duration}),
+                )
+            })?,
+        };
+        let until_str = db::format_epoch_ms_rfc3339(until_ms);
+        let now_str = db::format_epoch_ms_rfc3339(now_ms);
+        let remaining_ms = (until_ms - now_ms).max(0);
+
         let pool = load_pool_state(tx, &run.id)?;
-        let (scope_type, scope_id, affected) =
-            resolve_cooldown_scope(&pool, &run.id, &args.target, args.scope)?;
+        let (scope_type, scope_id, affected) = if args.scope == CooldownScope::Auto {
+            if let Some(res) = pool.resources.get(&args.target) {
+                if pool
+                    .cooldowns
+                    .iter()
+                    .any(|cd| cd.scope_type == "resource" && cd.scope_id == res.resource_id)
+                {
+                    (
+                        "resource".to_owned(),
+                        res.resource_id.clone(),
+                        vec![res.resource_id.clone()],
+                    )
+                } else {
+                    resolve_cooldown_scope(&pool, &run.id, &args.target, CooldownScope::Auto)?
+                }
+            } else {
+                resolve_cooldown_scope(&pool, &run.id, &args.target, CooldownScope::Auto)?
+            }
+        } else {
+            resolve_cooldown_scope(&pool, &run.id, &args.target, args.scope)?
+        };
 
         tx.execute(
             "INSERT INTO resource_cooldowns(run_id, scope_type, scope_id, health_state, cooldown_until,
@@ -1866,8 +1938,27 @@ pub fn cmd_recover(
         )?;
 
         let pool = load_pool_state(tx, &run.id)?;
-        let (scope_type, scope_id, affected) =
-            resolve_cooldown_scope(&pool, &run.id, &args.target, args.scope)?;
+        let (scope_type, scope_id, affected) = if args.scope == CooldownScope::Auto {
+            if let Some(res) = pool.resources.get(&args.target) {
+                if pool
+                    .cooldowns
+                    .iter()
+                    .any(|cd| cd.scope_type == "resource" && cd.scope_id == res.resource_id)
+                {
+                    (
+                        "resource".to_owned(),
+                        res.resource_id.clone(),
+                        vec![res.resource_id.clone()],
+                    )
+                } else {
+                    resolve_cooldown_scope(&pool, &run.id, &args.target, CooldownScope::Auto)?
+                }
+            } else {
+                resolve_cooldown_scope(&pool, &run.id, &args.target, CooldownScope::Auto)?
+            }
+        } else {
+            resolve_cooldown_scope(&pool, &run.id, &args.target, args.scope)?
+        };
 
         let existing = pool
             .cooldowns
@@ -1958,7 +2049,7 @@ mod tests {
 
     #[test]
     fn glob_matching_handles_wildcards() {
-        assert!(glob_match("*claude*", "claude-sonnet-5-5"));
+        assert!(glob_match("*heavy*", "model-heavy-5"));
         assert!(glob_match("model-?", "model-x"));
         assert!(!glob_match("model-?", "model-xy"));
         assert!(glob_match("*", "anything"));
