@@ -13,25 +13,33 @@ Use the [shared execution protocol](../villv/references/execution.md) and [host 
 
 Start from the user's instructions. Capture the outcomes, evidence of completion, limits and delegated decisions in the root contract or a referenced plan. Reuse explicit choices already made for this task. Clarify only missing decisions that affect the work.
 
-Distinguish permission to investigate, implement, publish and merge. Record any agreed resource limits, permitted alternatives and conditions for using them. A routing preference grants no additional authority. Keep decisions scoped to the work they cover, even when the user answers several questions together.
+Distinguish permission to investigate, implement, publish and merge. Record agreed concurrency (WIP) limits, resource constraints, scarce-pool protection, role capability floors (which roles may degrade and which must pause when no eligible resource remains), permitted alternatives and conditions for using them. A routing preference grants no additional authority. Keep decisions scoped to the work they cover, even when the user answers several questions together.
+
+Validate ambitious deadlines or throughput targets against end-to-end delivery evidence from a small slice before scaling. When a target conflicts with available capacity, downstream bottlenecks or quality gates, challenge it directly with evidence and offer realistic alternatives (narrow scope, relax the schedule or adjust non-core constraints) rather than over-dispatching and hoping. If an aggressive target stands, agree on a rate or budget stop-loss up front.
 
 ## Organize around outcomes
 
-- Give each independent outcome an owner. Delegate only to direct reports, leaving their internal split to them. Keep small decisions inline. Use [parallel-work](../parallel-work/SKILL.md) for independent pieces and [pipeline](../pipeline/SKILL.md) for real prerequisites.
-- Keep the overall goal in view when a lead finishes a batch. Accept the actual artifact and version, then decide what that evidence enables. For a rolling assignment, prepare the next eligible batch while the current one is in review if the inputs and permissions allow it.
+- Give each independent outcome an owner. Delegate and issue instructions only to direct reports, leaving their internal split to them; never send skip-level directives to lower layers. Keep small decisions inline. Use [parallel-work](../parallel-work/SKILL.md) for independent pieces and [pipeline](../pipeline/SKILL.md) for real prerequisites.
+- Match container cost to lifecycle. For high-fan-out or long-running batch coordination, keep the long-lived dispatcher lightweight and spawn single-use high-capability leaves for complex planning, cross-document judgment or adjudication instead of running every callback turn on the most expensive tier.
+- Prove one end-to-end slice before ramping up in waves. Allocate explicit shares of the global concurrency budget across direct leads so sibling branches cannot multiply fan-out independently.
+- Keep the overall goal in view when a lead finishes a batch. Accept the actual artifact and version, then decide what that evidence enables. For a rolling assignment, prepare the next eligible batch while the current one is in review only if inputs, permissions and downstream capacity allow it.
 - Give shared outputs a single integrator. When another branch finds a changed baseline, send the evidence to its owner and recheck the affected conclusions before using them. Keep unrelated work moving.
 
 ## Decide within the mandate
 
-Resolve new situations within the user's delegation. Record a material decision, its authority and its effect in the existing domain record or a `vlv note`. For a [review breaker](../review-loop/SKILL.md#6-parent-adjudication--human-escalation), use the existing parent ruling procedure.
+Resolve new situations within the user's delegation. Record a material decision, its authority and its effect in the existing domain record or a `vlv note` (using `--supersedes` for evolving policies). Propagate routine policy or routing updates through notes for pull-on-callback rather than waking active or idle threads; reserve urgent direct notifications for immediate stops or blocking hazards, sending only a minimal pointer to the updated note without asking for ACK replies. For a [review breaker](../review-loop/SKILL.md#6-parent-adjudication--human-escalation), use the existing parent ruling procedure.
 
 For work beyond the mandate, narrow or defer it, or bring the necessary decision to the user. Respect mandatory escalations. A finding can justify preparing a proposal without authorizing the fix. Reserve `vlv ask` and `vlv answer` for human decisions.
 
 ## Allocate limited resources
 
-Use the [dispatch and recovery rules](../villv/adapters.md#2-statehost-boundary--continuation-modes). When an eligible execution path is unproven, start with a real assignment. Confirm it started before expanding the batch. A direct worker's claim is evidence it reached the protocol. A script-held claim needs separate evidence from the host.
+Use the [dispatch and recovery rules](../villv/adapters.md#2-statehost-boundary--continuation-modes). Prefer deterministic scripts before launching a model. Pick the minimum sufficient model tier and explicit effort for each task rather than defaulting to maximum effort or omitting effort settings; escalate a single node only when concrete complexity or review evidence warrants it. Reserve scarce quota pools for top-level coordination and irreplaceable work, not `O(N)` fan-out leaves or high-turn batch dispatchers.
 
-On disruption, retain verified work, reduce parallelism or reorder independent work. Use a fallback only within the agreed triggers and limits. Preserve required reviewer independence against the actual authors. If no eligible resource remains, identify the affected work and the next opportunity to reassess it.
+When an eligible execution path is unproven, start with a real assignment. Confirm it started before expanding the batch. A direct worker's claim is evidence it reached the protocol. A script-held claim needs separate evidence from the host.
+
+Apply backpressure on congestion or disruption: when launches queue up, downstream review or merge queues back up, or quota burns rapidly, freeze new upstream fan-out and drain in-flight work to deliverable checkpoints first. Retain verified work, reduce parallelism or reorder independent work. Use a fallback only within the agreed triggers, limits and role capability floors, preserving required reviewer independence against the actual authors. Never degrade a protected role (such as substantive plan or code review) below its capability floor; if no eligible resource remains, pause the affected work and identify the next reassessment trigger.
+
+When pausing a workstream, stop active leaves before their enclosing containers and record an explicit pause barrier in the plan or a `vlv note` so late callbacks or resource resets do not automatically resume dispatch.
 
 ## Reconcile before yielding
 

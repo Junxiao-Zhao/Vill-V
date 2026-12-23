@@ -24,7 +24,7 @@ Pick one route (one owner per `--as <id>`, `--attempt`, `--contract-version`):
      `vlv init --goal "<g>" [--max-depth <n>] [--workspace <dir>] [--max-children <n>] [--max-retries <n>] [--notify <cmd>] [--new-run] [--contract <f|->]`
    - Host controls concurrency. `--max-children` caps each parent's cumulative non-`cancelled` direct children (`pending`/`active`/`done`/`failed` all count; `cancel` frees a slot; smallest cap on that parent or its ancestors applies; [`cli-reference.md` §4](cli-reference.md#4-budgets--scheduling-predicates)).
    - Without `--new-run`, `init` rejects `ACTIVE_RUN_EXISTS` if an `active`/`failed` root exists; check `tree`/`show` first.
-   - **Hierarchical delegation rule**: each manager sets goal, resources/inputs, scope/boundaries, and acceptance for its direct reports and appoints only its own direct reports, leaving lower-layer staffing to each direct lead.
+   - **Hierarchical delegation rule**: each manager sets goal, resources/inputs, scope/boundaries, and acceptance for its direct reports, appoints and directs only its own direct reports (no skip-level directives; cross-tree policy updates flow via `run`-scoped notes), and leaves lower-layer staffing to each direct lead.
 
 ## 2. Core Task Model & Worker Loop
 
@@ -62,7 +62,7 @@ Pick one route (one owner per `--as <id>`, `--attempt`, `--contract-version`):
 
 Before changing scope, opening a gate, waiting or closing, compare the original assignment and subsequent user decisions with the work actually delivered. If an amendment obscures the original goal, consult the referenced plan or the contract events in `vlv trace --run <run_id>`. Even `can_report_done: true` cannot detect an omitted batch or an unmet acceptance criterion.
 
-- Carry unfinished commitments through contract changes. For a pause, leave the reason, responsible owner, resumption condition and how the owner will learn of it in the contract, an existing plan or a note. On callbacks and recovery, check whether those conditions now hold.
+- Carry unfinished commitments through contract changes. For a pause, leave the reason, responsible owner, resumption condition, explicit pause barrier (so late callbacks or resource resets do not auto-resume dispatch) and how the owner will learn of resumption in the contract, an existing plan or a note. On callbacks and recovery, check whether those conditions now hold.
 - Advance independent, authorized work before waiting. An open ask on a parent blocks its own `spawn` and direct children's `resume`, even for pending children without dependencies. Account for that before opening the ask. Respect mandatory gates and keep handling unblocked work.
 - When yielding, identify the actual blocker and next wakeup. If no wakeup exists, tell the user what must restart the work. Close successfully only after verifying delivery, explicit cancellation or an agreed handoff for each entrusted outcome, as well as the [node lifecycle](#dedicated-container-vs-inline-coordinator-lifecycle).
 
