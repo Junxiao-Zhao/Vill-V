@@ -14,9 +14,11 @@ use crate::{
     error::VlvError,
     model::{
         AmendArgs, AnswerArgs, AskArgs, CancelArgs, FailArgs, InitArgs, NextArgs, NoteAddArgs,
-        NoteListArgs, ReportArgs, ResumeArgs, RetryArgs, ShowArgs, SpawnArgs, TraceArgs, TreeArgs,
+        NoteListArgs, ReportArgs, ResourceAcquireArgs, ResourceCooldownArgs, ResourceRecoverArgs,
+        ResourceReleaseArgs, ResourceSelectArgs, ResourceSetArgs, ResourceStatusArgs, ResumeArgs,
+        RetryArgs, ShowArgs, SpawnArgs, TraceArgs, TreeArgs,
     },
-    ops::{collab, execution, lifecycle, trace, views},
+    ops::{collab, execution, lifecycle, resource, trace, views},
     protocol::{render_error, render_success, resolve_state_dir, CommandOutput},
 };
 
@@ -86,6 +88,11 @@ enum Command {
         #[command(subcommand)]
         command: NoteCommand,
     },
+    /// Manage generic resource pools, routing policy, cooldowns, and leases
+    Resource {
+        #[command(subcommand)]
+        command: ResourceCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -94,6 +101,24 @@ enum NoteCommand {
     Add(NoteAddArgs),
     /// List visible shared notes
     List(NoteListArgs),
+}
+
+#[derive(Subcommand)]
+enum ResourceCommand {
+    /// Atomically set or replace resource pool and routing policy (root only)
+    Set(ResourceSetArgs),
+    /// Inspect effective resource health, capacity, leases, and active node count
+    Status(ResourceStatusArgs),
+    /// Select an eligible resource for a role, optionally acquiring it atomically
+    Select(ResourceSelectArgs),
+    /// Atomically acquire leases on one or more resources
+    Acquire(ResourceAcquireArgs),
+    /// Release leases held by a node
+    Release(ResourceReleaseArgs),
+    /// Place a resource, quota group, or provider into cooldown
+    Cooldown(ResourceCooldownArgs),
+    /// Clear cooldown or probing state back to available
+    Recover(ResourceRecoverArgs),
 }
 
 impl Command {
@@ -123,6 +148,30 @@ impl Command {
             Self::Note {
                 command: NoteCommand::List(args),
             } => ("note list", collab::cmd_note_list(state, args)),
+            Self::Resource {
+                command: ResourceCommand::Set(args),
+            } => ("resource set", resource::cmd_set(state, actor, args)),
+            Self::Resource {
+                command: ResourceCommand::Status(args),
+            } => ("resource status", resource::cmd_status(state, args)),
+            Self::Resource {
+                command: ResourceCommand::Select(args),
+            } => ("resource select", resource::cmd_select(state, actor, args)),
+            Self::Resource {
+                command: ResourceCommand::Acquire(args),
+            } => ("resource acquire", resource::cmd_acquire(state, actor, args)),
+            Self::Resource {
+                command: ResourceCommand::Release(args),
+            } => ("resource release", resource::cmd_release(state, actor, args)),
+            Self::Resource {
+                command: ResourceCommand::Cooldown(args),
+            } => (
+                "resource cooldown",
+                resource::cmd_cooldown(state, actor, args),
+            ),
+            Self::Resource {
+                command: ResourceCommand::Recover(args),
+            } => ("resource recover", resource::cmd_recover(state, actor, args)),
         }
     }
 }
@@ -184,6 +233,12 @@ fn clap_usage_error(args: &[OsString], error: &clap::Error) -> (String, VlvError
                 root.find_subcommand("note")
                     .expect("note subcommand is defined"),
                 "missing note subcommand",
+            )
+        } else if command == "resource" {
+            (
+                root.find_subcommand("resource")
+                    .expect("resource subcommand is defined"),
+                "missing resource subcommand",
             )
         } else {
             (&root, "missing subcommand")

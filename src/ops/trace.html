@@ -159,6 +159,12 @@
         <div id="chart-empty" class="muted"></div>
       </section>
       <section class="panel"><h2 id="branch-title"></h2><div class="table-wrap" id="branches"></div></section>
+      <section id="resources-panel" class="panel hidden">
+        <h2>Resource Pools &amp; Cooldowns</h2>
+        <div id="resources-summary" class="muted small"></div>
+        <div class="table-wrap" id="resources-table"></div>
+        <div class="table-wrap" id="cooldowns-table"></div>
+      </section>
       <section id="structure" class="panel">
         <h2>Structure</h2><div id="struct-filters" class="filters"></div><div id="struct-list"></div>
       </section>
@@ -790,10 +796,39 @@
           block: "nearest",
         });
       }
+      function resourcePanel() {
+        const res = TRACE.resources || [];
+        const rs = summary.resources || { per_resource: [], cooldown_intervals: [], unleased_claimed_leaves: 0 };
+        const hasData = res.length > 0 || (rs.per_resource && rs.per_resource.length > 0) || (rs.cooldown_intervals && rs.cooldown_intervals.length > 0);
+        $("resources-panel").classList.toggle("hidden", !hasData);
+        if (!hasData) return;
+        $("resources-summary").textContent =
+          `Configured: ${rs.configured_resources ?? res.length} · Active leases: ${rs.active_leases ?? 0} · Active cooldowns: ${rs.active_cooldowns ?? 0} · Unleased claimed leaves: ${rs.unleased_claimed_leaves ?? 0}`;
+        const statsById = new Map((rs.per_resource || []).map((r) => [r.resource_id, r]));
+        $("resources-table").innerHTML = res.length
+          ? `<table><thead><tr><th>Resource</th><th>Provider / Model / Quota Group</th><th>Tier</th><th>Health</th><th>Capacity / Peak / Acquisitions</th><th>Active Holders</th></tr></thead><tbody>${res
+              .map((r) => {
+                const st = statsById.get(r.resource_id) || {};
+                const holders = (r.holders || []).map((h) => link(h.holder_node_id)).join(", ") || "—";
+                return `<tr><td>${esc(r.resource_id)}</td><td>${esc(r.provider_id || "—")} / ${esc(r.model || "—")} / ${esc(r.quota_group || "—")}</td><td>${esc(r.tier || "—")}</td><td>${badge(r.health)}${r.cooldown_until ? ` until ${esc(fmt(r.cooldown_until))}` : ""}</td><td>${r.effective_capacity}/${r.capacity} · peak ${st.peak_leases ?? 0} · acq ${st.total_acquisitions ?? 0}</td><td>${holders}</td></tr>`;
+              })
+              .join("")}</tbody></table>`
+          : "";
+        const cds = rs.cooldown_intervals || [];
+        $("cooldowns-table").innerHTML = cds.length
+          ? `<h3>Cooldown Intervals</h3><table><thead><tr><th>Scope</th><th>Window</th><th>Duration</th><th>Reason</th></tr></thead><tbody>${cds
+              .map(
+                (c) =>
+                  `<tr><td>${esc(c.scope_type)}:${esc(c.scope_id)}</td><td>${esc(fmt(c.started_at))} → ${esc(fmt(c.ended_at || win.cutoff_at))}</td><td>${esc(exactDuration(c.duration_ms))}</td><td>${esc(c.reason)}</td></tr>`,
+              )
+              .join("")}</tbody></table>`
+          : "";
+      }
       function render() {
         header();
         chart();
         branchTable();
+        resourcePanel();
         structure();
         gantt();
         inspector();

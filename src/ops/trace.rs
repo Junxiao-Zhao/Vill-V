@@ -1,4 +1,4 @@
-use super::output;
+use super::{output, resource};
 use crate::{
     db,
     error::VlvError,
@@ -170,11 +170,11 @@ fn outcomes(items: &[&Item]) -> Value {
     }
     v
 }
-fn source(path: &Path) -> Value {
+fn source(path: &Path, schema_version: i32) -> Value {
     json!({
         "state_dir": path.to_string_lossy(),
         "db_path": path.join(db::DB_FILENAME).to_string_lossy(),
-        "schema_version": db::CURRENT_SCHEMA_VERSION,
+        "schema_version": schema_version,
     })
 }
 fn interval_summary(items: &[&Item]) -> Value {
@@ -285,6 +285,7 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
                 "asks": snapshot["asks"].as_array().unwrap().len(),
                 "dependencies": snapshot["dependencies"].as_array().unwrap().len(),
                 "amendments": snapshot["amendments"].as_array().unwrap().len(),
+                "resources": snapshot["resources"].as_array().unwrap().len(),
             }
         }),
     ))
@@ -292,8 +293,14 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
 
 fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
     let mut conn = db::open_db_readonly(state)?;
+    let schema_version = db::db_schema_version(&conn)?;
     let tx = conn.transaction()?;
     let run = db::get_run(&tx, run_id)?;
+    let pool = if schema_version >= 4 {
+        Some(resource::load_pool_state(&tx, run_id)?)
+    } else {
+        None
+    };
     let rows: Vec<(NodeRecord, Option<String>)> = db::query(
         &tx,
         "SELECT * FROM nodes WHERE run_id = ?1 ORDER BY rowid",
@@ -676,6 +683,153 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
         ask_summary[&key] = json!(ask_summary[&key].as_i64().unwrap() + ms);
         ask_summary["total_wait_ms"] = json!(ask_summary["total_wait_ms"].as_i64().unwrap() + ms);
     }
+
+    let now_ms = db::now_epoch_ms();
+    let trace_resources = match &pool {
+        Some(pool) => resource::resource_snapshot_json(pool, now_ms, None, None),
+        None => Vec::new(),
+    };
+    let mut leased_holders: BTreeSet<String> = BTreeSet::new();
+    let mut active_by_res: BTreeMap<String, usize> = BTreeMap::new();
+    let mut peak_by_res: BTreeMap<String, usize> = BTreeMap::new();
+    let mut acq_by_res: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cd_count_by_res: BTreeMap<String, usize> = BTreeMap::new();
+    let mut open_cooldowns: BTreeMap<(String, String), (String, i64, String)> = BTreeMap::new();
+    let mut cooldown_intervals: Vec<Value> = Vec::new();
+    let mut seen_res_ids: BTreeSet<String> = pool
+        .as_ref()
+        .map(|p| p.resources.keys().cloned().collect())
+        .unwrap_or_default();
+
+    for e in &events {
+        match e.kind.as_str() {
+            "resource_acquired" => {
+                if let Some(holder) = e.data.get("holder_node_id").and_then(Value::as_str) {
+                    leased_holders.insert(holder.to_owned());
+                }
+                if let Some(leases) = e.data.get("leases").and_then(Value::as_array) {
+                    for l in leases {
+                        if let Some(rid) = l.get("resource_id").and_then(Value::as_str) {
+                            seen_res_ids.insert(rid.to_owned());
+                            let cur = active_by_res.entry(rid.to_owned()).or_default();
+                            *cur += 1;
+                            let peak = peak_by_res.entry(rid.to_owned()).or_default();
+                            if *cur > *peak {
+                                *peak = *cur;
+                            }
+                            *acq_by_res.entry(rid.to_owned()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            "resource_released" => {
+                if let Some(leases) = e.data.get("leases").and_then(Value::as_array) {
+                    for l in leases {
+                        if let Some(rid) = l.get("resource_id").and_then(Value::as_str) {
+                            let cur = active_by_res.entry(rid.to_owned()).or_default();
+                            *cur = cur.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+            "resource_cooldown" => {
+                if let (Some(st), Some(sid)) = (
+                    e.data.get("scope_type").and_then(Value::as_str),
+                    e.data.get("scope_id").and_then(Value::as_str),
+                ) {
+                    let key = (st.to_owned(), sid.to_owned());
+                    let reason = e
+                        .data
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if let Some((prev_at, prev_off, prev_reason)) =
+                        open_cooldowns.insert(key.clone(), (e.at.clone(), e.offset, reason))
+                    {
+                        cooldown_intervals.push(json!({
+                            "scope_type": key.0,
+                            "scope_id": key.1,
+                            "started_at": prev_at,
+                            "start_offset_ms": prev_off,
+                            "ended_at": e.at,
+                            "end_offset_ms": e.offset,
+                            "duration_ms": (e.offset - prev_off).max(0),
+                            "reason": prev_reason,
+                        }));
+                    }
+                }
+                if let Some(affected) = e.data.get("affected_resources").and_then(Value::as_array) {
+                    for rid in affected.iter().filter_map(Value::as_str) {
+                        seen_res_ids.insert(rid.to_owned());
+                        *cd_count_by_res.entry(rid.to_owned()).or_default() += 1;
+                    }
+                }
+            }
+            "resource_recovered" => {
+                if let (Some(st), Some(sid)) = (
+                    e.data.get("scope_type").and_then(Value::as_str),
+                    e.data.get("scope_id").and_then(Value::as_str),
+                ) {
+                    if let Some((start_at, start_off, reason)) =
+                        open_cooldowns.remove(&(st.to_owned(), sid.to_owned()))
+                    {
+                        cooldown_intervals.push(json!({
+                            "scope_type": st,
+                            "scope_id": sid,
+                            "started_at": start_at,
+                            "start_offset_ms": start_off,
+                            "ended_at": e.at,
+                            "end_offset_ms": e.offset,
+                            "duration_ms": (e.offset - start_off).max(0),
+                            "reason": reason,
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for ((st, sid), (start_at, start_off, reason)) in open_cooldowns {
+        cooldown_intervals.push(json!({
+            "scope_type": st,
+            "scope_id": sid,
+            "started_at": start_at,
+            "start_offset_ms": start_off,
+            "ended_at": Value::Null,
+            "end_offset_ms": wall,
+            "duration_ms": (wall - start_off).max(0),
+            "reason": reason,
+        }));
+    }
+    let per_resource: Vec<Value> = seen_res_ids
+        .into_iter()
+        .map(|rid| {
+            let cap = pool
+                .as_ref()
+                .and_then(|p| p.resources.get(&rid))
+                .map(|r| r.capacity);
+            json!({
+                "resource_id": rid,
+                "capacity": cap,
+                "peak_leases": peak_by_res.get(&rid).copied().unwrap_or(0),
+                "total_acquisitions": acq_by_res.get(&rid).copied().unwrap_or(0),
+                "cooldown_count": cd_count_by_res.get(&rid).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    let unleased_claimed_leaves = leaves
+        .iter()
+        .filter(|n| !n.intervals.is_empty() && !leased_holders.contains(&n.record.id))
+        .count();
+    let resource_summary = json!({
+        "configured_resources": trace_resources.len(),
+        "active_leases": pool.as_ref().map_or(0, |p| p.leases.len()),
+        "active_cooldowns": pool.as_ref().map_or(0, |p| p.cooldowns.len()),
+        "unleased_claimed_leaves": unleased_claimed_leaves,
+        "per_resource": per_resource,
+        "cooldown_intervals": cooldown_intervals,
+    });
     let summary = json!({
         "leaf_outcomes": outcomes(&leaves),
         "leaf_claim_intervals": interval_summary(&leaves),
@@ -702,6 +856,7 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
             "total_node_retries": items.iter().map(|n| n.record.retry_count as usize).sum::<usize>(),
             "nodes_retried": items.iter().filter(|n| n.record.retry_count > 0).count(),
         },
+        "resources": resource_summary,
     });
     let trace_nodes: Vec<Value> = items
         .iter()
@@ -741,7 +896,7 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
     let root = &items[root_index];
     let path = std::fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
     Ok(json!({
-        "source": source(&path),
+        "source": source(&path, schema_version),
         "observed_at": db::now_rfc3339(),
         "run": {
             "run_id": run.id, "root_node_id": run.root_node_id,
@@ -754,6 +909,7 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
         },
         "tree": tree,
         "summary": summary,
+        "resources": trace_resources,
         "branches": branches,
         "nodes": trace_nodes,
         "dependencies": deps.iter().map(|(n,d)|json!({"node_id": n,"depends_on_node_id": d})).collect::<Vec<_>>(),
@@ -792,7 +948,7 @@ mod tests {
     fn source_handles_non_utf8_paths() {
         use std::os::unix::ffi::OsStrExt;
         let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bad-\xff"));
-        let value = source(path);
+        let value = source(path, db::CURRENT_SCHEMA_VERSION);
         assert_eq!(value["state_dir"], "/tmp/bad-\u{fffd}");
         assert_eq!(
             value["db_path"],

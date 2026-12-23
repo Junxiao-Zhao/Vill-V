@@ -89,7 +89,7 @@ fn concurrent_initialization_serializes_schema_and_active_run_check() {
         let count: i32 = db
             .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
             .unwrap();
-        assert_eq!((version, count), (3, if new_run { 2 } else { 1 }));
+        assert_eq!((version, count), (4, if new_run { 2 } else { 1 }));
     }
 }
 

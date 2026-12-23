@@ -136,6 +136,18 @@ pub fn cmd_report(
             }
         };
         let status = NodeStatus::from(report.status);
+        let release_reason = match report.status {
+            ReportStatus::Done => "node_done",
+            ReportStatus::Failed => "node_failed",
+        };
+        let released_leases = db::release_leases_for_nodes(
+            tx,
+            &run.id,
+            std::slice::from_ref(&node.id),
+            &actor.id,
+            release_reason,
+            &now,
+        )?;
         tx.execute(
             "UPDATE nodes SET status = ?1, last_report_json = ?2,
                               last_report_attempt = attempt, updated_at = ?3 WHERE id = ?4",
@@ -154,7 +166,8 @@ pub fn cmd_report(
         Ok(output(
             "report",
             json!({"node_id": node.id, "status": status, "attempt": node.attempt,
-            "last_report_attempt": node.attempt, "cancelled_asks": cancelled_asks, "event_seq": event_seq}),
+            "last_report_attempt": node.attempt, "cancelled_asks": cancelled_asks,
+            "released_leases": released_leases, "event_seq": event_seq}),
         ))
     })
 }
@@ -229,9 +242,20 @@ pub fn cmd_fail(
         };
         db::update_node_status(tx, &node.id, NodeStatus::Failed, &now)?;
         db::cancel_open_asks(tx, &cancelled_asks)?;
+        let mut release_ids = vec![node.id.clone()];
+        release_ids.extend(cancelled_descendants.iter().cloned());
+        let released_leases = db::release_leases_for_nodes(
+            tx,
+            &run.id,
+            &release_ids,
+            &actor.id,
+            "node_failed",
+            &now,
+        )?;
         let mut data = json!({
             "node_id": node.id, "status": NodeStatus::Failed, "cancelled_descendants": cancelled_descendants,
             "cancelled_asks": cancelled_asks, "affected_dependents": affected_dependents,
+            "released_leases": released_leases,
         });
         let event_seq = db::append_event(
             tx,
@@ -334,6 +358,14 @@ pub fn cmd_retry(
             params![status.as_str(), claimed_at, now, node.id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let released_leases = db::release_leases_for_nodes(
+            tx,
+            &run.id,
+            std::slice::from_ref(&node.id),
+            &actor.id,
+            "node_retried",
+            &now,
+        )?;
         let event_seq = db::append_event(
             tx,
             &run.id,
@@ -346,7 +378,7 @@ pub fn cmd_retry(
         Ok(output(
             "retry",
             json!({"node_id": node.id, "status": status, "attempt": attempt,
-            "retry_count": retry_count, "event_seq": event_seq}),
+            "retry_count": retry_count, "released_leases": released_leases, "event_seq": event_seq}),
         ))
     })
 }
@@ -381,11 +413,20 @@ pub fn cmd_cancel(
         cancelled_nodes.extend(facts.non_terminal_descendants);
         cancel_nodes(tx, &cancelled_nodes, &now)?;
         db::cancel_open_asks(tx, &facts.open_ask_ids)?;
+        let released_leases = db::release_leases_for_nodes(
+            tx,
+            &run.id,
+            &cancelled_nodes,
+            &actor.id,
+            "node_cancelled",
+            &now,
+        )?;
         let affected_dependents =
             db::affected_dependents_of_cancelled(tx, &run.id, &cancelled_nodes, &[])?;
         let mut data = json!({
             "node_id": node.id, "status": NodeStatus::Cancelled, "cancelled_nodes": cancelled_nodes,
             "cancelled_asks": facts.open_ask_ids, "affected_dependents": affected_dependents,
+            "released_leases": released_leases,
         });
         let event_seq = db::append_event(
             tx,

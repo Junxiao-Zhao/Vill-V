@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 if ($env:VLV_LAUNCHER_PROBING -eq '1') { exit 1 }
 $hasPipelineInput = $MyInvocation.ExpectingInput
 $pipelineInput = if ($hasPipelineInput) { @($input) } else { @() }
-$requiredVersion = '0.1.0-beta.4'
+$requiredVersion = '0.1.0-beta.5'
 $workingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
 
 function Stop-Launcher([string]$Headline) {
@@ -98,7 +98,7 @@ function Test-CompatibleBinary([string]$Path) {
     }
 
     $identifier = '[0-9A-Za-z-]+'
-    if ($version -cmatch "\A[^\S\r\n]*(?:(?:vlv|villv)[^\S\r\n]+)?0\.1\.0-beta\.4(?:\+$identifier(?:\.$identifier)*)?[^\S\r\n]*(?:\r?\n)?\z") {
+    if ($version -cmatch "\A[^\S\r\n]*(?:(?:vlv|villv)[^\S\r\n]+)?0\.1\.0-beta\.5(?:\+$identifier(?:\.$identifier)*)?[^\S\r\n]*(?:\r?\n)?\z") {
         return @{ Ok = $true; Path = $file.FullName }
     }
     return @{ Ok = $false; Reason = "$Path --version output does not match required version ($requiredVersion)" }

@@ -1,4 +1,4 @@
-use std::{path::PathBuf, str::FromStr};
+use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 
 use clap::{Args, ValueEnum};
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -40,6 +40,15 @@ text_enum!(NodeStatus {
 text_enum!(ReportStatus { Done => "done", Failed => "failed" });
 text_enum!(AskStatus { Open => "open", Answered => "answered", Cancelled => "cancelled" });
 text_enum!(NoteScope { Run => "run", Subtree => "subtree" });
+text_enum!(OnExhausted { PauseWait => "pause_wait", Escalate => "escalate" });
+text_enum!(CooldownScope {
+    Auto => "auto",
+    Resource => "resource",
+    QuotaGroup => "quota-group",
+    Provider => "provider"
+});
+text_enum!(ResourceFilterMode { None => "none", Allowlist => "allowlist", Denylist => "denylist" });
+text_enum!(ResourceHealth { Available => "available", Cooldown => "cooldown", Probing => "probing" });
 
 impl NodeStatus {
     pub fn is_terminal(self) -> bool {
@@ -476,4 +485,187 @@ pub struct TraceArgs {
     /// Write a self-contained offline HTML report to a new file and emit a JSON receipt
     #[arg(long, value_name = "FILE")]
     pub html: Option<PathBuf>,
+}
+
+fn default_empty_object() -> Value {
+    json!({})
+}
+
+fn default_on_exhausted() -> OnExhausted {
+    OnExhausted::PauseWait
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourcePolicyInput {
+    pub tier_order: Option<Vec<String>>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderPolicyInput>,
+    #[serde(default)]
+    pub resources: BTreeMap<String, ResourceDefInput>,
+    #[serde(default)]
+    pub roles: BTreeMap<String, RolePolicyInput>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderPolicyInput {
+    #[serde(default)]
+    pub disabled: bool,
+    pub allowlist: Option<Vec<String>>,
+    pub denylist: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceDefInput {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub quota_group: Option<String>,
+    pub tier: Option<String>,
+    pub quota_class: Option<String>,
+    pub capacity: u32,
+    pub allowed_roles: Option<Vec<String>>,
+    pub disallowed_roles: Option<Vec<String>>,
+    #[serde(default = "default_empty_object")]
+    pub options: Value,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolePolicyInput {
+    pub min_tier: Option<String>,
+    #[serde(default)]
+    pub prefer: Vec<String>,
+    #[serde(default)]
+    pub allow_scarce: bool,
+    #[serde(default)]
+    pub heterogeneous: bool,
+    #[serde(default = "default_on_exhausted")]
+    pub on_exhausted: OnExhausted,
+}
+
+#[derive(Args)]
+pub struct ResourceSetArgs {
+    /// Resource policy JSON file or '-' (reads stdin until EOF; deny_unknown_fields)
+    #[arg(long, value_name = "FILE|-")]
+    pub file: PathBuf,
+    /// Target run ID (defaults to the actor's run)
+    #[arg(long)]
+    pub run: Option<String>,
+    /// Clear existing cooldown/probing states when replacing policy
+    #[arg(long)]
+    pub reset_health: bool,
+    /// Optional attempt of the acting root node
+    #[arg(long)]
+    pub attempt: Option<u64>,
+}
+
+#[derive(Args)]
+pub struct ResourceStatusArgs {
+    /// Run to inspect (defaults to the sole non-terminal run)
+    #[arg(long)]
+    pub run: Option<String>,
+    /// Filter by resource ID
+    #[arg(long)]
+    pub resource: Option<String>,
+    /// Filter by lease holder node ID
+    #[arg(long)]
+    pub node: Option<String>,
+}
+
+#[derive(Args)]
+pub struct ResourceSelectArgs {
+    /// Role name to select a resource for
+    #[arg(long)]
+    pub role: String,
+    /// Exclude specific resource IDs (repeatable)
+    #[arg(long)]
+    pub exclude: Vec<String>,
+    /// Exclude resources matching specific model names (repeatable)
+    #[arg(long)]
+    pub exclude_model: Vec<String>,
+    /// Atomically acquire the selected resource (and any --also slots)
+    #[arg(long)]
+    pub acquire: bool,
+    /// Lease holder node ID when --acquire is set (defaults to --as actor)
+    #[arg(long = "for", requires = "acquire", value_name = "NODE_ID")]
+    pub for_node: Option<String>,
+    /// Additional slot/resource IDs to acquire atomically with the selected resource (repeatable)
+    #[arg(long, requires = "acquire", value_name = "RESOURCE_ID")]
+    pub also: Vec<String>,
+    /// Run to inspect (defaults to the sole non-terminal run or actor's run)
+    #[arg(long)]
+    pub run: Option<String>,
+    /// Attempt returned by the acting node's own resume (required for non-root actors with --acquire)
+    #[arg(long)]
+    pub attempt: Option<u64>,
+}
+
+#[derive(Args)]
+pub struct ResourceAcquireArgs {
+    /// One or more resource IDs to acquire atomically
+    #[arg(required = true, value_name = "RESOURCE_ID")]
+    pub resources: Vec<String>,
+    /// Lease holder node ID (defaults to --as actor)
+    #[arg(long = "for", value_name = "NODE_ID")]
+    pub for_node: Option<String>,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
+    #[arg(long)]
+    pub attempt: Option<u64>,
+}
+
+#[derive(Args)]
+pub struct ResourceReleaseArgs {
+    /// Resource IDs to release (mutually exclusive with --all)
+    #[arg(value_name = "RESOURCE_ID", conflicts_with = "all")]
+    pub resources: Vec<String>,
+    /// Release all leases held by the holder node
+    #[arg(long, conflicts_with = "resources")]
+    pub all: bool,
+    /// Lease holder node ID (defaults to --as actor)
+    #[arg(long = "for", value_name = "NODE_ID")]
+    pub for_node: Option<String>,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
+    #[arg(long)]
+    pub attempt: Option<u64>,
+}
+
+#[derive(Args)]
+pub struct ResourceCooldownArgs {
+    /// Target resource ID, quota group, or provider ID
+    pub target: String,
+    /// Cooldown scope resolution mode
+    #[arg(long, default_value = "auto")]
+    pub scope: CooldownScope,
+    /// Future RFC3339 timestamp with timezone until which cooldown applies
+    #[arg(long, conflicts_with = "for_duration", value_name = "RFC3339")]
+    pub until: Option<String>,
+    /// Positive composite duration (e.g. 90s, 30m, 2h22m, 1d12h)
+    #[arg(long = "for", conflicts_with = "until", value_name = "DURATION")]
+    pub for_duration: Option<String>,
+    /// Non-blank reason for the cooldown
+    #[arg(long)]
+    pub reason: String,
+    /// Optional evidence or error snippet
+    #[arg(long)]
+    pub evidence: Option<String>,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
+    #[arg(long)]
+    pub attempt: Option<u64>,
+}
+
+#[derive(Args)]
+pub struct ResourceRecoverArgs {
+    /// Target resource ID, quota group, or provider ID
+    pub target: String,
+    /// Cooldown scope resolution mode
+    #[arg(long, default_value = "auto")]
+    pub scope: CooldownScope,
+    /// Optional reason for recovery
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Attempt returned by the acting node's own resume (required for non-root actors)
+    #[arg(long)]
+    pub attempt: Option<u64>,
 }

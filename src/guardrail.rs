@@ -23,6 +23,11 @@ pub enum WriteAction<'a> {
     AskSelf,
     Answer(&'a str),
     NoteAdd,
+    ResourceSet,
+    ResourceAcquire,
+    ResourceRelease,
+    ResourceCooldown,
+    ResourceRecover,
 }
 
 impl WriteAction<'_> {
@@ -39,6 +44,11 @@ impl WriteAction<'_> {
             Self::AskSelf => "ask",
             Self::Answer(_) => "answer",
             Self::NoteAdd => "note add",
+            Self::ResourceSet => "resource set",
+            Self::ResourceAcquire => "resource acquire",
+            Self::ResourceRelease => "resource release",
+            Self::ResourceCooldown => "resource cooldown",
+            Self::ResourceRecover => "resource recover",
         }
     }
 }
@@ -68,6 +78,10 @@ pub fn authorize_write(
                 details["ask_id"] = json!(ask_id);
                 root_id.as_str()
             }
+            ResourceSet => {
+                details["root_node_id"] = json!(root_id);
+                root_id.as_str()
+            }
             SpawnChild | ResumeSelf | ReportDoneSelf | ReportFailedSelf | AskSelf => target_id,
             RetryNode | CancelNode if target_is_root => target_id,
             _ => "<actor>",
@@ -86,15 +100,23 @@ pub fn authorize_write(
         RetryNode | CancelNode if target_is_root => "the root node itself",
         FailNode | RetryNode | CancelNode => "a strict ancestor of the target node",
         AmendNode => "the direct parent or the root node",
-        Answer(_) => "the root node",
+        Answer(_) | ResourceSet => "the root node",
         NoteAdd => "the target node itself or the root node",
+        ResourceAcquire | ResourceRelease => "the holder node itself, its direct parent, or the root node",
+        ResourceCooldown | ResourceRecover => "any active node in the run",
     };
     let role_guidance = || match action {
         AmendNode => match parent_id {
             Some(parent_id) => format!("the direct parent {parent_id} or root node {root_id}"),
             None => format!("the root node {root_id}"),
         },
-        Answer(_) => format!("the root node {root_id}"),
+        Answer(_) | ResourceSet => format!("the root node {root_id}"),
+        ResourceAcquire | ResourceRelease => match parent_id {
+            Some(parent_id) => {
+                format!("{target_id}, its direct parent {parent_id}, or root node {root_id}")
+            }
+            None => format!("the root node {root_id}"),
+        },
         _ => role().to_owned(),
     };
     let violation_details = || {
@@ -125,8 +147,10 @@ pub fn authorize_write(
         FailNode if target_is_root || self_target => false,
         FailNode | RetryNode | CancelNode => is_ancestor(tx, actor_id, target_id)?,
         AmendNode => is_root || parent_id == Some(actor_id),
-        Answer(_) => is_root,
+        Answer(_) | ResourceSet => is_root,
         NoteAdd => self_target || is_root,
+        ResourceAcquire | ResourceRelease => self_target || is_root || parent_id == Some(actor_id),
+        ResourceCooldown | ResourceRecover => true,
     };
     if !allowed_actor {
         let mut details = violation_details();
@@ -239,10 +263,19 @@ pub fn authorize_write(
     }
 
     let check_asks = action == SpawnChild
+        || (action == ResourceAcquire
+            && target_node.is_some_and(|node| node.status == Pending))
         || (!is_root
             && !matches!(
                 action,
-                ResumeSelf | AskSelf | ReportDoneSelf | ReportFailedSelf | NoteAdd
+                ResumeSelf
+                    | AskSelf
+                    | ReportDoneSelf
+                    | ReportFailedSelf
+                    | NoteAdd
+                    | ResourceRelease
+                    | ResourceCooldown
+                    | ResourceRecover
             ));
     if check_asks {
         let open_ask_ids = own_open_asks(tx, actor_id)?;

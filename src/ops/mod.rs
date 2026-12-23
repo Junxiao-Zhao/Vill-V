@@ -1,6 +1,7 @@
 pub mod collab;
 pub mod execution;
 pub mod lifecycle;
+pub mod resource;
 pub mod trace;
 pub mod views;
 
@@ -44,7 +45,11 @@ fn json_schema_fields(label: &str) -> (&'static [&'static str], &'static [&'stat
                 "followups",
             ],
         ),
-        _ => unreachable!("JSON input labels must identify a contract or report"),
+        "resource_policy" => (
+            &[],
+            &["tier_order", "providers", "resources", "roles"],
+        ),
+        _ => unreachable!("JSON input labels must identify a contract, report, or resource_policy"),
     }
 }
 

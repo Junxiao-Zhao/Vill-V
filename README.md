@@ -76,9 +76,9 @@ flowchart TB
 
 ## Installation
 
-Current paired release: **`0.1.0-beta.4`** (`vlv` binary + `skills/` family).
+Current paired release: **`0.1.0-beta.5`** (`vlv` binary + `skills/` family, SQLite `user_version = 4`, `vlv_schema = "vlv/v0.1.0-beta.1"`).
 
-> **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. `0.1.0-beta.2` and `0.1.0-beta.3` runs (schema v3) continue in place under the `0.1.0-beta.4` pair; `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
+> **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. New runs start on schema v4 (`vlv resource` pools/cooldowns/leases, `run_active_nodes` in `next`, and trace resource summaries). `0.1.0-beta.5` reads v3 runs (`0.1.0-beta.2`–`0.1.0-beta.4`) read-only (`show`, `tree`, `trace`, `next`, `note list`, `resource status`) without mutating them; writes against v3 continue under paired `0.1.0-beta.4` binaries. `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
 
 Building from source requires Git and Rust/Cargo. The launcher uses POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). The [CLI quick start](#cli-quick-start) uses Bash and `jq`. Only the optional [trace comparison script](skills/reflexivity/scripts/compare.py) needs Python 3 and its standard library.
 
@@ -93,9 +93,10 @@ export VLV="$PWD/skills/villv/bin/vlv"
 "$VLV" --version
 "$VLV" show --help
 "$VLV" trace --help
+"$VLV" resource --help
 ```
 
-Confirm `--version` prints `0.1.0-beta.4`, `show --help` lists `--brief`, and `trace --help` lists `--run` and `--html`. After exporting `VLV_BIN` and `VLV` above, you can run the [CLI quick start](#cli-quick-start) from any directory in the same shell.
+Confirm `--version` prints `0.1.0-beta.5`, `show --help` lists `--brief`, `trace --help` lists `--run` and `--html`, and `resource --help` lists `set`, `status`, `select`, `acquire`, `release`, `cooldown`, and `recover`. After exporting `VLV_BIN` and `VLV` above, you can run the [CLI quick start](#cli-quick-start) from any directory in the same shell.
 
 To make the family available to your agent, complete both steps.
 
@@ -189,4 +190,4 @@ The standalone `tools/vlv-trace-html.py` script has been retired; see [Migrating
 - [skills/villv/SKILL.md](skills/villv/SKILL.md) — Sole family entry point, entry routing, and skill selection index.
 - [skills/villv/references/execution.md](skills/villv/references/execution.md) — Shared `vlv` execution protocol: launcher, entry/claim/recovery, worker loop, and parent scheduling loop.
 - [skills/villv/adapters.md](skills/villv/adapters.md) — Harness mappings, topology contract, and Flows A–D.
-- [skills/villv/references/cli-reference.md](skills/villv/references/cli-reference.md) — [Versions & launcher (§1)](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables), [commands & output shapes (§2)](skills/villv/references/cli-reference.md#2-all-15-commands--flags), [budgets & predicates (§4)](skills/villv/references/cli-reference.md#4-budgets--scheduling-predicates), and [envelopes, warnings & errors (§5)](skills/villv/references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
+- [skills/villv/references/cli-reference.md](skills/villv/references/cli-reference.md) — [Versions & launcher (§1)](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables), [commands & output shapes (§2)](skills/villv/references/cli-reference.md#2-all-15-commands--flags), [resource pools (`vlv resource`)](skills/villv/references/cli-reference.md#resource-pool-commands-vlv-resource), [budgets & predicates (§4)](skills/villv/references/cli-reference.md#4-budgets--scheduling-predicates), and [envelopes, warnings & errors (§5)](skills/villv/references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).

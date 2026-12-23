@@ -18,17 +18,19 @@ use crate::{
     model::{AskRecord, NodeRecord, NodeStatus, NoteIndex, NoteRecord, NoteScope, RunRecord},
 };
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+pub const MIN_READONLY_SCHEMA_VERSION: i32 = 3;
 pub const DB_FILENAME: &str = "villv.db";
 pub const BUSY_TIMEOUT_MS: u64 = 10_000;
 
-const SCHEMA_V3: &str = "
+const SCHEMA_V4: &str = "
 CREATE TABLE runs (
     id TEXT PRIMARY KEY NOT NULL,
     root_node_id TEXT NOT NULL,
     workspace TEXT NOT NULL,
     max_depth INTEGER NULL,
     notify_cmd TEXT,
+    tier_order_json TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE nodes (
@@ -105,10 +107,76 @@ CREATE TABLE id_counters (
     prefix TEXT PRIMARY KEY NOT NULL,
     next_val INTEGER NOT NULL
 );
+CREATE TABLE resource_providers (
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    provider_id TEXT NOT NULL,
+    disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)),
+    filter_mode TEXT NOT NULL CHECK(filter_mode IN ('none','allowlist','denylist')),
+    patterns_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, provider_id)
+);
+CREATE TABLE resources (
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    resource_id TEXT NOT NULL,
+    provider_id TEXT,
+    model TEXT,
+    quota_group TEXT,
+    tier TEXT,
+    quota_class TEXT,
+    capacity INTEGER NOT NULL CHECK(capacity >= 1),
+    role_filter_mode TEXT NOT NULL DEFAULT 'none'
+        CHECK(role_filter_mode IN ('none','allowlist','denylist')),
+    role_patterns_json TEXT NOT NULL DEFAULT '[]',
+    options_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, resource_id)
+);
+CREATE TABLE resource_cooldowns (
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    scope_type TEXT NOT NULL CHECK(scope_type IN ('resource','quota_group','provider')),
+    scope_id TEXT NOT NULL,
+    health_state TEXT NOT NULL CHECK(health_state IN ('cooldown','probing')),
+    cooldown_until TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    evidence TEXT,
+    actor_node_id TEXT NOT NULL REFERENCES nodes(id),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, scope_type, scope_id)
+);
+CREATE TABLE resource_roles (
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    role_name TEXT NOT NULL,
+    min_tier TEXT,
+    prefer_json TEXT NOT NULL DEFAULT '[]',
+    allow_scarce INTEGER NOT NULL DEFAULT 0 CHECK(allow_scarce IN (0,1)),
+    heterogeneous INTEGER NOT NULL DEFAULT 0 CHECK(heterogeneous IN (0,1)),
+    on_exhausted TEXT NOT NULL DEFAULT 'pause_wait'
+        CHECK(on_exhausted IN ('pause_wait','escalate')),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, role_name)
+);
+CREATE TABLE resource_leases (
+    lease_id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    resource_id TEXT NOT NULL,
+    holder_node_id TEXT NOT NULL REFERENCES nodes(id),
+    holder_attempt INTEGER NOT NULL,
+    acquired_by_node_id TEXT NOT NULL REFERENCES nodes(id),
+    acquired_at TEXT NOT NULL,
+    FOREIGN KEY (run_id, resource_id) REFERENCES resources(run_id, resource_id),
+    UNIQUE (run_id, resource_id, holder_node_id)
+);
+CREATE INDEX resource_leases_res ON resource_leases(run_id, resource_id);
+CREATE INDEX resource_leases_holder ON resource_leases(holder_node_id);
 ";
 
 fn user_version(conn: &Connection) -> rusqlite::Result<i32> {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
+}
+
+pub fn db_schema_version(conn: &Connection) -> Result<i32, VlvError> {
+    Ok(user_version(conn)?)
 }
 
 fn unsupported_schema(found_version: i32, reason: &str) -> VlvError {
@@ -119,8 +187,18 @@ fn unsupported_schema(found_version: i32, reason: &str) -> VlvError {
     )
 }
 
-fn require_v3(found: i32) -> Result<(), VlvError> {
+fn require_write_schema(found: i32) -> Result<(), VlvError> {
     if found != CURRENT_SCHEMA_VERSION {
+        return Err(unsupported_schema(
+            found,
+            &format!("database schema version is {found}"),
+        ));
+    }
+    Ok(())
+}
+
+fn require_readonly_schema(found: i32) -> Result<(), VlvError> {
+    if !(MIN_READONLY_SCHEMA_VERSION..=CURRENT_SCHEMA_VERSION).contains(&found) {
         return Err(unsupported_schema(
             found,
             &format!("database schema version is {found}"),
@@ -138,7 +216,7 @@ pub fn open_db_for_init(state_dir: &Path) -> Result<Connection, VlvError> {
         with_write_tx(&mut conn, |tx| {
             let found = user_version(tx)?;
             if found != 0 {
-                return require_v3(found);
+                return require_write_schema(found);
             }
             let tables: u64 = tx.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
@@ -151,12 +229,12 @@ pub fn open_db_for_init(state_dir: &Path) -> Result<Connection, VlvError> {
                     "unversioned database already contains user tables",
                 ));
             }
-            tx.execute_batch(SCHEMA_V3)?;
+            tx.execute_batch(SCHEMA_V4)?;
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             Ok(())
         })?;
     } else {
-        require_v3(version)?;
+        require_write_schema(version)?;
     }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
@@ -178,16 +256,16 @@ fn existing_db_path(state_dir: &Path) -> Result<PathBuf, VlvError> {
     Ok(path)
 }
 
-fn open_v3(state_dir: &Path, flags: OpenFlags) -> Result<Connection, VlvError> {
+fn open_write_db(state_dir: &Path, flags: OpenFlags) -> Result<Connection, VlvError> {
     let path = existing_db_path(state_dir)?;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-    require_v3(user_version(&conn)?)?;
+    require_write_schema(user_version(&conn)?)?;
     Ok(conn)
 }
 
 pub fn open_db_existing(state_dir: &Path) -> Result<Connection, VlvError> {
-    let conn = open_v3(state_dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let conn = open_write_db(state_dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
     Ok(conn)
 }
@@ -252,7 +330,7 @@ fn open_db_readonly_with(
     let path = existing_db_path(state_dir)?;
     match open(&path) {
         Ok((conn, version)) => {
-            require_v3(version)?;
+            require_readonly_schema(version)?;
             Ok(conn)
         }
         Err(err) => {
@@ -285,7 +363,7 @@ fn open_db_readonly_with(
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
             )?;
             conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-            require_v3(user_version(&conn)?)?;
+            require_readonly_schema(user_version(&conn)?)?;
             Ok(conn)
         }
     }
@@ -298,8 +376,7 @@ pub fn now_epoch_ms() -> i64 {
     }
 }
 
-pub fn now_rfc3339() -> String {
-    let millis = now_epoch_ms();
+pub fn format_epoch_ms_rfc3339(millis: i64) -> String {
     let seconds = millis.div_euclid(1000);
     let seconds_in_day = seconds.rem_euclid(86_400);
     // Convert Unix days using a March-based Gregorian year and 400-year cycles.
@@ -320,6 +397,111 @@ pub fn now_rfc3339() -> String {
     );
     let fraction = millis.rem_euclid(1000);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{fraction:03}Z")
+}
+
+pub fn now_rfc3339() -> String {
+    format_epoch_ms_rfc3339(now_epoch_ms())
+}
+
+pub fn parse_rfc3339_epoch_ms(s: &str) -> Result<i64, String> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+        || ![0..4, 5..7, 8..10, 11..13, 14..16, 17..19]
+            .iter()
+            .all(|r| b[r.clone()].iter().all(u8::is_ascii_digit))
+    {
+        return Err(format!("invalid RFC3339 timestamp {s:?}"));
+    }
+    let number = |r: std::ops::Range<usize>| -> i64 { s[r].parse().unwrap() };
+    let (year, month, day, hour, minute, second) = (
+        number(0..4),
+        number(5..7),
+        number(8..10),
+        number(11..13),
+        number(14..16),
+        number(17..19),
+    );
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=12).contains(&month)
+        || day < 1
+        || day > days[(month - 1) as usize]
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err(format!("invalid RFC3339 date/time in {s:?}"));
+    }
+
+    let mut pos = 19;
+    let mut ms: i64 = 0;
+    if pos < b.len() && b[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let frac_len = pos - frac_start;
+        if frac_len == 0 || frac_len > 9 {
+            return Err(format!("invalid fractional seconds in {s:?}"));
+        }
+        let frac = &s[frac_start..pos];
+        let mut digits = [b'0'; 3];
+        for (i, ch) in frac.bytes().take(3).enumerate() {
+            digits[i] = ch;
+        }
+        ms = std::str::from_utf8(&digits).unwrap().parse().unwrap();
+    }
+
+    let offset_ms: i64 = if pos + 1 == b.len() && matches!(b[pos], b'Z' | b'z') {
+        0
+    } else if pos + 6 == b.len()
+        && matches!(b[pos], b'+' | b'-')
+        && b[pos + 3] == b':'
+        && b[pos + 1..pos + 3].iter().all(u8::is_ascii_digit)
+        && b[pos + 4..pos + 6].iter().all(u8::is_ascii_digit)
+    {
+        let sign: i64 = if b[pos] == b'+' { 1 } else { -1 };
+        let tz_h: i64 = s[pos + 1..pos + 3].parse().unwrap();
+        let tz_m: i64 = s[pos + 4..pos + 6].parse().unwrap();
+        if tz_h > 23 || tz_m > 59 {
+            return Err(format!("invalid timezone offset in {s:?}"));
+        }
+        sign * (tz_h * 60 + tz_m) * 60 * 1000
+    } else {
+        return Err(format!(
+            "missing or invalid RFC3339 timezone designator in {s:?}"
+        ));
+    };
+
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let utc_ms =
+        (((era * 146_097 + doe - 719_468) * 24 + hour) * 60 * 60 + minute * 60 + second) * 1000
+            + ms;
+    Ok(utc_ms - offset_ms)
 }
 pub fn with_write_tx<T, F>(conn: &mut Connection, f: F) -> Result<T, VlvError>
 where
@@ -1125,6 +1307,65 @@ pub(crate) fn cancel_open_asks(conn: &Connection, open_ask_ids: &[String]) -> Re
     Ok(())
 }
 
+pub(crate) fn run_active_non_root_nodes(conn: &Connection, run_id: &str) -> Result<usize, VlvError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM nodes WHERE run_id = ?1 AND parent_id IS NOT NULL AND status = 'active'",
+        [run_id],
+        |row| row.get::<_, usize>(0),
+    )?)
+}
+
+pub(crate) fn release_leases_for_nodes(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    node_ids: &[String],
+    actor_id: &str,
+    reason: &str,
+    now: &str,
+) -> Result<Vec<Value>, VlvError> {
+    if node_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids_json = json!(node_ids).to_string();
+    let leases = query(
+        tx,
+        "SELECT lease_id, resource_id, holder_node_id, holder_attempt
+         FROM resource_leases
+         WHERE run_id = ?1 AND holder_node_id IN (SELECT value FROM json_each(?2))
+         ORDER BY rowid",
+        params![run_id, ids_json],
+        |row| {
+            Ok(json!({
+                "lease_id": row.get::<_, String>("lease_id")?,
+                "resource_id": row.get::<_, String>("resource_id")?,
+                "holder_node_id": row.get::<_, String>("holder_node_id")?,
+                "holder_attempt": row.get::<_, u64>("holder_attempt")?,
+            }))
+        },
+    )?;
+    if leases.is_empty() {
+        return Ok(leases);
+    }
+    tx.execute(
+        "DELETE FROM resource_leases
+         WHERE run_id = ?1 AND holder_node_id IN (SELECT value FROM json_each(?2))",
+        params![run_id, ids_json],
+    )?;
+    append_event(
+        tx,
+        run_id,
+        node_ids.first().map(String::as_str),
+        "resource_released",
+        Some(actor_id),
+        &json!({
+            "reason": reason,
+            "leases": leases,
+        }),
+        now,
+    )?;
+    Ok(leases)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1151,7 +1392,7 @@ mod tests {
         )))
         .is_err());
         let conn = Connection::open(dir.path().join(DB_FILENAME)).unwrap();
-        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
         drop(conn);
         assert!(open_db_readonly_with(dir.path(), |_| Err(failure(
             rusqlite::ffi::SQLITE_READONLY
@@ -1172,7 +1413,7 @@ mod tests {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )
         .unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 3);
+        assert_eq!(user_version(&conn).unwrap(), 4);
         assert_eq!(
             sqlite_immutable_uri_from_str("/tmp/a%?#", false).unwrap(),
             "file:///tmp/a%25%3F%23?immutable=1"
@@ -1274,10 +1515,10 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn init_creates_v3_and_rejects_nonempty_unversioned_db() {
+    fn init_creates_v4_and_rejects_nonempty_unversioned_db() {
         let dir = tempdir().unwrap();
         let conn = open_db_for_init(dir.path()).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 3);
+        assert_eq!(user_version(&conn).unwrap(), 4);
         let tables = query(
             &conn,
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
@@ -1293,6 +1534,11 @@ mod tests {
                 "node_deps",
                 "nodes",
                 "notes",
+                "resource_cooldowns",
+                "resource_leases",
+                "resource_providers",
+                "resource_roles",
+                "resources",
                 "runs"
             ]
         );
@@ -1315,21 +1561,30 @@ mod tests {
     }
 
     #[test]
-    fn existing_database_admission_requires_version_three() {
+    fn existing_database_admission_enforces_v4_write_and_v3_v4_readonly() {
         let dir = tempdir().unwrap();
         for open in [open_db_existing, open_db_readonly] {
             assert_eq!(open(dir.path()).unwrap_err().exit_code(), 4);
         }
         let conn = Connection::open(dir.path().join(DB_FILENAME)).unwrap();
-        for version in [0, 1, -1, 2, 4] {
+        for version in [0, 1, -1, 2, 3, 5] {
             conn.pragma_update(None, "user_version", version).unwrap();
-            for open in [open_db_existing, open_db_readonly] {
-                let error = open(dir.path()).unwrap_err();
+            let error = open_db_existing(dir.path()).unwrap_err();
+            assert_eq!(error.exit_code(), 3);
+            assert_eq!(error.code(), "UNSUPPORTED_SCHEMA_VERSION");
+            assert_eq!(
+                error.details().unwrap(),
+                &json!({"found_version": version, "supported_version": 4})
+            );
+            if version == 3 {
+                assert!(open_db_readonly(dir.path()).is_ok());
+            } else {
+                let error = open_db_readonly(dir.path()).unwrap_err();
                 assert_eq!(error.exit_code(), 3);
                 assert_eq!(error.code(), "UNSUPPORTED_SCHEMA_VERSION");
                 assert_eq!(
                     error.details().unwrap(),
-                    &json!({"found_version": version, "supported_version": 3})
+                    &json!({"found_version": version, "supported_version": 4})
                 );
             }
             if version != 0 {
@@ -1342,7 +1597,7 @@ mod tests {
 
     fn graph() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA_V3).unwrap();
+        conn.execute_batch(SCHEMA_V4).unwrap();
         conn.execute_batch(
             "INSERT INTO runs(id, root_node_id, workspace, created_at)
              VALUES ('run1', 'r', '/work', 'now'), ('run2', 'other', '/other', 'now');",

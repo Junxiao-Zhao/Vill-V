@@ -214,12 +214,17 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
         .map(|node| db::latest_external_note_id(&tx, node))
         .transpose()?
         .flatten();
+    let run_active_nodes = match &parent {
+        Some(node) => db::run_active_non_root_nodes(&tx, &node.run_id)?,
+        None => 0,
+    };
     let mut data = json!({
         "parent_id": parent_id, "parent_status": parent.as_ref().map(|n| n.status),
         "parent_attempt": parent.as_ref().map(|n| n.attempt),
         "parent_contract_version": parent.as_ref().map(|n| n.contract_version),
         "parent_latest_external_note_id": latest_external_note_id,
         "parent_open_asks": 0,
+        "run_active_nodes": run_active_nodes,
         "can_report_done": false, "ready_to_start": [], "active": [], "needs_action": [], "waiting_deps": [],
     });
     if args.explain {

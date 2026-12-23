@@ -112,7 +112,7 @@ fn schema_admission_and_cli_surface() {
     let v: i32 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 3);
+    assert_eq!(v, 4);
     let mut stmt=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name").unwrap();
     let names: Vec<String> = stmt
         .query_map([], |r| r.get(0))
@@ -128,6 +128,11 @@ fn schema_admission_and_cli_surface() {
             "node_deps",
             "nodes",
             "notes",
+            "resource_cooldowns",
+            "resource_leases",
+            "resource_providers",
+            "resource_roles",
+            "resources",
             "runs"
         ]
     );
@@ -149,7 +154,7 @@ fn schema_admission_and_cli_surface() {
         .unwrap()
         .to_owned();
     c.err(&["spawn", &root, "--goal", "x"], 2, "USAGE_ERROR");
-    for version in [1, 2, -1, 0] {
+    for version in [1, 2, 3, -1, 0] {
         let d = Cli::new();
         let db = d.db();
         db.pragma_update(None, "user_version", version).unwrap();
