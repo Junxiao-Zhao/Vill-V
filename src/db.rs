@@ -22,6 +22,8 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 4;
 pub const MIN_READONLY_SCHEMA_VERSION: i32 = 3;
 pub const DB_FILENAME: &str = "villv.db";
 pub const BUSY_TIMEOUT_MS: u64 = 10_000;
+/// Maximum timestamp representable with a 4-digit RFC3339 year (`9999-12-31T23:59:59.999Z`).
+pub const MAX_RFC3339_EPOCH_MS: i64 = 253_402_300_799_999;
 
 const SCHEMA_V4: &str = "
 CREATE TABLE runs (
@@ -150,6 +152,7 @@ CREATE TABLE resource_roles (
     role_name TEXT NOT NULL,
     min_tier TEXT,
     prefer_json TEXT NOT NULL DEFAULT '[]',
+    recommended_effort TEXT,
     allow_scarce INTEGER NOT NULL DEFAULT 0 CHECK(allow_scarce IN (0,1)),
     heterogeneous INTEGER NOT NULL DEFAULT 0 CHECK(heterogeneous IN (0,1)),
     on_exhausted TEXT NOT NULL DEFAULT 'pause_wait'

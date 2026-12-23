@@ -1,4 +1,4 @@
-"""Compare explicitly selected beta.4 trace files. Durations are in milliseconds."""
+"""Compare explicitly selected beta.4+ (schema v3/v4) trace files. Durations are in milliseconds."""
 
 import argparse
 import json

@@ -684,12 +684,13 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
         ask_summary["total_wait_ms"] = json!(ask_summary["total_wait_ms"].as_i64().unwrap() + ms);
     }
 
-    let now_ms = db::now_epoch_ms();
     let trace_resources = match &pool {
-        Some(pool) => resource::resource_snapshot_json(pool, now_ms, None, None),
+        Some(pool) => resource::resource_snapshot_json(pool, cutoff, None, None),
         None => Vec::new(),
     };
     let mut leased_holders: BTreeSet<String> = BTreeSet::new();
+    let mut active_leases_by_holder: BTreeMap<String, usize> = BTreeMap::new();
+    let mut open_claim_nodes: BTreeSet<String> = BTreeSet::new();
     let mut active_by_res: BTreeMap<String, usize> = BTreeMap::new();
     let mut peak_by_res: BTreeMap<String, usize> = BTreeMap::new();
     let mut acq_by_res: BTreeMap<String, usize> = BTreeMap::new();
@@ -703,12 +704,63 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
 
     for e in &events {
         match e.kind.as_str() {
-            "resource_acquired" => {
-                if let Some(holder) = e.data.get("holder_node_id").and_then(Value::as_str) {
-                    leased_holders.insert(holder.to_owned());
+            "node_resumed" => {
+                if let Some(nid) = &e.node {
+                    open_claim_nodes.insert(nid.clone());
+                    if active_leases_by_holder.get(nid).copied().unwrap_or(0) > 0 {
+                        leased_holders.insert(nid.clone());
+                    }
                 }
+            }
+            "node_reported" => {
+                if let Some(nid) = &e.node {
+                    open_claim_nodes.remove(nid);
+                }
+            }
+            "node_failed" => {
+                if let Some(nid) = &e.node {
+                    open_claim_nodes.remove(nid);
+                }
+                if let Some(desc) = e
+                    .data
+                    .get("changes")
+                    .and_then(|c| c.get("cancelled_descendants"))
+                    .and_then(Value::as_array)
+                {
+                    for nid in desc.iter().filter_map(Value::as_str) {
+                        open_claim_nodes.remove(nid);
+                    }
+                }
+            }
+            "node_cancelled" => {
+                if let Some(nid) = &e.node {
+                    open_claim_nodes.remove(nid);
+                }
+                if let Some(nodes) = e
+                    .data
+                    .get("changes")
+                    .and_then(|c| c.get("cancelled_nodes"))
+                    .and_then(Value::as_array)
+                {
+                    for nid in nodes.iter().filter_map(Value::as_str) {
+                        open_claim_nodes.remove(nid);
+                    }
+                }
+            }
+            "resource_acquired" => {
+                let top_holder = e.data.get("holder_node_id").and_then(Value::as_str);
                 if let Some(leases) = e.data.get("leases").and_then(Value::as_array) {
                     for l in leases {
+                        if let Some(holder) = l
+                            .get("holder_node_id")
+                            .and_then(Value::as_str)
+                            .or(top_holder)
+                        {
+                            *active_leases_by_holder.entry(holder.to_owned()).or_default() += 1;
+                            if open_claim_nodes.contains(holder) {
+                                leased_holders.insert(holder.to_owned());
+                            }
+                        }
                         if let Some(rid) = l.get("resource_id").and_then(Value::as_str) {
                             seen_res_ids.insert(rid.to_owned());
                             let cur = active_by_res.entry(rid.to_owned()).or_default();
@@ -725,6 +777,10 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
             "resource_released" => {
                 if let Some(leases) = e.data.get("leases").and_then(Value::as_array) {
                     for l in leases {
+                        if let Some(holder) = l.get("holder_node_id").and_then(Value::as_str) {
+                            let cur = active_leases_by_holder.entry(holder.to_owned()).or_default();
+                            *cur = cur.saturating_sub(1);
+                        }
                         if let Some(rid) = l.get("resource_id").and_then(Value::as_str) {
                             let cur = active_by_res.entry(rid.to_owned()).or_default();
                             *cur = cur.saturating_sub(1);

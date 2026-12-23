@@ -65,6 +65,7 @@ pub(crate) struct RoleRow {
     pub role_name: String,
     pub min_tier: Option<String>,
     pub prefer: Vec<String>,
+    pub recommended_effort: Option<String>,
     pub allow_scarce: bool,
     pub heterogeneous: bool,
     pub on_exhausted: OnExhausted,
@@ -318,14 +319,14 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
     let mut roles = BTreeMap::new();
     for row in db::query(
         conn,
-        "SELECT role_name, min_tier, prefer_json, allow_scarce, heterogeneous, on_exhausted, updated_at
+        "SELECT role_name, min_tier, prefer_json, recommended_effort, allow_scarce, heterogeneous, on_exhausted, updated_at
          FROM resource_roles WHERE run_id = ?1 ORDER BY role_name",
         [run_id],
         |r| {
             let on_ex_str: String = r.get("on_exhausted")?;
             let on_exhausted = on_ex_str.parse::<OnExhausted>().map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
-                    5,
+                    6,
                     rusqlite::types::Type::Text,
                     Box::new(e),
                 )
@@ -334,6 +335,7 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
                 role_name: r.get("role_name")?,
                 min_tier: r.get("min_tier")?,
                 prefer: db::json_column(r, "prefer_json")?,
+                recommended_effort: r.get("recommended_effort")?,
                 allow_scarce: r.get::<_, i64>("allow_scarce")? != 0,
                 heterogeneous: r.get::<_, i64>("heterogeneous")? != 0,
                 on_exhausted,
@@ -371,11 +373,49 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
     })
 }
 
-fn resource_matches_scope(res: &ResourceRow, scope_type: &str, scope_id: &str) -> bool {
+fn scope_matches_parts(
+    resource_id: &str,
+    quota_group: Option<&str>,
+    provider_id: Option<&str>,
+    scope_type: &str,
+    scope_id: &str,
+) -> bool {
     match scope_type {
-        "resource" => res.resource_id == scope_id,
-        "quota_group" => res.quota_group.as_deref() == Some(scope_id),
-        "provider" => res.provider_id.as_deref() == Some(scope_id),
+        "resource" => resource_id == scope_id,
+        "quota_group" => quota_group == Some(scope_id),
+        "provider" => provider_id == Some(scope_id),
+        _ => false,
+    }
+}
+
+fn resource_matches_scope(res: &ResourceRow, scope_type: &str, scope_id: &str) -> bool {
+    scope_matches_parts(
+        &res.resource_id,
+        res.quota_group.as_deref(),
+        res.provider_id.as_deref(),
+        scope_type,
+        scope_id,
+    )
+}
+
+fn policy_retains_cooldown_scope(
+    policy: &ResourcePolicyInput,
+    scope_type: &str,
+    scope_id: &str,
+) -> bool {
+    match scope_type {
+        "resource" => policy.resources.contains_key(scope_id),
+        "quota_group" => policy
+            .resources
+            .values()
+            .any(|r| r.quota_group.as_deref() == Some(scope_id)),
+        "provider" => {
+            policy.providers.contains_key(scope_id)
+                || policy
+                    .resources
+                    .values()
+                    .any(|r| r.provider.as_deref() == Some(scope_id))
+        }
         _ => false,
     }
 }
@@ -606,6 +646,21 @@ fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, Vlv
                 json!({"field": "resources"}),
             ));
         }
+        for (field, val) in [
+            ("provider", &r.provider),
+            ("model", &r.model),
+            ("quota_group", &r.quota_group),
+            ("quota_class", &r.quota_class),
+        ] {
+            if let Some(s) = val {
+                if s.trim().is_empty() {
+                    return Err(VlvError::usage(
+                        format!("resource {rid:?} field {field} must be non-blank when specified"),
+                        json!({"resource_id": rid, "field": field}),
+                    ));
+                }
+            }
+        }
         if r.capacity < 1 {
             return Err(VlvError::usage(
                 format!("resource {rid:?} capacity must be >= 1"),
@@ -652,6 +707,14 @@ fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, Vlv
                         tier_order.join(", ")
                     ),
                     json!({"role_name": role_name, "min_tier": min_tier, "tier_order": tier_order}),
+                ));
+            }
+        }
+        if let Some(eff) = &role.recommended_effort {
+            if eff.trim().is_empty() {
+                return Err(VlvError::usage(
+                    format!("role {role_name:?} recommended_effort must be non-blank when specified"),
+                    json!({"role_name": role_name, "field": "recommended_effort"}),
                 ));
             }
         }
@@ -859,14 +922,15 @@ pub fn cmd_set(
         tx.execute("DELETE FROM resource_roles WHERE run_id = ?1", [&run.id])?;
         for (role_name, role) in &policy.roles {
             tx.execute(
-                "INSERT INTO resource_roles(run_id, role_name, min_tier, prefer_json, allow_scarce,
-                                            heterogeneous, on_exhausted, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO resource_roles(run_id, role_name, min_tier, prefer_json, recommended_effort,
+                                            allow_scarce, heterogeneous, on_exhausted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     run.id,
                     role_name,
                     role.min_tier,
                     json!(role.prefer).to_string(),
+                    role.recommended_effort,
                     i64::from(role.allow_scarce),
                     i64::from(role.heterogeneous),
                     role.on_exhausted.as_str(),
@@ -875,51 +939,66 @@ pub fn cmd_set(
             )?;
         }
 
-        let reset_cooldowns = if args.reset_health {
-            let existing_cds: Vec<(String, String, String)> = db::query(
-                tx,
-                "SELECT scope_type, scope_id, cooldown_until
-                 FROM resource_cooldowns WHERE run_id = ?1 ORDER BY scope_type, scope_id",
-                [&run.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        let existing_cds: Vec<(String, String, String)> = db::query(
+            tx,
+            "SELECT scope_type, scope_id, cooldown_until
+             FROM resource_cooldowns WHERE run_id = ?1 ORDER BY scope_type, scope_id",
+            [&run.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let mut cleared_cooldowns = 0usize;
+        for (scope_type, scope_id, cooldown_until) in &existing_cds {
+            let should_clear = args.reset_health
+                || !policy_retains_cooldown_scope(&policy, scope_type, scope_id);
+            if !should_clear {
+                continue;
+            }
+            cleared_cooldowns += tx.execute(
+                "DELETE FROM resource_cooldowns WHERE run_id = ?1 AND scope_type = ?2 AND scope_id = ?3",
+                params![run.id, scope_type, scope_id],
             )?;
-            let deleted =
-                tx.execute("DELETE FROM resource_cooldowns WHERE run_id = ?1", [&run.id])?;
-            for (scope_type, scope_id, cooldown_until) in &existing_cds {
-                let is_unexpired = db::parse_rfc3339_epoch_ms(cooldown_until)
-                    .is_ok_and(|until_ms| now_ms < until_ms);
-                let cleared_from = if is_unexpired { "cooldown" } else { "probing" };
-                let affected: Vec<&str> = policy
+            let is_unexpired = db::parse_rfc3339_epoch_ms(cooldown_until)
+                .is_ok_and(|until_ms| now_ms < until_ms);
+            let cleared_from = if is_unexpired { "cooldown" } else { "probing" };
+            let reason = if args.reset_health {
+                "reset_health"
+            } else {
+                "policy_removed"
+            };
+            let affected: Vec<&str> = if args.reset_health {
+                policy
                     .resources
                     .iter()
-                    .filter(|(rid, r)| match scope_type.as_str() {
-                        "resource" => rid.as_str() == scope_id.as_str(),
-                        "quota_group" => r.quota_group.as_deref() == Some(scope_id.as_str()),
-                        "provider" => r.provider.as_deref() == Some(scope_id.as_str()),
-                        _ => false,
+                    .filter(|(rid, r)| {
+                        scope_matches_parts(
+                            rid,
+                            r.quota_group.as_deref(),
+                            r.provider.as_deref(),
+                            scope_type,
+                            scope_id,
+                        )
                     })
                     .map(|(rid, _)| rid.as_str())
-                    .collect();
-                db::append_event(
-                    tx,
-                    &run.id,
-                    Some(&actor_node.id),
-                    "resource_recovered",
-                    Some(&actor_node.id),
-                    &json!({
-                        "scope_type": scope_type,
-                        "scope_id": scope_id,
-                        "cleared_from": cleared_from,
-                        "reason": "reset_health",
-                        "affected_resources": affected,
-                    }),
-                    &now,
-                )?;
-            }
-            deleted
-        } else {
-            0
-        };
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            db::append_event(
+                tx,
+                &run.id,
+                Some(&actor_node.id),
+                "resource_recovered",
+                Some(&actor_node.id),
+                &json!({
+                    "scope_type": scope_type,
+                    "scope_id": scope_id,
+                    "cleared_from": cleared_from,
+                    "reason": reason,
+                    "affected_resources": affected,
+                }),
+                &now,
+            )?;
+        }
 
         let event_data = json!({
             "tier_order": tier_order,
@@ -927,7 +1006,7 @@ pub fn cmd_set(
             "resource_count": policy.resources.len(),
             "role_count": policy.roles.len(),
             "reset_health": args.reset_health,
-            "cleared_cooldowns": reset_cooldowns,
+            "cleared_cooldowns": cleared_cooldowns,
         });
         let event_seq = db::append_event(
             tx,
@@ -948,7 +1027,7 @@ pub fn cmd_set(
                 "resource_count": policy.resources.len(),
                 "role_count": policy.roles.len(),
                 "reset_health": args.reset_health,
-                "cleared_cooldowns": reset_cooldowns,
+                "cleared_cooldowns": cleared_cooldowns,
                 "event_seq": event_seq,
             }),
         ))
@@ -1035,6 +1114,12 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
     let run_active_nodes = db::run_active_non_root_nodes(&tx, &run_id)?;
     if version < 4 {
         tx.commit()?;
+        if let Some(rf) = &args.resource {
+            return Err(VlvError::not_found(
+                format!("resource {rf} does not exist in run {run_id}"),
+                json!({"run_id": run_id, "resource_id": rf}),
+            ));
+        }
         return Ok(output(
             "resource status",
             json!({
@@ -1114,6 +1199,7 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
                 "min_tier": r.min_tier,
                 "prefer": r.prefer,
                 "resolved_prefer": expand_role_prefer(&pool, r, now_ms),
+                "recommended_effort": r.recommended_effort,
                 "allow_scarce": r.allow_scarce,
                 "heterogeneous": r.heterogeneous,
                 "on_exhausted": r.on_exhausted,
@@ -1474,11 +1560,16 @@ pub fn cmd_select(
             ));
         };
         let eff = evaluate_resource(&pool, res, now_ms);
+        let recommended_effort = pool
+            .roles
+            .get(&args.role)
+            .and_then(|r| r.recommended_effort.clone());
         return Ok(output(
             "resource select",
             json!({
                 "run_id": run_id,
                 "role": args.role,
+                "recommended_effort": recommended_effort,
                 "selected": {
                     "resource_id": res.resource_id,
                     "provider_id": res.provider_id,
@@ -1571,18 +1662,23 @@ pub fn cmd_select(
             {
                 d["role"] = json!(args.role);
                 d["on_exhausted"] = json!(on_exhausted);
-                d["next_cooldown_expiry"] = json!(next_expiry);
+                d["next_cooldown_expiry"] = d.get("cooldown_until").cloned().unwrap_or(Value::Null);
                 d["skipped"] = json!(skipped);
             }
             err
         })?;
 
         let eff = evaluate_resource(&pool, res, now_ms);
+        let recommended_effort = pool
+            .roles
+            .get(&args.role)
+            .and_then(|r| r.recommended_effort.clone());
         Ok(output(
             "resource select",
             json!({
                 "run_id": run.id,
                 "role": args.role,
+                "recommended_effort": recommended_effort,
                 "selected": {
                     "resource_id": res.resource_id,
                     "provider_id": res.provider_id,
@@ -1891,32 +1987,23 @@ pub fn cmd_cooldown(
                 )
             })?,
         };
+        if !(0..=db::MAX_RFC3339_EPOCH_MS).contains(&until_ms) {
+            return Err(VlvError::usage(
+                "cooldown timestamp exceeds supported RFC3339 range (year 0000..=9999 UTC)",
+                json!({
+                    "until": args.until,
+                    "for": args.for_duration,
+                    "max_until": "9999-12-31T23:59:59.999Z",
+                }),
+            ));
+        }
         let until_str = db::format_epoch_ms_rfc3339(until_ms);
         let now_str = db::format_epoch_ms_rfc3339(now_ms);
         let remaining_ms = (until_ms - now_ms).max(0);
 
         let pool = load_pool_state(tx, &run.id)?;
-        let (scope_type, scope_id, affected) = if args.scope == CooldownScope::Auto {
-            if let Some(res) = pool.resources.get(&args.target) {
-                if pool
-                    .cooldowns
-                    .iter()
-                    .any(|cd| cd.scope_type == "resource" && cd.scope_id == res.resource_id)
-                {
-                    (
-                        "resource".to_owned(),
-                        res.resource_id.clone(),
-                        vec![res.resource_id.clone()],
-                    )
-                } else {
-                    resolve_cooldown_scope(&pool, &run.id, &args.target, CooldownScope::Auto)?
-                }
-            } else {
-                resolve_cooldown_scope(&pool, &run.id, &args.target, CooldownScope::Auto)?
-            }
-        } else {
-            resolve_cooldown_scope(&pool, &run.id, &args.target, args.scope)?
-        };
+        let (scope_type, scope_id, affected) =
+            resolve_cooldown_scope(&pool, &run.id, &args.target, args.scope)?;
 
         tx.execute(
             "INSERT INTO resource_cooldowns(run_id, scope_type, scope_id, health_state, cooldown_until,
@@ -1978,6 +2065,40 @@ pub fn cmd_cooldown(
     })
 }
 
+fn resolve_recover_scope(
+    pool: &PoolState,
+    run_id: &str,
+    target: &str,
+    scope: CooldownScope,
+    now_ms: i64,
+) -> Result<(String, String, Vec<String>), VlvError> {
+    if scope == CooldownScope::Auto {
+        if let Some(res) = pool.resources.get(target) {
+            let specificity = |st: &str| match st {
+                "resource" => 0u8,
+                "quota_group" => 1u8,
+                "provider" => 2u8,
+                _ => 3u8,
+            };
+            if let Some(cd) = pool
+                .cooldowns
+                .iter()
+                .filter(|cd| resource_matches_scope(res, &cd.scope_type, &cd.scope_id))
+                .min_by_key(|cd| (now_ms >= cd.cooldown_until_ms, specificity(&cd.scope_type)))
+            {
+                let affected: Vec<String> = pool
+                    .resources
+                    .values()
+                    .filter(|r| resource_matches_scope(r, &cd.scope_type, &cd.scope_id))
+                    .map(|r| r.resource_id.clone())
+                    .collect();
+                return Ok((cd.scope_type.clone(), cd.scope_id.clone(), affected));
+            }
+        }
+    }
+    resolve_cooldown_scope(pool, run_id, target, scope)
+}
+
 pub fn cmd_recover(
     state_dir: &Path,
     actor: Option<&str>,
@@ -1998,28 +2119,10 @@ pub fn cmd_recover(
             WriteAction::ResourceRecover,
         )?;
 
+        let now_ms = db::now_epoch_ms();
         let pool = load_pool_state(tx, &run.id)?;
-        let (scope_type, scope_id, affected) = if args.scope == CooldownScope::Auto {
-            if let Some(res) = pool.resources.get(&args.target) {
-                if pool
-                    .cooldowns
-                    .iter()
-                    .any(|cd| cd.scope_type == "resource" && cd.scope_id == res.resource_id)
-                {
-                    (
-                        "resource".to_owned(),
-                        res.resource_id.clone(),
-                        vec![res.resource_id.clone()],
-                    )
-                } else {
-                    resolve_cooldown_scope(&pool, &run.id, &args.target, CooldownScope::Auto)?
-                }
-            } else {
-                resolve_cooldown_scope(&pool, &run.id, &args.target, CooldownScope::Auto)?
-            }
-        } else {
-            resolve_cooldown_scope(&pool, &run.id, &args.target, args.scope)?
-        };
+        let (scope_type, scope_id, affected) =
+            resolve_recover_scope(&pool, &run.id, &args.target, args.scope, now_ms)?;
 
         let existing = pool
             .cooldowns
@@ -2039,7 +2142,6 @@ pub fn cmd_recover(
             ));
         };
 
-        let now_ms = db::now_epoch_ms();
         let now_str = db::format_epoch_ms_rfc3339(now_ms);
         let is_unexpired = now_ms < cd.cooldown_until_ms;
         if is_unexpired && actor_node.id != run.root_node_id {

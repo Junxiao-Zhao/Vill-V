@@ -753,6 +753,7 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     c3.ok(&["next"]);
     let st3 = c3.ok(&["resource", "status"]);
     assert_eq!(st3["resources"].as_array().unwrap().len(), 0);
+    c3.err(&["resource", "status", "--resource", "missing"], 4, "NOT_FOUND");
     let (code3, env3) = c3.run(&["trace", "--run", "run1"], None);
     assert_eq!(code3, 0);
     assert_eq!(env3["data"]["source"]["schema_version"], 3);
@@ -836,6 +837,7 @@ fn orthogonal_model_and_provider_priority_expansion() {
             "review": {
                 "min_tier": "strong",
                 "prefer": ["model-1", "model-2"],
+                "recommended_effort": "medium",
                 "on_exhausted": "pause_wait"
             },
             "tie_only": {
@@ -876,6 +878,7 @@ fn orthogonal_model_and_provider_priority_expansion() {
     let roles = st["roles"].as_array().unwrap();
     let review = roles.iter().find(|r| r["role_name"] == "review").unwrap();
     assert_eq!(review["prefer"], json!(["model-1", "model-2"]));
+    assert_eq!(review["recommended_effort"], json!("medium"));
     assert_eq!(
         review["resolved_prefer"],
         json!(["high-m1", "low-m1", "tie-a-m2", "tie-b-m2"])
@@ -883,6 +886,7 @@ fn orthogonal_model_and_provider_priority_expansion() {
     // Pinned exact resource_id takes precedence and deduplicates against subsequent model expansion
     let pinned = roles.iter().find(|r| r["role_name"] == "pinned").unwrap();
     assert_eq!(pinned["prefer"], json!(["low-m1", "model-1"]));
+    assert_eq!(pinned["recommended_effort"], json!(null));
     assert_eq!(pinned["resolved_prefer"], json!(["low-m1", "high-m1"]));
 
     // Spawn two worker nodes to test runtime load-balancing across equal-priority peers vs strict priority ordering
@@ -912,6 +916,7 @@ fn orthogonal_model_and_provider_priority_expansion() {
         "resource", "select", "--role", "review", "--acquire", "--for", &n2, "--as", "n1",
     ]);
     assert_eq!(h1["selected"]["resource_id"], "high-m1");
+    assert_eq!(h1["recommended_effort"], json!("medium"));
     let h2 = c.ok(&[
         "resource", "select", "--role", "review", "--acquire", "--for", &n3, "--as", "n1",
     ]);
@@ -926,6 +931,7 @@ fn orthogonal_model_and_provider_priority_expansion() {
     ]);
     let s2 = c.ok(&["resource", "select", "--role", "review"]);
     assert_eq!(s2["selected"]["resource_id"], "low-m1");
+    assert_eq!(s2["recommended_effort"], json!("medium"));
 
     // Flipping provider priorities without touching roles flips selection order
     let mut flipped = policy.clone();
@@ -939,7 +945,7 @@ fn orthogonal_model_and_provider_priority_expansion() {
     assert_eq!(s3["selected"]["resource_id"], "low-m1");
 
     // Unknown model/resource in prefer is still rejected with USAGE_ERROR
-    let mut bad = policy;
+    let mut bad = policy.clone();
     bad["roles"]["review"]["prefer"] = json!(["nonexistent-model"]);
     c.err_stdin(
         &["resource", "set", "--file", "-", "--as", "n1"],
@@ -947,4 +953,163 @@ fn orthogonal_model_and_provider_priority_expansion() {
         2,
         "USAGE_ERROR",
     );
+
+    // Blank recommended_effort is rejected with USAGE_ERROR
+    let mut blank_eff = policy;
+    blank_eff["roles"]["review"]["recommended_effort"] = json!("   ");
+    c.err_stdin(
+        &["resource", "set", "--file", "-", "--as", "n1"],
+        &serde_json::to_string(&blank_eff).unwrap(),
+        2,
+        "USAGE_ERROR",
+    );
+}
+
+#[test]
+fn resource_pool_edge_case_regressions() {
+    let c = Cli::new();
+    c.ok(&["init", "--goal", "edge cases", "--max-depth", "2"]);
+
+    // F7: Blank ResourceDefInput optional strings (quota_group, provider, model, quota_class) are rejected
+    for field in ["provider", "model", "quota_group", "quota_class"] {
+        let mut r = json!({"capacity": 1});
+        r[field] = json!("  ");
+        let p = json!({ "resources": { "r1": r } });
+        c.err_stdin(
+            &["resource", "set", "--file", "-", "--as", "n1"],
+            &serde_json::to_string(&p).unwrap(),
+            2,
+            "USAGE_ERROR",
+        );
+    }
+
+    let policy = json!({
+        "providers": { "prov-a": {} },
+        "resources": {
+            "slot": { "capacity": 1 },
+            "r1": { "provider": "prov-a", "model": "m1", "quota_group": "qg-a", "tier": "strong", "capacity": 2 },
+            "r2": { "provider": "prov-a", "model": "m2", "quota_group": "qg-a", "tier": "strong", "capacity": 2 },
+            "r-old": { "provider": "prov-a", "model": "m3", "quota_group": "qg-old", "tier": "light", "capacity": 1 }
+        },
+        "roles": {
+            "worker": { "prefer": ["r1", "r2"], "on_exhausted": "pause_wait" }
+        }
+    });
+    c.ok_stdin(
+        &["resource", "set", "--file", "-", "--as", "n1"],
+        &serde_json::to_string(&policy).unwrap(),
+    );
+
+    // F1: Cooldown timestamps past year 9999 are rejected with USAGE_ERROR (never brick DB)
+    c.err(
+        &["resource", "cooldown", "r1", "--for", "9999999d", "--reason", "too far", "--as", "n1"],
+        2,
+        "USAGE_ERROR",
+    );
+    c.err(
+        &[
+            "resource", "cooldown", "r1", "--until", "9999-12-31T23:59:59.999-12:00",
+            "--reason", "tz overflow", "--as", "n1",
+        ],
+        2,
+        "USAGE_ERROR",
+    );
+    c.ok(&["resource", "status"]);
+
+    // F2a: Provider-scoped cooldown can be recovered via resource ID with --scope auto
+    c.ok(&[
+        "resource", "cooldown", "prov-a", "--scope", "provider",
+        "--for", "30m", "--reason", "prov limit", "--as", "n1",
+    ]);
+    let rec_prov = c.ok(&["resource", "recover", "r1", "--as", "n1"]);
+    assert_eq!(rec_prov["scope_type"], "provider");
+    assert_eq!(rec_prov["scope_id"], "prov-a");
+    assert_eq!(rec_prov["already_available"], false);
+    assert_eq!(
+        c.ok(&["resource", "status", "--resource", "r1"])["resources"][0]["health"],
+        "available"
+    );
+
+    // F2b: Existing resource-scoped cooldown does NOT hijack --scope auto cooldown away from quota_group
+    c.ok(&[
+        "resource", "cooldown", "r1", "--scope", "resource",
+        "--for", "5m", "--reason", "single", "--as", "n1",
+    ]);
+    let cd_qg = c.ok(&[
+        "resource", "cooldown", "r1", "--for", "20m", "--reason", "shared 429", "--as", "n1",
+    ]);
+    assert_eq!(cd_qg["scope_type"], "quota_group");
+    assert_eq!(cd_qg["scope_id"], "qg-a");
+    assert_eq!(
+        c.ok(&["resource", "status", "--resource", "r2"])["resources"][0]["health"],
+        "cooldown"
+    );
+    c.ok(&["resource", "recover", "r1", "--scope", "resource", "--as", "n1"]);
+    c.ok(&["resource", "recover", "qg-a", "--scope", "quota-group", "--as", "n1"]);
+
+    // F4: select --acquire --also <cooled_slot> reports the blocking slot's cooldown_until as next_cooldown_expiry
+    let slot_cd = c.ok(&[
+        "resource", "cooldown", "slot", "--for", "30m", "--reason", "slot busy", "--as", "n1",
+    ]);
+    let slot_until = slot_cd["cooldown_until"].as_str().unwrap().to_owned();
+    let (sel_code, sel_env) = c.run(
+        &["resource", "select", "--role", "worker", "--acquire", "--also", "slot", "--as", "n1"],
+        None,
+    );
+    assert_eq!(sel_code, 3);
+    assert_eq!(sel_env["error"]["code"], "RESOURCE_EXHAUSTED");
+    assert_eq!(sel_env["error"]["details"]["blocked_by"], "slot");
+    assert_eq!(sel_env["error"]["details"]["next_cooldown_expiry"], slot_until);
+    c.ok(&["resource", "recover", "slot", "--as", "n1"]);
+
+    // F3: Removing a cooled resource/quota_group via resource set (without --reset-health) prunes orphaned cooldowns
+    c.ok(&[
+        "resource", "cooldown", "r-old", "--for", "30m", "--reason", "old qg", "--as", "n1",
+    ]);
+    let mut trimmed = policy.clone();
+    trimmed["resources"].as_object_mut().unwrap().remove("r-old");
+    let set_out = c.ok_stdin(
+        &["resource", "set", "--file", "-", "--as", "n1"],
+        &serde_json::to_string(&trimmed).unwrap(),
+    );
+    assert_eq!(set_out["cleared_cooldowns"], 1);
+    assert_eq!(c.ok(&["resource", "status"])["cooldowns"].as_array().unwrap().len(), 0);
+    let tr_f3 = c.ok(&["trace", "--run", "run1"]);
+    assert_eq!(tr_f3["summary"]["resources"]["active_cooldowns"], 0);
+    assert!(tr_f3["summary"]["resources"]["cooldown_intervals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|ci| !ci["ended_at"].is_null()));
+
+    // F5: trace evaluates data.resources[] at snapshot cutoff (deterministic even after cooldown wall-clock expiry)
+    c.ok(&[
+        "resource", "cooldown", "r1", "--scope", "resource",
+        "--for", "60ms", "--reason", "short", "--as", "n1",
+    ]);
+    std::thread::sleep(std::time::Duration::from_millis(90));
+    let tr_a = c.ok(&["trace", "--run", "run1"]);
+    let tr_b = c.ok(&["trace", "--run", "run1"]);
+    let res_a = tr_a["resources"].as_array().unwrap().iter().find(|r| r["resource_id"] == "r1").unwrap();
+    let res_b = tr_b["resources"].as_array().unwrap().iter().find(|r| r["resource_id"] == "r1").unwrap();
+    assert_eq!(res_a["health"], "cooldown");
+    assert_eq!(res_a, res_b);
+    c.ok(&["resource", "recover", "r1", "--scope", "resource", "--as", "n1"]);
+
+    // F6: Pre-dispatch acquire -> rollback release -> later unleased claim counts as unleased_claimed_leaves
+    let n2 = c.ok(&["spawn", "n1", "--goal", "rolled back leaf", "--as", "n1"])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.ok(&["resource", "acquire", "r2", "--for", &n2, "--as", "n1"]);
+    c.ok(&["resource", "release", "--all", "--for", &n2, "--as", "n1"]);
+    let res_n2 = c.ok(&["resume", &n2, "--attempt", "0", "--as", &n2]);
+    let att_n2 = res_n2["attempt"].as_u64().unwrap().to_string();
+    let cv_n2 = res_n2["contract_version"].as_u64().unwrap().to_string();
+    c.ok(&[
+        "report", &n2, "--status", "done", "--summary", "done unleased",
+        "--attempt", &att_n2, "--contract-version", &cv_n2, "--as", &n2,
+    ]);
+    let tr_f6 = c.ok(&["trace", "--run", "run1"]);
+    assert_eq!(tr_f6["summary"]["resources"]["unleased_claimed_leaves"], 1);
 }

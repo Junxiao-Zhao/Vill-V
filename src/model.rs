@@ -545,6 +545,7 @@ pub struct RolePolicyInput {
     pub min_tier: Option<String>,
     #[serde(default)]
     pub prefer: Vec<String>,
+    pub recommended_effort: Option<String>,
     #[serde(default)]
     pub allow_scarce: bool,
     #[serde(default)]
