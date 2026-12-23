@@ -34,6 +34,9 @@ Keeps [SKILL.md](SKILL.md), [references/execution.md](references/execution.md), 
 - **Ledger reads**: Query the current ledger's mount when only one is needed. If both are needed and one explicit `vlv note list` response already holds both bodies, reuse them in-turn after matching each mount `node_id`, `scope`, `topic`, and `note_id`, with the same round, authorization, and disposition checks. If missing, query its mount (e.g., sibling `subtree`), raise `--limit` to `total_matching` if truncated, or use `--include-superseded` for required historical IDs.
 - **Proactive notification**: Routine info -> `note add`; contract changes -> `amend --contract` first. Material authorized mid-turn updates (where supported): (1) `note add` first (`topic`, `note_id`), (2) notify live authorized unit with `node_id`, `topic`, `note_id`, action. Delivery proves neither read nor halt (no messaging task or `resume`); only if an immediate halt is required, stop via host and confirm exit. Otherwise await callbacks; ordinary leaves do not poll.
 - **Parent reconciliation**: Before dispatching from `next <parent>`, wait if live in host and verify `parent_open_asks == 0`.
+- **Start evidence**: A dispatch receipt confirms submission only. Use bounded start confirmation where the host offers it. A timeout alone establishes neither quota exhaustion nor termination. Before replacing a unit, confirm exit and follow [Flow C](#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover).
+- **Shared resource issues**: The affected worker or its parent records a `--scope run` note for other leads when a failure affects further dispatch. Include the evidence, affected model or path, and reset time if known. Before new launches or retries, read applicable notices. Avoid the confirmed unavailable resource until reset or evidence of recovery. Then confirm a real assignment starts before expanding and update the notice. Keep unaffected work moving.
+- **Messages**: Use a supported wakeup for a blocking decision or time-critical handoff. A queued message may wait until a later turn. Leave recoverable evidence and check its disposition at the next opportunity. Match delayed notices to the current assignment, attempt and revision before acting. A late planning notice must not reopen an answered gate or repeat completed work.
 
 ## 3. Harness Capability Matrix & Mappings
 
@@ -87,6 +90,7 @@ On wake without terminal `report`, verify callback unit identity & target attemp
 4. **Active leaf** (`has_children==false`, 0 open asks, no unadjudicated `breaker:<key>` for `c.attempt`, no report): re-dispatch if `just_unblocked` in `next <parent>`; else escalate failure to `root`.
 
 **Host-confirmed abnormal exit / timeout (Crash Takeover)**:
+- Before retry or takeover, check [resource availability](#2-statehost-boundary--continuation-modes) and the user's fallback authorization.
 - Confirm `c` exited (kill via §3 if live; `vlv fail` stops nothing). `fail --target-attempt <failed_attempt>` fences **target** (`CONFLICT` `expected_target_attempt` -> discard stale callback); `--attempt` on `cancel`/`retry`/`amend` fences **actor** only.
 - **Leaf (`pending | active`, zero `pending | active` descendants)**:
   1. `fail <c> [--attempt <p_att>] --target-attempt <failed_attempt> --reason "..." --as <parent>` (check `show <c>` if uncertain).

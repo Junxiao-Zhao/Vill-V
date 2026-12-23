@@ -24,6 +24,13 @@ With `parallel-work`, one lead assigns non-overlapping groups of modules, checks
 
 With `research-loop`, each result informs the next experiment. The agent can stop early if another test would not change the decision. A report showing why no option met the target is a valid outcome.
 
+### Keep several goals moving
+
+> Finish the catalog in batches and audit each area independently. Prepare fixes as you find problems.
+> I will approve each production change. Keep cataloging while I review.
+
+With [stewardship](skills/stewardship/SKILL.md), the coordinator checks all outstanding goals whenever work returns. If a batch needs a tool fix, it records who will resume that batch and what evidence will unblock it. A callback about the tool is a reason to revisit the catalog.
+
 ### Turn repeated work into a skill
 
 > Use `$reflexivity` to review the three [traces](#trace-viewer) I've attached from our last CI investigations.
@@ -35,11 +42,11 @@ Suppose data preparation started after the build in all three runs. Did it have 
 
 ## Skill Family
 
-[villv](skills/villv/SKILL.md) helps an agent choose or combine the six collaboration skills. You can also invoke a skill directly. If a domain skill already covers the task, it takes priority and can reuse these skills.
+[villv](skills/villv/SKILL.md) helps an agent choose or combine the seven collaboration skills. You can also invoke a skill directly. If a domain skill already covers the task, it takes priority and can reuse these skills.
 
 ```mermaid
 flowchart TB
-    entry["villv"] -->|Coordinate work| work["parallel-work<br/>pipeline"]
+    entry["villv"] -->|Coordinate work| work["parallel-work<br/>pipeline<br/>stewardship"]
     entry -->|Evaluate results| assess["review-loop<br/>best-of-n"]
     entry -->|Investigate| explore["hypothesis-testing<br/>research-loop"]
     work --> state[("vlv · Shared run state")]
@@ -58,6 +65,7 @@ flowchart TB
 | [best-of-n](skills/best-of-n/SKILL.md) | You need one winner from independent candidates judged by the same criteria. |
 | [hypothesis-testing](skills/hypothesis-testing/SKILL.md) | You need a verified solution and investigators can share clues to rule out competing explanations. |
 | [research-loop](skills/research-loop/SKILL.md) | Evidence guides the next round and a negative result is a valid outcome. |
+| [stewardship](skills/stewardship/SKILL.md) | Ongoing goals need coordination as findings, approvals or available resources change the plan. |
 | [reflexivity](skills/reflexivity/SKILL.md) | You explicitly ask to extract or revise a workflow from selected runs. |
 
 ### How the team works
@@ -91,7 +99,7 @@ Confirm `--version` prints `0.1.0-beta.4`, `show --help` lists `--brief`, and `t
 
 To make the family available to your agent, complete both steps.
 
-1. Copy or symlink the eight directories inside [`skills/`](skills/) side by side into your host's skills directory. The other seven skills use the launcher and shared protocol in `villv/`. Keep the directory names intact so relative links resolve.
+1. Copy or symlink all nine directories inside [`skills/`](skills/) side by side into your host's skills directory. The family shares the launcher and execution protocol in `villv/`. Keep the directory names intact so relative links resolve.
 2. Make the matching `vlv` binary available on the host's `PATH` or set `VLV_BIN` in the host's environment. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for lookup order and compatibility.
 
 Skill discovery varies by host. To check for a suitable workflow at the start of every session, you can add that instruction to your host's startup guidance. Vill-V leaves host settings and hooks untouched. `reflexivity` requires an explicit request (`allow_implicit_invocation: false`).

@@ -67,7 +67,7 @@ stage_b ──┘
 
 ## 5. Human Asks, Verification & Circuit Breakers
 
-- **Human asks**: Coordinator calls `vlv ask` (while `active`) between stages, or inserts a gate stage (`ask`, stays `active` until `root` `answer`); independent DAG branches continue without deadlock.
+- **Human asks**: Use the gate owner required by the domain. A dedicated gate stage can ask while independent siblings proceed. If the coordinator asks directly, account for the [parent dispatch restriction](../villv/references/execution.md#goal-continuity) first.
 - **Verification & negative-result locks**: Attach an independent verifier (`--after` upstream stages, heterogeneous model) prior to irreversible actions or final synthesis. When an upstream stage or container finishes `failed`, downstream `--after` stages remain locked; the coordinator inspects `show` to `retry`, `amend`, spawn recovery, or `ask`.
 - **Circuit breakers**: `vlv` enforces `max_depth`, `max_children`, `max_retries`, and `DEPENDENCY_CYCLE` across `spawn`, `amend`, and `retry` ([cli-reference.md §4](../villv/references/cli-reference.md#4-budgets--scheduling-predicates)). Cap retries by failure class; workers request topology changes via `escalations` or `ask` rather than mutating the DAG directly.
 

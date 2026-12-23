@@ -1,6 +1,6 @@
 ---
 name: villv
-description: Entry point for the Vill-V multi-agent orchestration family and already-dispatched vlv worker briefs (Load skill villv.). Use to choose or combine structured collaboration skills (parallel-work, pipeline, review-loop, best-of-n, hypothesis-testing, research-loop) when work needs durable task state, parallel fan-out, staged dependencies, bounded review, or resumable human gates via vlv CLI; also lists explicit-request-only reflexivity for user-selected run retrospectives. Do not invoke or run vlv init for simple single-session tasks that one agent can complete directly.
+description: Entry point for the Vill-V multi-agent orchestration family and already-dispatched vlv worker briefs (Load skill villv.). Choose or combine parallel-work, pipeline, review-loop, best-of-n, hypothesis-testing, research-loop and stewardship for durable task state, staged dependencies, independent checks or ongoing coordination across goals. Reflexivity is for explicit requests to review selected runs. Skip initialization for simple tasks one agent can complete directly.
 ---
 
 # Vill-V — Multi-Agent Orchestration Family
@@ -13,7 +13,7 @@ description: Entry point for the Vill-V multi-agent orchestration family and alr
 
 - **Fresh top-level (`root`) conversation start**:
   1. **Simple work stays in place**: If one agent can finish directly without durable tracking, parallel splits, or multi-round gates, work normally with **zero `vlv init`**.
-  2. **Domain skills take priority**: If a matching domain skill governs the workflow (such as repository-specific delivery or review workflows), follow the domain skill's entry and precedence rules.
+  2. **Domain skills take priority**: Follow the matching domain skill's entry and precedence rules. For ongoing goals that span batches or workflows, use [stewardship](../stewardship/SKILL.md) to coordinate them while each domain retains its own gates.
   3. **Select or combine family skills**: Pick the matching sibling skill below (or combine multiple skills inside **one** shared `vlv` run/`--state` without bouncing back to `villv` to re-select).
   4. **Direct-report appointment boundary**: When delegating hierarchically, specify goal, resources/inputs, scope boundaries, and acceptance criteria, and appoint only your own direct reports — never pre-assign lower-layer roles beneath a direct lead.
 
@@ -29,6 +29,7 @@ Check first whether zero selections can satisfy delivery: use [`research-loop`](
 | [`best-of-n`](../best-of-n/SKILL.md) | Independent candidates scored against one rubric to pick a winner (zero-qualifying fails) | Shared dead-end boards or valid negative exits |
 | [`hypothesis-testing`](../hypothesis-testing/SKILL.md) | Competing hypotheses sharing findings and dynamic dead-end pruning when delivery requires validated solution(s) | Independent scoring or valid zero-selection exits |
 | [`research-loop`](../research-loop/SKILL.md) | Evidence steers the next round or stopping point; a justified zero-selection/negative result satisfies `done` | Work requiring a winning candidate to succeed |
+| [`stewardship`](../stewardship/SKILL.md) | Goals outlast individual batches and the coordinator must revisit priorities, permissions and paused work | One fixed split, a known sequence, or a single research question |
 | [`reflexivity`](../reflexivity/SKILL.md) | Explicit request only: review user-selected Vill-V run records, falsify assumptions, and distill or revise domain skills | Live task orchestration, unrequested history scanning, or implicit invocation |
 
 ## 3. Shared Protocol & Reference Routing (Load on Demand)
