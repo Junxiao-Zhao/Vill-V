@@ -495,6 +495,12 @@ fn default_on_exhausted() -> OnExhausted {
     OnExhausted::PauseWait
 }
 
+pub const DEFAULT_PROVIDER_PRIORITY: i32 = 100;
+
+fn default_provider_priority() -> i32 {
+    DEFAULT_PROVIDER_PRIORITY
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourcePolicyInput {
@@ -512,6 +518,8 @@ pub struct ResourcePolicyInput {
 pub struct ProviderPolicyInput {
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default = "default_provider_priority")]
+    pub priority: i32,
     pub allowlist: Option<Vec<String>>,
     pub denylist: Option<Vec<String>>,
 }

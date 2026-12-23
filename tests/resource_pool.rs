@@ -812,3 +812,86 @@ fn launcher_accepts_beta5_and_rejects_beta4() {
     assert_eq!(bad.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("0.1.0-beta.5"));
 }
+
+#[test]
+fn orthogonal_model_and_provider_priority_expansion() {
+    let c = Cli::new();
+    c.ok(&["init", "--goal", "orthogonal routing", "--max-depth", "2"]);
+
+    // Define providers with separate priorities, and roles referencing model names directly
+    let policy = json!({
+        "providers": {
+            "prov-high": { "priority": 10 },
+            "prov-low":  { "priority": 20 },
+            "prov-tie-a": { "priority": 15 },
+            "prov-tie-b": { "priority": 15 }
+        },
+        "resources": {
+            "low-m1":  { "provider": "prov-low",   "model": "model-1", "tier": "strong", "capacity": 2 },
+            "high-m1": { "provider": "prov-high",  "model": "model-1", "tier": "strong", "capacity": 4 },
+            "tie-a-m2": { "provider": "prov-tie-a", "model": "model-2", "tier": "strong", "capacity": 1 },
+            "tie-b-m2": { "provider": "prov-tie-b", "model": "model-2", "tier": "strong", "capacity": 3 }
+        },
+        "roles": {
+            "review": {
+                "min_tier": "strong",
+                "prefer": ["model-1", "model-2"],
+                "on_exhausted": "pause_wait"
+            },
+            "pinned": {
+                "min_tier": "strong",
+                "prefer": ["low-m1", "model-1"],
+                "on_exhausted": "pause_wait"
+            }
+        }
+    });
+    c.ok_stdin(
+        &["resource", "set", "--file", "-", "--as", "n1"],
+        &serde_json::to_string(&policy).unwrap(),
+    );
+
+    // Check resolved prefer ordering in status:
+    // model-1 -> high-m1 (prio 10) before low-m1 (prio 20)
+    // model-2 -> tie-b-m2 (prio 15, cap 3) before tie-a-m2 (prio 15, cap 1)
+    let st = c.ok(&["resource", "status"]);
+    let roles = st["roles"].as_array().unwrap();
+    let review = roles.iter().find(|r| r["role_name"] == "review").unwrap();
+    assert_eq!(
+        review["prefer"],
+        json!(["high-m1", "low-m1", "tie-b-m2", "tie-a-m2"])
+    );
+    // Pinned exact resource_id takes precedence and deduplicates against subsequent model expansion
+    let pinned = roles.iter().find(|r| r["role_name"] == "pinned").unwrap();
+    assert_eq!(pinned["prefer"], json!(["low-m1", "high-m1"]));
+
+    // Select picks high-m1 first; cooling down prov-high automatically fails over to low-m1 (same model!)
+    let s1 = c.ok(&["resource", "select", "--role", "review"]);
+    assert_eq!(s1["selected"]["resource_id"], "high-m1");
+    c.ok(&[
+        "resource", "cooldown", "prov-high", "--scope", "provider",
+        "--for", "30m", "--reason", "quota", "--as", "n1"
+    ]);
+    let s2 = c.ok(&["resource", "select", "--role", "review"]);
+    assert_eq!(s2["selected"]["resource_id"], "low-m1");
+
+    // Flipping provider priorities without touching roles flips selection order
+    let mut flipped = policy.clone();
+    flipped["providers"]["prov-high"]["priority"] = json!(30);
+    flipped["providers"]["prov-low"]["priority"] = json!(5);
+    c.ok_stdin(
+        &["resource", "set", "--file", "-", "--reset-health", "--as", "n1"],
+        &serde_json::to_string(&flipped).unwrap(),
+    );
+    let s3 = c.ok(&["resource", "select", "--role", "review"]);
+    assert_eq!(s3["selected"]["resource_id"], "low-m1");
+
+    // Unknown model/resource in prefer is still rejected with USAGE_ERROR
+    let mut bad = policy;
+    bad["roles"]["review"]["prefer"] = json!(["nonexistent-model"]);
+    c.err_stdin(
+        &["resource", "set", "--file", "-", "--as", "n1"],
+        &serde_json::to_string(&bad).unwrap(),
+        2,
+        "USAGE_ERROR",
+    );
+}

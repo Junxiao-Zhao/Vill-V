@@ -15,6 +15,7 @@ use crate::{
         CooldownScope, NodeStatus, OnExhausted, ResourceAcquireArgs, ResourceCooldownArgs,
         ResourceFilterMode, ResourceHealth, ResourcePolicyInput, ResourceRecoverArgs,
         ResourceReleaseArgs, ResourceSelectArgs, ResourceSetArgs, ResourceStatusArgs,
+        DEFAULT_PROVIDER_PRIORITY,
     },
     protocol::CommandOutput,
 };
@@ -552,7 +553,9 @@ fn require_actor<'a>(actor: Option<&'a str>, command: &str) -> Result<&'a str, V
     })
 }
 
-fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, VlvError> {
+fn validate_policy_input(
+    input: &ResourcePolicyInput,
+) -> Result<(Vec<String>, BTreeMap<String, Vec<String>>), VlvError> {
     let tier_order = match &input.tier_order {
         Some(list) => {
             if list.is_empty() {
@@ -634,6 +637,7 @@ fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, Vlv
         }
     }
 
+    let mut resolved_prefers = BTreeMap::new();
     for (role_name, role) in &input.roles {
         if role_name.trim().is_empty() {
             return Err(VlvError::usage(
@@ -652,17 +656,45 @@ fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, Vlv
                 ));
             }
         }
+        let mut expanded = Vec::new();
+        let mut seen_ids = HashSet::new();
         for pref in &role.prefer {
-            if !input.resources.contains_key(pref) {
+            if input.resources.contains_key(pref) {
+                if seen_ids.insert(pref.clone()) {
+                    expanded.push(pref.clone());
+                }
+                continue;
+            }
+            let mut matched: Vec<(i32, std::cmp::Reverse<u32>, &str)> = input
+                .resources
+                .iter()
+                .filter(|(_, r)| r.model.as_deref() == Some(pref.as_str()))
+                .map(|(rid, r)| {
+                    let prio = r
+                        .provider
+                        .as_deref()
+                        .and_then(|pid| input.providers.get(pid))
+                        .map_or(DEFAULT_PROVIDER_PRIORITY, |p| p.priority);
+                    (prio, std::cmp::Reverse(r.capacity), rid.as_str())
+                })
+                .collect();
+            if matched.is_empty() {
                 return Err(VlvError::usage(
-                    format!("role {role_name:?} references unknown resource {pref:?} in prefer"),
+                    format!("role {role_name:?} references unknown resource or model {pref:?} in prefer"),
                     json!({"role_name": role_name, "resource_id": pref}),
                 ));
             }
+            matched.sort();
+            for (_, _, rid) in matched {
+                if seen_ids.insert(rid.to_owned()) {
+                    expanded.push(rid.to_owned());
+                }
+            }
         }
+        resolved_prefers.insert(role_name.clone(), expanded);
     }
 
-    Ok(tier_order)
+    Ok((tier_order, resolved_prefers))
 }
 
 pub fn cmd_set(
@@ -671,7 +703,7 @@ pub fn cmd_set(
     args: ResourceSetArgs,
 ) -> Result<CommandOutput, VlvError> {
     let policy: ResourcePolicyInput = read_json(&args.file, "resource_policy")?;
-    let tier_order = validate_policy_input(&policy)?;
+    let (tier_order, resolved_prefers) = validate_policy_input(&policy)?;
 
     let mut conn = db::open_db_existing(state_dir)?;
     db::with_write_tx(&mut conn, |tx| {
@@ -801,6 +833,10 @@ pub fn cmd_set(
 
         tx.execute("DELETE FROM resource_roles WHERE run_id = ?1", [&run.id])?;
         for (role_name, role) in &policy.roles {
+            let resolved = resolved_prefers
+                .get(role_name)
+                .map(Vec::as_slice)
+                .unwrap_or(role.prefer.as_slice());
             tx.execute(
                 "INSERT INTO resource_roles(run_id, role_name, min_tier, prefer_json, allow_scarce,
                                             heterogeneous, on_exhausted, updated_at)
@@ -809,7 +845,7 @@ pub fn cmd_set(
                     run.id,
                     role_name,
                     role.min_tier,
-                    json!(role.prefer).to_string(),
+                    json!(resolved).to_string(),
                     i64::from(role.allow_scarce),
                     i64::from(role.heterogeneous),
                     role.on_exhausted.as_str(),
