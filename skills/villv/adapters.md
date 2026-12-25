@@ -4,10 +4,10 @@ Keeps [SKILL.md](SKILL.md), [references/execution.md](references/execution.md), 
 
 ## 1. Topology Contract
 
-- **Flat** (`init --max-depth 1`): Work accepted directly by `root`. Only `root` calls `spawn`, optionally from a worker's plan ([Flow A](#flow-a-flat-plan-then-execute)).
-- **Nested** (`init --max-depth <n>`, `n > 1`): Count `root` as depth `0` and pick `n` to cover the deepest planned node. Unless the user asks for flat, prefer a lead per stage that splits work across workers and verifies their combined output, even if stages run sequentially. Choose an [available dispatch method](#3-harness-capability-matrix--mappings) meeting **both** conditions; else use flat:
+- **Nested (default when preconditions hold: `init --max-depth <n>`, `n >= 2`)**: Count `root` as depth `0` and pick `n` to cover the deepest planned node (`runs.max_depth` is immutable at `init`). Prefer a lead per stage or independent workstream that splits work across workers and verifies their combined output — even if stages run sequentially — and never unilaterally lock `runs.max_depth` to `1` when any planned branch needs sub-workers or its own inner loop ([Flow B](#flow-b-nested-container--deep-ask-unblock)). Choose an [available dispatch method](#3-harness-capability-matrix--mappings) meeting **both** conditions; else fall back to flat:
   1. **Capacity yield**: waiting containers end turn cleanly while `active` so descendants run without slot deadlock.
   2. **Deep-ask surfacing & parent re-scan**: deep `ask`s never raise `needs_attention` on ancestors (`root` checks `tree --run <run_id>` `data.open_asks[]` by `ask_id`), **and** branch completion or `root` `answer` triggers parents to re-run `next` (`just_unblocked`/`needs_attention` -> `resume`).
+- **Flat (fallback or single-layer leaf fan-out: `init --max-depth 1`)**: Use **only** when a nesting precondition is unmet, the user explicitly requests flat, or the entire task is strictly a single-layer fan-out of leaves directly accepted by `root` with zero nested stages or loops ([Flow A](#flow-a-flat-plan-then-execute)).
 - **Concurrency**: Tie any hard cap to a user instruction or verified limit of the chosen dispatch method. Enforce a shared global WIP budget across sibling branches rather than letting each lead multiply fan-out independently; inspect `run_active_nodes` (returned by `vlv next`) and `vlv resource status` to observe global in-flight load across the run. Ramp up in waves from a verified slice, and apply backpressure (freeze upstream launches, drain in-flight work) when startup queues or downstream bottlenecks build up (separate from cumulative `--max-children`).
 - **Node granularity**: Dedicated node when needing independent acceptance, `--after` dependencies, independent recovery/retry, or distinct claim ownership; group ordinary work inline.
 
@@ -42,7 +42,7 @@ Keeps [SKILL.md](SKILL.md), [references/execution.md](references/execution.md), 
 
 | Harness | Spawn Unit | `max-depth` | Native Callback | Stop / Kill | Human | Notes |
 |:---|:---|:---:|:---|:---|:---|:---|
-| **T3 Code** | `delegate_task` (`mode:"async"`; `isolation:"worktree"\|"shared"`) | `1` (`>=2` nested) | Auto wakeup (`waiting_for_children`) | `task_cancel` (`t3_thread_interrupt` for `t3_thread_launch`) | `root` | See T3 notes below. |
+| **T3 Code** | `delegate_task` (`mode:"async"`; `isolation:"worktree"\|"shared"`) | `>=2` (nested default; `1` flat fallback) | Auto wakeup (`waiting_for_children`) | `task_cancel` (`t3_thread_interrupt` for `t3_thread_launch`) | `root` | See T3 notes below. |
 | **Claude Code** | `Agent` (`run_in_background:true`/fg) | `1` | Background notice / fg return | Host stop/interrupt | `root` | `Agent` under `depth=1`; `SendMessage` (`to`) live reuse only. |
 | **Codex CLI (native)** | `spawn_agent` + `wait_agent` | `1` | `wait_agent` return | Host close/interrupt | `root` | Use depth 1 when waiting holds a slot. |
 | **Antigravity** | `invoke_subagent` | `1` (`>=2` if verified) | Auto message to parent | `manage_subagents` (`kill`/`kill_all`) | `root` | Async notify; never poll; end turn on `open_asks`. |
@@ -59,18 +59,18 @@ Keeps [SKILL.md](SKILL.md), [references/execution.md](references/execution.md), 
 
 ## 4. Concrete Flows
 
-### Flow A: Flat Plan-then-Execute
-
-1. `root` (`n1`): `init --goal "<goal>" --max-depth 1`, `spawn n1 --goal "..." --as n1` -> `n2` + `brief`; verify [initial-dispatch preconditions](references/execution.md#dispatch-brief-forwarding) via `next n1` and forward `brief` verbatim (`resume n2 --attempt 0 --as n2`).
-2. `n2` writes plan to persistent path, writes `report.json` (`summary` + path in `outputs`), runs `report n2 --file report.json --attempt 1 --contract-version 1 --as n2` (`"status":"done"`).
-3. `root` reads `show n2` (`data.last_report`) + artifact, spawns `n3`, `n4`, ... (`--after n2` if needed), checks `next n1`, and dispatches under the same preconditions.
-
 ### Flow B: Nested Container & Deep-Ask Unblock
 
 1. With `init --max-depth 2`, `root` (`n1`) spawns `n2` (`--max-depth 1`) and dispatches its `brief` verbatim after [precondition checks](references/execution.md#dispatch-brief-forwarding) (`resume n2 --attempt 0`); `n2` spawns `n3`, does the same (`resume n3 --attempt 0`), and ends turn (`active`).
 2. `n3` runs `ask n3 --attempt 1 --question "..." --as n3` (`<ask_id>` from `data.ask_id`), stays `active`, ends turn (`init --notify` if set). `next n2`: `n3` has `own_open_asks:1`, `just_unblocked:false`, `needs_attention:false`; `n2.needs_attention` is `false`.
 3. `root` checks `tree --run <run_id>`, surfaces `<ask_id>` (`data.open_asks[]`: `ask_id`, `node_id`, `attempt`), ends turn if idle. After human reply, `root` runs `answer <ask_id> --text "..." --as n1` (`latest_external_note_id` unchanged); when `own_blockers_empty(n3)`, `just_unblocked(n3)=true` raises `needs_attention:true` on `n2`.
 4. `root` (`next n1`: `n2` `needs_attention:true`, not live) -> `resume n2 --attempt <n2.attempt>`. `n2` (`next n2`: `n3` `just_unblocked:true`, `parent_open_asks==0`, not live) -> `resume n3 --attempt 1` (returns `data.attempt=2`, `<ask_id>` in `data.asks[]` with `status:"answered"`, `ask.attempt=1`; resets `just_unblocked`). Match by `ask_id` and asking `attempt` `1`, not `data.attempt`.
+
+### Flow A: Flat Plan-then-Execute
+
+1. `root` (`n1`, flat fallback / single-layer leaves only): `init --goal "<goal>" --max-depth 1`, `spawn n1 --goal "..." --as n1` -> `n2` + `brief`; verify [initial-dispatch preconditions](references/execution.md#dispatch-brief-forwarding) via `next n1` and forward `brief` verbatim (`resume n2 --attempt 0 --as n2`).
+2. `n2` writes plan to persistent path, writes `report.json` (`summary` + path in `outputs`), runs `report n2 --file report.json --attempt 1 --contract-version 1 --as n2` (`"status":"done"`).
+3. `root` reads `show n2` (`data.last_report`) + artifact, spawns `n3`, `n4`, ... (`--after n2` if needed), checks `next n1`, and dispatches under the same preconditions.
 
 ### Flow C: Normal Turn-End Callback, Parent-Adjudication Handoff & Crash Takeover
 
