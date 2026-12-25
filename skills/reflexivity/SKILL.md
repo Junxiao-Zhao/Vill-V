@@ -5,7 +5,7 @@ description: Explicit-request-only retrospective skill for reviewing user-select
 
 # Reflexivity
 
-Help the next executor make better delegation, handoff, and acceptance decisions under comparable conditions. Deliver a reusable domain skill draft (with a separate evidence brief), a minimal revision to an existing domain skill, or a justified no-change retrospective report.
+Help the next executor make better delegation, handoff, and acceptance decisions under comparable conditions. Prioritize deterministic harness/check hardening (and pruning obsolete prose) over adding skill prose; deliver a deterministic check proposal/patch, a reusable domain skill draft (with a separate evidence brief), a minimal skill revision, or a justified no-change retrospective report.
 
 > Prerequisite: Uses the paired launcher in [`../villv/references/execution.md`](../villv/references/execution.md#1-launcher--entry-routing) and `tree --all` / `trace --run` in [`../villv/references/cli-reference.md`](../villv/references/cli-reference.md#2-all-15-commands--flags). Reference sibling pattern skills on demand ([`parallel-work`](../parallel-work/SKILL.md), [`pipeline`](../pipeline/SKILL.md), [`review-loop`](../review-loop/SKILL.md), [`research-loop`](../research-loop/SKILL.md)) without repeating shared `vlv` protocol.
 
@@ -37,11 +37,12 @@ Help the next executor make better delegation, handoff, and acceptance decisions
 
 ## 4. Deliverables & Transfer Verification
 
-Choose one of three valid outcomes:
+Choose the highest-leverage outcome along the hardening ladder (preferring deterministic checks over prose for recurring `>= 2`x failures):
 
-1. **New standalone domain skill draft** plus a separate retrospective evidence brief.
-2. **Minimal revision to an existing domain skill** when one already covers the domain.
-3. **Justified no-change retrospective report** when transferable rules are lacking.
+1. **Deterministic check / harness hardening** (lint/gate check whose error message states *why* and *how to fix*, or an API/schema constraint making the failure unrepresentable) — plus **pruning obsolete prose** once machine-enforced.
+2. **New standalone domain skill draft** (with a separate evidence brief) for judgment-based workflows machines cannot check.
+3. **Minimal revision to an existing domain skill** (concurrently removing superseded or machine-enforced rules so prose stays lean).
+4. **Justified no-change retrospective report** when transferable rules are lacking.
 
 - Keep skill prose operational and concise: state trigger conditions, delegation basis, acceptance authority, evidence gates, and stop/dissent rules. Link Vill-V sibling skills on demand; omit shared `vlv` protocol restatements, unjustified fixed depths, vendor model names, machine paths, and historical constants. Keep evidence tables and case comparisons in the separate retrospective brief.
 - Freeze the initial draft before opening any holdout case. Give an independent executor only the required inputs and the draft, then inspect whether it over-transfers fixed training steps or confuses prompt-stated constraints with learned rules. Re-running the same case after editing the draft counts only as **regression**, not transfer.
