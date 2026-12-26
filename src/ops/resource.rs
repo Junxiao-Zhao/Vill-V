@@ -17,7 +17,7 @@ use crate::{
         ResourceReleaseArgs, ResourceSelectArgs, ResourceSetArgs, ResourceStatusArgs,
         DEFAULT_PROVIDER_PRIORITY,
     },
-    protocol::{format_command, shell_quote_arg, CommandOutput},
+    protocol::{format_command, CommandOutput},
 };
 
 pub const DEFAULT_TIER_ORDER: &[&str] = &["light", "standard", "strong"];
@@ -1258,16 +1258,9 @@ fn acquire_leases_tx(
             .iter()
             .find(|l| l.resource_id == rid && l.holder_node_id == holder_id)
         {
-            let release_cmd = format_command(
-                state_dir,
-                &format!(
-                    "resource release {} --for {holder_id} --as {actor_id}",
-                    shell_quote_arg(rid)
-                ),
-            );
             return Err(VlvError::conflict(
                 format!(
-                    "node {holder_id} already holds lease {} on resource {rid} (no new leases were acquired); retry without {rid} for any remaining resources, or run {release_cmd} (with --attempt <n> for non-root) first",
+                    "node {holder_id} already holds lease {} on resource {rid:?} (no new leases were acquired); retry without that resource for any remaining resources, or release the existing lease via resource release (--for {holder_id} --as {actor_id}, plus --attempt <n> for non-root) first",
                     existing.lease_id
                 ),
                 json!({"resource_id": rid, "holder_node_id": holder_id, "lease_id": existing.lease_id}),
@@ -1311,19 +1304,12 @@ fn acquire_leases_tx(
                 .filter(|l| l.resource_id == rid)
                 .map(|l| l.holder_node_id.as_str())
                 .collect();
-            let status_hint = if eff.health == ResourceHealth::Probing {
-                format_command(state_dir, &format!("resource status --run {run_id}"))
-            } else {
-                format_command(
-                    state_dir,
-                    &format!("resource status --run {run_id} --resource {}", shell_quote_arg(rid)),
-                )
-            };
+            let status_hint = format_command(state_dir, &format!("resource status --run {run_id}"));
             if is_select {
                 return Err(VlvError::rule_rejected(
                     RuleCode::ResourceExhausted,
                     format!(
-                        "cannot acquire additional resource {rid}: effective capacity {} is exhausted; inspect holders via {status_hint} and wait for active leases to finish",
+                        "cannot acquire additional resource {rid:?}: effective capacity {} is exhausted; inspect active leases via {status_hint} and wait for active leases to finish",
                         eff.effective_capacity
                     ),
                     json!({
@@ -1337,7 +1323,7 @@ fn acquire_leases_tx(
             return Err(VlvError::rule_rejected(
                 RuleCode::CapacityExhausted,
                 format!(
-                    "resource {rid} has no available slots (effective_capacity={}, active_leases={}); inspect holders via {status_hint} and wait for active leases to finish",
+                    "resource {rid:?} has no available slots (effective_capacity={}, active_leases={}); inspect active leases via {status_hint} and wait for active leases to finish",
                     eff.effective_capacity, eff.active_leases
                 ),
                 json!({
@@ -1361,17 +1347,10 @@ fn acquire_leases_tx(
                 } else {
                     scope.0.as_str()
                 };
-                let recover_cmd = format_command(
-                    state_dir,
-                    &format!(
-                        "resource recover {} --scope {cli_scope} --as {actor_id}",
-                        shell_quote_arg(&scope.1)
-                    ),
-                );
                 return Err(VlvError::rule_rejected(
                     code,
                     format!(
-                        "probing scope {}:{} allows at most 1 active lease across the scope (no leases were acquired); retry with at most 1 resource in this scope, and only after that probe succeeds run {recover_cmd} (with --attempt <n> for non-root)",
+                        "probing scope {}:{} allows at most 1 active lease across the scope (no leases were acquired); retry with at most 1 resource in this scope, and only after that probe succeeds clear it via resource recover (--scope {cli_scope} --as {actor_id}, plus --attempt <n> for non-root)",
                         scope.0, scope.1
                     ),
                     json!({

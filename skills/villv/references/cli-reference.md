@@ -112,7 +112,7 @@ Commands emit one `vlv/v0.1.0-beta.1` JSON envelope on stdout (`{"vlv_schema","o
 | `BUDGET_EXCEEDED` | `3` | Depth/children/retries ceiling hit; stop expanding, `cancel`, or escalate. |
 | `GUARDRAIL_VIOLATION` | `3` | Admission, mount, `--supersedes` scope/author, or non-`root` early `recover` violation. |
 | `RESOURCE_EXHAUSTED` | `3` | No eligible resource or `--also` slot for `select`; honor `details.on_exhausted` and `next_cooldown_expiry` (never degrade protected roles). |
-| `CAPACITY_EXHAUSTED` | `3` | `acquire` hit capacity or probing cap `1`; inspect `details.holders[]` and wait, or on a multi-resource probing batch (`details.scope_id`) retry with at most `1` resource. |
+| `CAPACITY_EXHAUSTED` | `3` | `acquire` hit capacity or probing cap `1`; inspect `details.holders[]` (or whole-run `resource status --run <run_id>` when shared probing blocks a sibling) and wait, or on a multi-resource probing batch (`details.scope_id`) retry with at most `1` resource within that scope. |
 | `RESOURCE_COOLDOWN` | `3` | `acquire` targeted an unexpired cooldown; wait until `details.cooldown_until`. |
 | `DEPENDENCY_CYCLE` | `3` | Cycle in `--after`/`--add-after`/`retry` (`details.cycle_nodes`); fix edges via `amend`. |
 | `AMBIGUOUS_ACTIVE_RUN` | `3` | `>= 2` candidate runs; pass explicit `<root_id>` / `--run` / `--node`. |
