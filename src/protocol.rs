@@ -51,6 +51,10 @@ fn shell_quote_str(text: &str, windows: bool) -> String {
     }
 }
 
+pub fn shell_quote_arg(text: &str) -> String {
+    shell_quote_str(text, cfg!(windows))
+}
+
 fn shell_quote_path(path: &Path) -> String {
     shell_quote_str(&path.to_string_lossy(), cfg!(windows))
 }

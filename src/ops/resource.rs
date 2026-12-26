@@ -17,7 +17,7 @@ use crate::{
         ResourceReleaseArgs, ResourceSelectArgs, ResourceSetArgs, ResourceStatusArgs,
         DEFAULT_PROVIDER_PRIORITY,
     },
-    protocol::CommandOutput,
+    protocol::{format_command, shell_quote_arg, CommandOutput},
 };
 
 pub const DEFAULT_TIER_ORDER: &[&str] = &["light", "standard", "strong"];
@@ -1224,6 +1224,7 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
 
 fn acquire_leases_tx(
     tx: &Transaction<'_>,
+    state_dir: &Path,
     pool: &PoolState,
     run_id: &str,
     holder_id: &str,
@@ -1257,9 +1258,16 @@ fn acquire_leases_tx(
             .iter()
             .find(|l| l.resource_id == rid && l.holder_node_id == holder_id)
         {
+            let release_cmd = format_command(
+                state_dir,
+                &format!(
+                    "resource release {} --for {holder_id} --as {actor_id}",
+                    shell_quote_arg(rid)
+                ),
+            );
             return Err(VlvError::conflict(
                 format!(
-                    "node {holder_id} already holds lease {} on resource {rid} (no new leases were acquired); retry without {rid} for any remaining resources, or run vlv resource release {rid} --for {holder_id} --as {actor_id} (with --attempt <n> for non-root) first",
+                    "node {holder_id} already holds lease {} on resource {rid} (no new leases were acquired); retry without {rid} for any remaining resources, or run {release_cmd} (with --attempt <n> for non-root) first",
                     existing.lease_id
                 ),
                 json!({"resource_id": rid, "holder_node_id": holder_id, "lease_id": existing.lease_id}),
@@ -1304,9 +1312,12 @@ fn acquire_leases_tx(
                 .map(|l| l.holder_node_id.as_str())
                 .collect();
             let status_hint = if eff.health == ResourceHealth::Probing {
-                format!("vlv resource status --run {run_id}")
+                format_command(state_dir, &format!("resource status --run {run_id}"))
             } else {
-                format!("vlv resource status --run {run_id} --resource {rid}")
+                format_command(
+                    state_dir,
+                    &format!("resource status --run {run_id} --resource {}", shell_quote_arg(rid)),
+                )
             };
             if is_select {
                 return Err(VlvError::rule_rejected(
@@ -1350,11 +1361,18 @@ fn acquire_leases_tx(
                 } else {
                     scope.0.as_str()
                 };
+                let recover_cmd = format_command(
+                    state_dir,
+                    &format!(
+                        "resource recover {} --scope {cli_scope} --as {actor_id}",
+                        shell_quote_arg(&scope.1)
+                    ),
+                );
                 return Err(VlvError::rule_rejected(
                     code,
                     format!(
-                        "probing scope {}:{} allows at most 1 active lease across the scope (no leases were acquired); retry with at most 1 resource in this scope, and only after that probe succeeds run vlv resource recover {} --scope {cli_scope} --as {actor_id} (with --attempt <n> for non-root)",
-                        scope.0, scope.1, scope.1
+                        "probing scope {}:{} allows at most 1 active lease across the scope (no leases were acquired); retry with at most 1 resource in this scope, and only after that probe succeeds run {recover_cmd} (with --attempt <n> for non-root)",
+                        scope.0, scope.1
                     ),
                     json!({
                         "resource_id": rid,
@@ -1424,6 +1442,7 @@ fn acquire_leases_tx(
 }
 
 fn evaluate_select<'a>(
+    state_dir: &Path,
     pool: &'a PoolState,
     run_id: &str,
     role_name: &str,
@@ -1432,8 +1451,9 @@ fn evaluate_select<'a>(
     now_ms: i64,
 ) -> Result<(Option<&'a ResourceRow>, Vec<Value>, Option<String>, OnExhausted), VlvError> {
     let Some(role) = pool.roles.get(role_name) else {
+        let status_cmd = format_command(state_dir, &format!("resource status --run {run_id}"));
         return Err(VlvError::not_found(
-            format!("resource role {role_name:?} is not configured in run {run_id}; run vlv resource status --run {run_id} to list configured roles (or vlv resource set --as <root>)"),
+            format!("resource role {role_name:?} is not configured in run {run_id}; run {status_cmd} to list configured roles (or configure roles via resource set as root)"),
             json!({"run_id": run_id, "role_name": role_name}),
         ));
     };
@@ -1548,6 +1568,7 @@ pub fn cmd_select(
 
         let now_ms = db::now_epoch_ms();
         let (selected, skipped, next_expiry, on_exhausted) = evaluate_select(
+            state_dir,
             &pool,
             &run_id,
             &args.role,
@@ -1628,6 +1649,7 @@ pub fn cmd_select(
         let now_ms = db::now_epoch_ms();
         let now_str = db::format_epoch_ms_rfc3339(now_ms);
         let (selected, skipped, next_expiry, on_exhausted) = evaluate_select(
+            state_dir,
             &pool,
             &run.id,
             &args.role,
@@ -1656,6 +1678,7 @@ pub fn cmd_select(
         to_acquire.extend(args.also.iter().cloned());
         let leases = acquire_leases_tx(
             tx,
+            state_dir,
             &pool,
             &run.id,
             &holder.id,
@@ -1745,6 +1768,7 @@ pub fn cmd_acquire(
         let now_str = db::format_epoch_ms_rfc3339(now_ms);
         let leases = acquire_leases_tx(
             tx,
+            state_dir,
             &pool,
             &run.id,
             &holder.id,

@@ -473,17 +473,17 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
         "expected actionable hint in note list error, got: {msg}"
     );
 
-    // Unconfigured role in resource select
+    // Unconfigured role in resource select -> includes --run and --state
     let (code, err) = run_vlv(&state, &["resource", "select", "--role", "missing_role"]);
     assert_eq!(code, 4);
     assert_eq!(err["error"]["code"], "NOT_FOUND");
     let msg = err["error"]["message"].as_str().unwrap();
     assert!(
-        msg.contains(&format!("vlv resource status --run {run_id}")),
-        "expected run-scoped resource status hint, got: {msg}"
+        msg.contains(&format!("resource status --run {run_id} --state")),
+        "expected state-pinned run-scoped resource status hint, got: {msg}"
     );
 
-    // Configure resources including shared quota_group & resource colliding on name "g"
+    // Configure resources including shared quota_group & resource colliding on name "g", plus a spaced resource ID
     let policy_path = dir.path().join("policy.json");
     fs::write(
         &policy_path,
@@ -491,6 +491,7 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
             "providers": { "p1": { "priority": 10 } },
             "resources": {
                 "r1": { "provider": "p1", "model": "m1", "tier": "strong", "capacity": 1 },
+                "ci slot": { "capacity": 1 },
                 "g": { "provider": "p1", "model": "m1", "tier": "strong", "capacity": 2 },
                 "pa": { "provider": "p1", "model": "m1", "quota_group": "g", "tier": "strong", "capacity": 2 },
                 "pb": { "provider": "p1", "model": "m1", "quota_group": "g", "tier": "strong", "capacity": 2 }
@@ -514,21 +515,27 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     );
     assert_eq!(code, 0);
 
-    // Acquire r1 once -> ok; duplicate acquire -> CONFLICT with --as, --for, and rollback clarity
-    let (code, _) = run_vlv(&state, &["resource", "acquire", "r1", "--as", &root_id]);
+    // Acquire r1 and spaced "ci slot" -> duplicate acquire returns state-pinned, shell-quoted release hint
+    let (code, _) = run_vlv(
+        &state,
+        &["resource", "acquire", "r1", "ci slot", "--as", &root_id],
+    );
     assert_eq!(code, 0);
-    let (code, err) = run_vlv(&state, &["resource", "acquire", "r1", "--as", &root_id]);
+    let (code, err) = run_vlv(
+        &state,
+        &["resource", "acquire", "ci slot", "--as", &root_id],
+    );
     assert_eq!(code, 5);
     assert_eq!(err["error"]["code"], "CONFLICT");
     let msg = err["error"]["message"].as_str().unwrap();
     assert!(
         msg.contains(&format!(
-            "vlv resource release r1 --for {root_id} --as {root_id}"
+            "resource release 'ci slot' --for {root_id} --as {root_id} --state"
         )) && msg.contains("no new leases were acquired"),
-        "expected executable release hint on duplicate lease conflict, got: {msg}"
+        "expected state-pinned shell-quoted release hint on duplicate lease conflict, got: {msg}"
     );
 
-    // Capacity exhausted for a child -> CAPACITY_EXHAUSTED with run-scoped status hint
+    // Capacity exhausted for a child -> CAPACITY_EXHAUSTED with state-pinned status hint
     let (code, sp) = run_vlv(
         &state,
         &["spawn", &root_id, "--goal", "child", "--as", &root_id],
@@ -545,8 +552,10 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     assert_eq!(err["error"]["code"], "CAPACITY_EXHAUSTED");
     let msg = err["error"]["message"].as_str().unwrap();
     assert!(
-        msg.contains(&format!("vlv resource status --run {run_id} --resource r1")),
-        "expected run-scoped status hint on CAPACITY_EXHAUSTED, got: {msg}"
+        msg.contains(&format!(
+            "resource status --run {run_id} --resource r1 --state"
+        )),
+        "expected state-pinned status hint on CAPACITY_EXHAUSTED, got: {msg}"
     );
 
     // Probing cap=1 batch rejection & shared-probe status hint:
@@ -587,20 +596,20 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     assert!(
         msg.contains("no leases were acquired")
             && msg.contains(&format!(
-                "vlv resource recover g --scope quota-group --as {root_id}"
+                "resource recover g --scope quota-group --as {root_id} --state"
             )),
-        "expected explicit quota-group recover hint, got: {msg}"
+        "expected state-pinned quota-group recover hint, got: {msg}"
     );
-    // Acquiring pa alone starts the probe; acquiring pb then points to whole-run status (not --resource pb)
+    // Acquiring pa alone starts the probe; acquiring pb then points to state-pinned whole-run status (not --resource pb)
     let (code, _) = run_vlv(&state, &["resource", "acquire", "pa", "--as", &root_id]);
     assert_eq!(code, 0);
     let (code, err) = run_vlv(&state, &["resource", "acquire", "pb", "--as", &root_id]);
     assert_eq!(code, 3);
     let msg = err["error"]["message"].as_str().unwrap();
     assert!(
-        msg.contains(&format!("vlv resource status --run {run_id} "))
+        msg.contains(&format!("resource status --run {run_id} --state"))
             && !msg.contains("--resource pb"),
-        "shared probe exhaustion should direct to whole-run status, got: {msg}"
+        "shared probe exhaustion should direct to state-pinned whole-run status, got: {msg}"
     );
     // Executing the suggested quota-group recover command clears quota_group:g without clearing resource:g
     let (code, _) = run_vlv(
