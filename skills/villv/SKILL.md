@@ -40,4 +40,4 @@ Routine leaf ops (`resume`, `report`, `ask`, `note add`, `note list` for require
 | :--- | :--- |
 | Routine leaf worker | [`references/execution.md` §§1–2](references/execution.md#1-launcher--entry-routing) (stop after §2) |
 | `root` / parent (topology, host map, notify, handoff, crash, prune) | [`references/execution.md` §§1–3](references/execution.md#1-launcher--entry-routing) and [`adapters.md`](adapters.md) |
-| Version/schema matrix, 16 commands, `show --full`/`--brief`, `trace`, `resource`, note-hint edges, flags, axioms, errors | [`references/cli-reference.md`](references/cli-reference.md) |
+| Version/schema matrix, CLI commands, `show --full`/`--brief`, `trace`, `resource`, note-hint edges, axioms, errors | [`references/cli-reference.md`](references/cli-reference.md) |

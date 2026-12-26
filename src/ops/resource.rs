@@ -1259,7 +1259,7 @@ fn acquire_leases_tx(
         {
             return Err(VlvError::conflict(
                 format!(
-                    "node {holder_id} already holds lease {} on resource {rid}",
+                    "node {holder_id} already holds lease {} on resource {rid}; reuse the existing lease or run vlv resource release {rid} --for {holder_id} first",
                     existing.lease_id
                 ),
                 json!({"resource_id": rid, "holder_node_id": holder_id, "lease_id": existing.lease_id}),
@@ -1307,7 +1307,7 @@ fn acquire_leases_tx(
                 return Err(VlvError::rule_rejected(
                     "RESOURCE_EXHAUSTED",
                     format!(
-                        "cannot acquire additional resource {rid}: effective capacity {} is exhausted",
+                        "cannot acquire additional resource {rid}: effective capacity {} is exhausted; inspect holders via vlv resource status --resource {rid} and wait for active leases to finish",
                         eff.effective_capacity
                     ),
                     json!({
@@ -1321,7 +1321,7 @@ fn acquire_leases_tx(
             return Err(VlvError::rule_rejected(
                 "CAPACITY_EXHAUSTED",
                 format!(
-                    "resource {rid} has no available slots (effective_capacity={}, active_leases={})",
+                    "resource {rid} has no available slots (effective_capacity={}, active_leases={}); inspect holders via vlv resource status --resource {rid} and wait for active leases to finish",
                     eff.effective_capacity, eff.active_leases
                 ),
                 json!({
@@ -1343,8 +1343,8 @@ fn acquire_leases_tx(
                 return Err(VlvError::rule_rejected(
                     code,
                     format!(
-                        "probing scope {}:{} allows at most 1 active lease across the scope",
-                        scope.0, scope.1
+                        "probing scope {}:{} allows at most 1 active lease across the scope; wait for the active probe to finish, then run vlv resource recover {}",
+                        scope.0, scope.1, scope.1
                     ),
                     json!({
                         "resource_id": rid,
@@ -1422,7 +1422,7 @@ fn evaluate_select<'a>(
 ) -> Result<(Option<&'a ResourceRow>, Vec<Value>, Option<String>, OnExhausted), VlvError> {
     let Some(role) = pool.roles.get(role_name) else {
         return Err(VlvError::not_found(
-            format!("resource role {role_name:?} is not configured"),
+            format!("resource role {role_name:?} is not configured; run vlv resource status to list configured roles (or vlv resource set as root)"),
             json!({"role_name": role_name}),
         ));
     };
@@ -1528,7 +1528,7 @@ pub fn cmd_select(
         })?;
         if version < 4 {
             return Err(VlvError::not_found(
-                format!("resource role {:?} is not configured (schema v3)", args.role),
+                format!("resource role {:?} is not configured (schema v3); start a new v4 run via vlv init and configure roles with vlv resource set", args.role),
                 json!({"run_id": run_id, "role_name": args.role}),
             ));
         }
@@ -1547,7 +1547,7 @@ pub fn cmd_select(
             return Err(VlvError::rule_rejected(
                 "RESOURCE_EXHAUSTED",
                 format!(
-                    "no eligible available resource for role {:?} (on_exhausted: {})",
+                    "no eligible available resource for role {:?} (on_exhausted: {}); inspect details.skipped and details.next_cooldown_expiry and honor on_exhausted rather than downgrading",
                     args.role,
                     on_exhausted.as_str()
                 ),
@@ -1626,7 +1626,7 @@ pub fn cmd_select(
             return Err(VlvError::rule_rejected(
                 "RESOURCE_EXHAUSTED",
                 format!(
-                    "no eligible available resource for role {:?} (on_exhausted: {})",
+                    "no eligible available resource for role {:?} (on_exhausted: {}); inspect details.skipped and details.next_cooldown_expiry and honor on_exhausted rather than downgrading",
                     args.role,
                     on_exhausted.as_str()
                 ),
@@ -1937,7 +1937,7 @@ pub fn cmd_cooldown(
         (Some(until), None) => {
             let parsed = db::parse_rfc3339_epoch_ms(until).map_err(|msg| {
                 VlvError::usage(
-                    format!("invalid --until timestamp: {msg}"),
+                    format!("invalid --until timestamp: {msg}; pass a future RFC3339 timestamp with timezone (e.g. 2026-01-01T00:00:00Z) or use --for <DURATION>"),
                     json!({"argument": "--until", "value": until}),
                 )
             })?;
@@ -1972,7 +1972,7 @@ pub fn cmd_cooldown(
                 if parsed <= now_ms {
                     return Err(VlvError::usage(
                         format!(
-                            "--until timestamp {:?} must be in the future",
+                            "--until timestamp {:?} must be in the future; pass a future RFC3339 timestamp with timezone or use --for <DURATION>",
                             args.until.as_deref().unwrap_or("")
                         ),
                         json!({"argument": "--until", "value": args.until}),

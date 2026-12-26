@@ -7,7 +7,7 @@ description: Explicit-request-only retrospective skill for reviewing user-select
 
 Help the next executor make better delegation, handoff, and acceptance decisions under comparable conditions. Prioritize deterministic harness/check hardening (and pruning obsolete prose) over adding skill prose; deliver a deterministic check proposal/patch, a reusable domain skill draft (with a separate evidence brief), a minimal skill revision, or a justified no-change retrospective report.
 
-> Prerequisite: Uses the paired launcher in [`../villv/references/execution.md`](../villv/references/execution.md#1-launcher--entry-routing) and `tree --all` / `trace --run` in [`../villv/references/cli-reference.md`](../villv/references/cli-reference.md#2-all-15-commands--flags). Reference sibling pattern skills on demand ([`parallel-work`](../parallel-work/SKILL.md), [`pipeline`](../pipeline/SKILL.md), [`review-loop`](../review-loop/SKILL.md), [`research-loop`](../research-loop/SKILL.md)) without repeating shared `vlv` protocol.
+> Prerequisite: Uses the paired launcher in [`../villv/references/execution.md`](../villv/references/execution.md#1-launcher--entry-routing) and `tree --all` / `trace --run` in [`../villv/references/cli-reference.md`](../villv/references/cli-reference.md#2-commands--non-obvious-semantics). Reference sibling pattern skills on demand ([`parallel-work`](../parallel-work/SKILL.md), [`pipeline`](../pipeline/SKILL.md), [`review-loop`](../review-loop/SKILL.md), [`research-loop`](../research-loop/SKILL.md)) without repeating shared `vlv` protocol.
 
 ## 1. Evidence Selection & Safety
 

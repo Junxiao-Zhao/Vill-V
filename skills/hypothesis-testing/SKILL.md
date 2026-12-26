@@ -45,7 +45,7 @@ explore_container (active, target: up to k winners)
    ```
    `--scope subtree` is branch-local and invisible to sibling branches.
 3. **Peer corrections & note recovery**:
-   Only `root` or the original author (same run, mount node, and scope) may call `--supersedes` ([cli-reference.md §2](../villv/references/cli-reference.md#2-all-15-commands--flags)). When refining or correcting a peer's note, append a **new `--scope run` note** citing the earlier note ID (never `--supersedes` another author's note). Default `resume`/`show` return note indices only; read dead-end bodies via `vlv note list --node "$SELF" [--topic "<domain>"]` and check `latest_external_note_id` per [execution.md §2](../villv/references/execution.md#2-core-task-model--worker-loop). Record adopted observations concisely in `report.summary`.
+   Only `root` or the original author (same run, mount node, and scope) may call `--supersedes` ([cli-reference.md §2](../villv/references/cli-reference.md#2-commands--non-obvious-semantics)). When refining or correcting a peer's note, append a **new `--scope run` note** citing the earlier note ID (never `--supersedes` another author's note). Default `resume`/`show` return note indices only; read dead-end bodies via `vlv note list --node "$SELF" [--topic "<domain>"]` and check `latest_external_note_id` per [execution.md §2](../villv/references/execution.md#2-core-task-model--worker-loop). Record adopted observations concisely in `report.summary`.
 
 ## 4. Pruning, Stop-Before-Cancel & Zero-Selection Path
 

@@ -361,7 +361,7 @@ pub fn cmd_note_add(
 pub fn cmd_note_list(state_dir: &Path, args: NoteListArgs) -> Result<CommandOutput, VlvError> {
     if args.scope == Some(NoteScope::Subtree) && args.node.is_none() {
         return Err(VlvError::usage(
-            "--scope subtree requires --node <node_id>",
+            "--scope subtree requires --node <node_id>; pass --node <node_id> or omit --scope to list run-scoped notes",
             json!({"argument": "--node"}),
         ));
     }

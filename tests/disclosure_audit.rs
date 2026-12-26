@@ -1,0 +1,566 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde_json::Value;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read dir {}: {e}", dir.display()))
+        .map(|r| r.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_files(&path, ext, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some(ext) {
+            out.push(path);
+        }
+    }
+}
+
+fn slugify_heading(heading: &str) -> String {
+    let mut cleaned = String::new();
+    for ch in heading.trim().to_lowercase().chars() {
+        if matches!(ch, '`' | '*' | '_' | '~') {
+            continue;
+        }
+        if ch.is_alphanumeric() || ch == '-' || ch == ' ' {
+            cleaned.push(ch);
+        }
+    }
+    cleaned.replace(' ', "-")
+}
+
+fn strip_fenced_code_blocks(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn extract_headings(text: &str) -> BTreeSet<String> {
+    let stripped = strip_fenced_code_blocks(text);
+    let mut anchors = BTreeSet::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for line in stripped.lines() {
+        let trimmed = line.trim_start();
+        let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let title = &trimmed[hashes + 1..];
+            let slug = slugify_heading(title);
+            let count = counts.entry(slug.clone()).or_insert(0);
+            let anchor = if *count == 0 {
+                slug
+            } else {
+                format!("{slug}-{count}")
+            };
+            *count += 1;
+            anchors.insert(anchor);
+        }
+    }
+    anchors
+}
+
+fn extract_markdown_links(text: &str) -> Vec<String> {
+    let stripped = strip_fenced_code_blocks(text);
+    let bytes = stripped.as_bytes();
+    let mut links = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            // Skip image embeds ![alt](src) only if desired; handle both normal links
+            if let Some(close_bracket) = stripped[i + 1..].find(']') {
+                let after = i + 1 + close_bracket + 1;
+                if bytes.get(after) == Some(&b'(') {
+                    if let Some(close_paren) = stripped[after + 1..].find(')') {
+                        let target = stripped[after + 1..after + 1 + close_paren].trim();
+                        if !target.is_empty() && !target.contains('\n') {
+                            links.push(target.to_owned());
+                        }
+                        i = after + 1 + close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    links
+}
+
+fn extract_section<'a>(text: &'a str, heading_prefix: &str) -> &'a str {
+    let mut start = None;
+    let mut end = text.len();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if start.is_none() {
+            if line.starts_with(heading_prefix) {
+                start = Some(offset);
+            }
+        } else if line.starts_with("## ") {
+            end = offset;
+            break;
+        }
+        offset += line.len();
+    }
+    let s = start.unwrap_or_else(|| panic!("section {heading_prefix:?} not found"));
+    &text[s..end]
+}
+
+fn first_backtick_token(cell: &str) -> Option<String> {
+    let start = cell.find('`')?;
+    let rest = &cell[start + 1..];
+    let end = rest.find('`')?;
+    Some(rest[..end].to_owned())
+}
+
+fn extract_table_first_col_backticks(section: &str) -> BTreeSet<String> {
+    let mut items = BTreeSet::new();
+    let mut in_table = false;
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            if in_table {
+                break;
+            }
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('|').collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let first = cols[1].trim();
+        if first.starts_with(":---") || first.starts_with("---") {
+            in_table = true;
+            continue;
+        }
+        if in_table {
+            if let Some(tok) = first_backtick_token(first) {
+                items.insert(tok);
+            }
+        }
+    }
+    items
+}
+
+fn run_vlv(state: &Path, args: &[&str]) -> (i32, Value) {
+    let output = Command::new(env!("CARGO_BIN_EXE_vlv"))
+        .arg("--state")
+        .arg(state)
+        .args(args)
+        .output()
+        .expect("failed to execute vlv binary");
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!(
+            "vlv {:?} did not emit valid JSON (exit={code}): {e}\nstdout: {stdout}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (code, json)
+}
+
+#[test]
+fn forward_disclosure_byte_budgets() {
+    let root = repo_root();
+    let skills_dir = root.join("skills");
+    let mut md_files = Vec::new();
+    collect_files(&skills_dir, "md", &mut md_files);
+    assert!(
+        !md_files.is_empty(),
+        "expected markdown files under skills/"
+    );
+
+    const SINGLE_FILE_CAP: u64 = 21_000;
+    let mut total_bytes: u64 = 0;
+    for path in &md_files {
+        let size = fs::metadata(path).unwrap().len();
+        total_bytes += size;
+        assert!(
+            size <= SINGLE_FILE_CAP,
+            "Forward disclosure single-file cap exceeded: {} is {} B (cap {} B); prune redundant prose or move details to CLI --help/errors",
+            path.strip_prefix(&root).unwrap().display(),
+            size,
+            SINGLE_FILE_CAP
+        );
+    }
+
+    let size_of = |rel: &str| fs::metadata(root.join(rel)).unwrap().len();
+    let leaf_bytes =
+        size_of("skills/villv/SKILL.md") + size_of("skills/villv/references/execution.md");
+    let parent_bytes = leaf_bytes + size_of("skills/villv/adapters.md");
+    let review_bytes = parent_bytes + size_of("skills/review-loop/SKILL.md");
+
+    assert!(
+        leaf_bytes <= 23_000,
+        "routine_leaf hot-start bundle is {leaf_bytes} B (cap 23000 B)"
+    );
+    assert!(
+        parent_bytes <= 43_000,
+        "parent_container hot-start bundle is {parent_bytes} B (cap 43000 B)"
+    );
+    assert!(
+        review_bytes <= 63_000,
+        "review_loop_driver hot-start bundle is {review_bytes} B (cap 63000 B)"
+    );
+    assert!(
+        total_bytes <= 142_000,
+        "full skills/ family is {total_bytes} B (cap 142000 B)"
+    );
+}
+
+#[test]
+fn markdown_local_links_and_anchors_resolve() {
+    let root = repo_root();
+    let mut docs = vec![root.join("README.md")];
+    collect_files(&root.join("skills"), "md", &mut docs);
+
+    let mut anchors_by_file: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for doc in &docs {
+        let content = fs::read_to_string(doc).unwrap();
+        anchors_by_file.insert(doc.canonicalize().unwrap(), extract_headings(&content));
+    }
+
+    let mut checked = 0usize;
+    let mut broken = Vec::new();
+    for doc in &docs {
+        let content = fs::read_to_string(doc).unwrap();
+        let parent = doc.parent().unwrap();
+        for target in extract_markdown_links(&content) {
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+            {
+                continue;
+            }
+            checked += 1;
+            let (rel, anchor) = match target.split_once('#') {
+                Some((r, a)) => (r, Some(a)),
+                None => (target.as_str(), None),
+            };
+            let dest = if rel.is_empty() {
+                doc.clone()
+            } else {
+                parent.join(rel)
+            };
+            if !dest.exists() {
+                broken.push(format!("{}: missing target {target}", doc.display()));
+                continue;
+            }
+            if let Some(anc) = anchor {
+                if dest.extension().and_then(|s| s.to_str()) == Some("md") {
+                    let canon = dest.canonicalize().unwrap();
+                    let anchors = anchors_by_file.entry(canon.clone()).or_insert_with(|| {
+                        let txt = fs::read_to_string(&canon).unwrap();
+                        extract_headings(&txt)
+                    });
+                    if !anchors.contains(anc) {
+                        broken.push(format!(
+                            "{}: missing anchor #{anc} in {}",
+                            doc.display(),
+                            dest.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        checked > 40,
+        "expected >40 local links checked, got {checked}"
+    );
+    assert!(
+        broken.is_empty(),
+        "Broken local links/anchors:\n{}",
+        broken.join("\n")
+    );
+}
+
+#[test]
+fn code_to_doc_structural_parity() {
+    let root = repo_root();
+    let cli_ref =
+        fs::read_to_string(root.join("skills/villv/references/cli-reference.md")).unwrap();
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+
+    // 1. Exact top-level CLI subcommand set parity: clap == cli-reference.md §2 table
+    let clap_cmds: BTreeSet<String> = villv::cli::top_level_subcommands().into_iter().collect();
+    let sec2 = extract_section(&cli_ref, "## 2. ");
+    let doc_cmds = extract_table_first_col_backticks(sec2);
+    assert_eq!(
+        clap_cmds, doc_cmds,
+        "Mismatch between clap top-level subcommands and cli-reference.md §2 table"
+    );
+
+    // 2. Exact VlvError code parity: src/**/*.rs literals == ALL_ERROR_CODES == cli-reference.md §5 table
+    let mut src_files = Vec::new();
+    collect_files(&root.join("src"), "rs", &mut src_files);
+    let mut scanned_codes: BTreeSet<String> = ["USAGE_ERROR", "NOT_FOUND", "CONFLICT"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for sf in &src_files {
+        let txt = fs::read_to_string(sf).unwrap();
+        let needle = "rule_rejected(";
+        let mut rest = txt.as_str();
+        while let Some(pos) = rest.find(needle) {
+            rest = &rest[pos + needle.len()..];
+            let trimmed = rest.trim_start();
+            if let Some(after_quote) = trimmed.strip_prefix('"') {
+                if let Some(end_quote) = after_quote.find('"') {
+                    let code = &after_quote[..end_quote];
+                    if !code.is_empty()
+                        && code
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    {
+                        scanned_codes.insert(code.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let const_codes: BTreeSet<String> = villv::error::ALL_ERROR_CODES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(
+        scanned_codes, const_codes,
+        "ALL_ERROR_CODES in src/error.rs drifted from rule_rejected(...) sites in src/"
+    );
+
+    let sec5 = extract_section(&cli_ref, "## 5. ");
+    let doc_codes = extract_table_first_col_backticks(sec5);
+    assert_eq!(
+        const_codes, doc_codes,
+        "Mismatch between ALL_ERROR_CODES and cli-reference.md §5 error table"
+    );
+
+    // 3. Version & schema parity: Cargo.toml & CURRENT_SCHEMA_VERSION == latest row of Version Matrix & README
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let schema_ver = villv::db::CURRENT_SCHEMA_VERSION.to_string();
+    let sec1 = extract_section(&cli_ref, "## 1. ");
+    let matrix_rows: Vec<&str> = sec1
+        .lines()
+        .filter(|l| l.trim().starts_with("| `0."))
+        .collect();
+    let last_row = matrix_rows
+        .last()
+        .expect("expected version matrix rows in cli-reference.md §1");
+    let cols: Vec<&str> = last_row.split('|').collect();
+    assert_eq!(
+        first_backtick_token(cols[1].trim()).as_deref(),
+        Some(pkg_ver),
+        "Latest cli-reference.md version matrix row must match CARGO_PKG_VERSION ({pkg_ver})"
+    );
+    assert_eq!(
+        first_backtick_token(cols[2].trim()).as_deref(),
+        Some(schema_ver.as_str()),
+        "Latest cli-reference.md version matrix row must match CURRENT_SCHEMA_VERSION ({schema_ver})"
+    );
+    assert!(
+        readme.contains(pkg_ver),
+        "README.md must mention current CARGO_PKG_VERSION ({pkg_ver})"
+    );
+}
+
+#[test]
+fn no_hardcoded_vendor_model_names_in_public_docs() {
+    let root = repo_root();
+    let mut docs = vec![root.join("README.md")];
+    collect_files(&root.join("skills"), "md", &mut docs);
+
+    let forbidden = [
+        "gpt-5",
+        "gpt-6",
+        "gemini-2",
+        "gemini-3",
+        "gemini-4",
+        "claude-sonnet",
+        "claude-opus",
+        "deepseek-v",
+        "kimi-k",
+        "glm-5",
+        "doubao-",
+        "antigravity_ultra",
+        "codex_cli",
+    ];
+    let mut hits = Vec::new();
+    for doc in &docs {
+        let lower = fs::read_to_string(doc).unwrap().to_lowercase();
+        for pat in &forbidden {
+            if lower.contains(pat) {
+                hits.push(format!(
+                    "{}: contains forbidden token {pat:?}",
+                    doc.display()
+                ));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "Public Vill-V docs must stay model/vendor-agnostic:\n{}",
+        hits.join("\n")
+    );
+}
+
+#[test]
+fn reverse_disclosure_cli_errors_and_brief_self_explain() {
+    // 1. format_brief stays compact and carries all mandatory directives (use fixed path for OS-independent budget)
+    let dir = tempfile::tempdir().unwrap();
+    let brief = villv::protocol::format_brief("n2", "run1", Path::new("/state"), 0);
+    assert!(
+        brief.len() <= 750,
+        "format_brief grew to {} B (cap 750 B)",
+        brief.len()
+    );
+    for needle in [
+        "Load skill villv.",
+        "resume n2 --attempt 0",
+        "report n2 --status done",
+        "report n2 --status failed",
+        "show n2 --state",
+    ] {
+        assert!(brief.contains(needle), "format_brief missing {needle:?}");
+    }
+
+    // 2. Real CLI error paths carry actionable next-step guidance
+    let state = dir.path().join("state");
+    let (code, init_json) = run_vlv(&state, &["init", "--goal", "audit reverse disclosure"]);
+    assert_eq!(code, 0);
+    let root_id = init_json["data"]["node_id"].as_str().unwrap().to_owned();
+
+    // Missing --node with --scope subtree
+    let (code, err) = run_vlv(&state, &["note", "list", "--scope", "subtree"]);
+    assert_eq!(code, 2);
+    assert_eq!(err["error"]["code"], "USAGE_ERROR");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("--node") && msg.contains("omit --scope"),
+        "expected actionable hint in note list error, got: {msg}"
+    );
+
+    // Unconfigured role in resource select
+    let (code, err) = run_vlv(&state, &["resource", "select", "--role", "missing_role"]);
+    assert_eq!(code, 4);
+    assert_eq!(err["error"]["code"], "NOT_FOUND");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("vlv resource status"),
+        "expected resource status hint, got: {msg}"
+    );
+
+    // Configure a 1-slot resource pool + role
+    let policy_path = dir.path().join("policy.json");
+    fs::write(
+        &policy_path,
+        r#"{
+            "providers": { "p1": { "priority": 10 } },
+            "resources": {
+                "r1": { "provider": "p1", "model": "m1", "tier": "strong", "capacity": 1 }
+            },
+            "roles": {
+                "coder": { "prefer": ["m1"], "min_tier": "strong", "on_exhausted": "pause_wait" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let (code, _) = run_vlv(
+        &state,
+        &[
+            "resource",
+            "set",
+            "--file",
+            policy_path.to_str().unwrap(),
+            "--as",
+            &root_id,
+        ],
+    );
+    assert_eq!(code, 0);
+
+    // Acquire r1 once -> ok; duplicate acquire -> CONFLICT with actionable hint
+    let (code, _) = run_vlv(&state, &["resource", "acquire", "r1", "--as", &root_id]);
+    assert_eq!(code, 0);
+    let (code, err) = run_vlv(&state, &["resource", "acquire", "r1", "--as", &root_id]);
+    assert_eq!(code, 5);
+    assert_eq!(err["error"]["code"], "CONFLICT");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("vlv resource release"),
+        "expected release hint on duplicate lease conflict, got: {msg}"
+    );
+
+    // Capacity exhausted for a child -> CAPACITY_EXHAUSTED with status hint
+    let (code, sp) = run_vlv(
+        &state,
+        &["spawn", &root_id, "--goal", "child", "--as", &root_id],
+    );
+    assert_eq!(code, 0);
+    let child_id = sp["data"]["node_id"].as_str().unwrap().to_owned();
+    let (code, err) = run_vlv(
+        &state,
+        &[
+            "resource", "acquire", "r1", "--for", &child_id, "--as", &root_id,
+        ],
+    );
+    assert_eq!(code, 3);
+    assert_eq!(err["error"]["code"], "CAPACITY_EXHAUSTED");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("vlv resource status"),
+        "expected status hint on CAPACITY_EXHAUSTED, got: {msg}"
+    );
+
+    // Role select exhausted -> RESOURCE_EXHAUSTED with skipped/on_exhausted hint
+    let (code, err) = run_vlv(&state, &["resource", "select", "--role", "coder"]);
+    assert_eq!(code, 3);
+    assert_eq!(err["error"]["code"], "RESOURCE_EXHAUSTED");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("details.skipped") && msg.contains("on_exhausted"),
+        "expected actionable hint on RESOURCE_EXHAUSTED, got: {msg}"
+    );
+
+    // Invalid --until timestamp -> USAGE_ERROR with RFC3339/--for hint
+    let (code, err) = run_vlv(
+        &state,
+        &[
+            "resource",
+            "cooldown",
+            "r1",
+            "--until",
+            "not-a-timestamp",
+            "--reason",
+            "test",
+            "--as",
+            &root_id,
+        ],
+    );
+    assert_eq!(code, 2);
+    assert_eq!(err["error"]["code"], "USAGE_ERROR");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("RFC3339") && msg.contains("--for"),
+        "expected RFC3339/--for hint on invalid --until, got: {msg}"
+    );
+}

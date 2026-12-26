@@ -53,6 +53,14 @@ struct Cli {
     command: Command,
 }
 
+pub fn top_level_subcommands() -> Vec<String> {
+    Cli::command()
+        .get_subcommands()
+        .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+        .map(|sub| sub.get_name().to_owned())
+        .collect()
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Initialize a run and its root node

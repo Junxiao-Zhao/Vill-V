@@ -183,11 +183,11 @@ For a `$reflexivity` review, save the first command's JSON output and select the
 
 Both JSON and HTML exports include full task text, notes, asks, and local paths. Protect them with the same permissions as the original state database.
 
-The standalone `tools/vlv-trace-html.py` script has been retired; see [Migrating from tools/vlv-trace-html.py](skills/villv/references/cli-reference.md#migrating-from-toolsvlv-trace-htmlpy) for before/after commands and flag changes.
+Built-in `vlv trace --run <run_id> [--html <file>]` replaces the retired standalone Python script; see [CLI reference §2](skills/villv/references/cli-reference.md#2-commands--non-obvious-semantics).
 
 ## Documentation
 
 - [skills/villv/SKILL.md](skills/villv/SKILL.md) — Sole family entry point, entry routing, and skill selection index.
 - [skills/villv/references/execution.md](skills/villv/references/execution.md) — Shared `vlv` execution protocol: launcher, entry/claim/recovery, worker loop, and parent scheduling loop.
 - [skills/villv/adapters.md](skills/villv/adapters.md) — Harness mappings, topology contract, and Flows A–D.
-- [skills/villv/references/cli-reference.md](skills/villv/references/cli-reference.md) — [Versions & launcher (§1)](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables), [commands & output shapes (§2)](skills/villv/references/cli-reference.md#2-all-15-commands--flags), [resource pools (`vlv resource`)](skills/villv/references/cli-reference.md#resource-pool-commands-vlv-resource), [budgets & predicates (§4)](skills/villv/references/cli-reference.md#4-budgets--scheduling-predicates), and [envelopes, warnings & errors (§5)](skills/villv/references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
+- [skills/villv/references/cli-reference.md](skills/villv/references/cli-reference.md) — [Versions & launcher (§1)](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables), [commands & semantics (§2)](skills/villv/references/cli-reference.md#2-commands--non-obvious-semantics), [resource pools (`vlv resource`)](skills/villv/references/cli-reference.md#resource-pool-commands-vlv-resource), [budgets & predicates (§4)](skills/villv/references/cli-reference.md#4-budgets--scheduling-predicates), and [envelopes, warnings & errors (§5)](skills/villv/references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).

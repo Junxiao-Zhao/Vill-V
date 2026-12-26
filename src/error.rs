@@ -3,6 +3,26 @@ use std::{fmt, io};
 use rusqlite::ErrorCode;
 use serde_json::{json, Value};
 
+pub const ALL_ERROR_CODES: &[&str] = &[
+    "ACTIVE_DESCENDANTS",
+    "ACTIVE_RUN_EXISTS",
+    "AMBIGUOUS_ACTIVE_RUN",
+    "BUDGET_EXCEEDED",
+    "CAPACITY_EXHAUSTED",
+    "CONFLICT",
+    "DATABASE_ERROR",
+    "DEPENDENCY_CYCLE",
+    "GUARDRAIL_VIOLATION",
+    "INVALID_STATUS",
+    "IO_ERROR",
+    "NOT_FOUND",
+    "NOT_READY",
+    "RESOURCE_COOLDOWN",
+    "RESOURCE_EXHAUSTED",
+    "UNSUPPORTED_SCHEMA_VERSION",
+    "USAGE_ERROR",
+];
+
 #[derive(Debug)]
 pub enum VlvError {
     UsageError {
