@@ -26,7 +26,7 @@ ALL_ACTIVITIES = (
     "ask_created",
     "ask_answered",
     "contract_amended",
-    "dependencies_amended",
+    "deps_amended",
     "report_done",
     "report_failed",
     "node_failed",
@@ -67,14 +67,24 @@ def load_trace_json(path: Path, source_idx: int) -> dict:
     ):
         raise ValueError(f"{path} must contain a successful vlv trace JSON snapshot, not an export receipt")
     data = envelope["data"]
-    schema = (data.get("source") or {}).get("schema_version")
+    source = data.get("source")
+    if not isinstance(source, dict):
+        raise ValueError(f"{path}: data.source must be a JSON object")
+    schema = source.get("schema_version")
     if schema not in (3, 4):
         raise ValueError(f"{path}: unsupported trace schema_version={schema!r} (expected 3 or 4)")
-    raw_run_id = (data.get("run") or {}).get("run_id")
+    run_obj = data.get("run")
+    if run_obj is not None and not isinstance(run_obj, dict):
+        raise ValueError(f"{path}: data.run must be a JSON object")
+    raw_run_id = (run_obj or {}).get("run_id")
     if raw_run_id is not None and not isinstance(raw_run_id, str):
         raise ValueError(f"{path}: run.run_id must be a string")
     run_id = raw_run_id or "run1"
-    nodes = data.get("nodes") or []
+    nodes = data.get("nodes")
+    if nodes is None:
+        nodes = []
+    elif not isinstance(nodes, list):
+        raise ValueError(f"{path}: data.nodes must be a JSON array")
 
     events = []
     for idx, ev in enumerate(data["events"]):
@@ -101,7 +111,7 @@ def load_trace_json(path: Path, source_idx: int) -> dict:
             "run_id": ev_run_id or run_id,
             "node_id": node_id,
             "activity": activity_label(ev_type, ev.get("data")),
-            "actor": actor_id or node_id,
+            "actor": actor_id,
             "ts": parse_ts(created_at),
         })
     events.sort(key=lambda e: (e["run_id"], e["seq"]))
@@ -305,7 +315,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="kpis">
     <div class="kpi"><div class="lbl">Events</div><div class="v" id="k-ev">—</div><div class="s" id="k-src">—</div></div>
     <div class="kpi"><div class="lbl">Cases / Median Len</div><div class="v" id="k-cs">—</div><div class="s" id="k-ps">—</div></div>
-    <div class="kpi"><div class="lbl">Active / Unused</div><div class="v" id="k-ac">—</div><div class="s" id="k-zr">—</div></div>
+    <div class="kpi"><div class="lbl">Active / Total</div><div class="v" id="k-ac">—</div><div class="s" id="k-zr">—</div></div>
     <div class="kpi"><div class="lbl">Visible Edges</div><div class="v" id="k-ed">—</div><div class="s" id="k-tv">—</div></div>
   </div>
   <div class="box">
@@ -337,7 +347,7 @@ const META = Object.assign(Object.create(null), {
   node_spawned:{l:"spawn",s:"spawn",g:"core"}, resource_acquired:{l:"res.acquire",s:"acq",g:"res"},
   node_resumed:{l:"resume",s:"resm",g:"core"}, note_added:{l:"note add",s:"note",g:"collab"},
   ask_created:{l:"ask",s:"ask",g:"collab"}, ask_answered:{l:"answer",s:"ans",g:"collab"},
-  contract_amended:{l:"amend",s:"amnd",g:"collab"}, dependencies_amended:{l:"amend dep",s:"adep",g:"collab"},
+  contract_amended:{l:"amend",s:"amnd",g:"collab"}, deps_amended:{l:"amend dep",s:"adep",g:"collab"},
   resource_released:{l:"res.release",s:"rel",g:"res"}, report_done:{l:"report:done",s:"done",g:"done"},
   report_failed:{l:"report:failed",s:"r.fail",g:"fail"}, node_failed:{l:"fail",s:"fail",g:"fail"},
   node_retried:{l:"retry",s:"retry",g:"fail"}, node_cancelled:{l:"cancel",s:"cncl",g:"fail"},
@@ -349,7 +359,7 @@ const BASE_POS = Object.assign(Object.create(null), {
   node_spawned:[336,98], resource_acquired:[518,98], note_added:[148,206], node_resumed:[336,202],
   node_failed:[634,170], node_retried:[634,248], ask_created:[78,298], ask_answered:[194,298],
   resource_released:[518,302], node_cancelled:[104,376], report_failed:[280,376], report_done:[446,376],
-  dependencies_amended:[78,162], resource_cooldown:[634,98], resource_recovered:[634,302],
+  deps_amended:[78,162], resource_cooldown:[634,98], resource_recovered:[634,302],
 });
 const metaOf = id => META[id] || { l: id, s: id, g: "core" };
 const NW = 104, NH = 34;
