@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
 """Build a Process Mining Directly-Follows Graph (DFG) from explicitly selected
-Vill-V schema v3/v4 SQLite databases (read-only) or `vlv trace` JSON snapshots.
+`0.1.0-beta.4+` (schema v3/v4) `vlv trace` JSON snapshots.
 
-Python 3 standard library only. Never auto-scans directories or modifies inputs.
+Python 3 standard library only. No DB access, no directory scanning, and no
+reading of referenced paths. Pass only the latest prefix-aligned snapshot per
+(source, run_id) to avoid double-counting one run.
 """
 
 import argparse
 import json
 import math
-import shutil
-import sqlite3
 import statistics
 import sys
-import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
 
 ALL_ACTIVITIES = (
     "run_initialized",
@@ -56,101 +54,9 @@ def activity_label(event_type: str, data) -> str:
     return event_type
 
 
-def is_sqlite_file(path: Path) -> bool:
-    with path.open("rb") as fh:
-        return fh.read(16) == b"SQLite format 3\x00"
-
-
-def sqlite_uri(path: Path, immutable: bool = False) -> str:
-    resolved = path.resolve()
-    posix = resolved.as_posix()
-    if not posix.startswith("/"):
-        posix = "/" + posix
-    query = "mode=ro&immutable=1" if immutable else "mode=ro"
-    return f"file:{quote(posix, safe='/:')}?{query}"
-
-
-def sidecar_paths(path: Path) -> list[Path]:
-    seen: set[Path] = set()
-    out: list[Path] = []
-    for base in (path, path.resolve()):
-        for suffix in ("-wal", "-shm", "-journal"):
-            cand = Path(f"{base}{suffix}")
-            if cand not in seen:
-                seen.add(cand)
-                out.append(cand)
-    return out
-
-
-def has_pending_journal_or_wal(path: Path) -> bool:
-    for cand in sidecar_paths(path):
-        if cand.name.endswith(("-wal", "-journal")) and cand.exists() and cand.stat().st_size > 0:
-            return True
-    return False
-
-
-def load_sqlite_db(path: Path, source_idx: int) -> dict:
-    # Avoid creating -wal/-shm sidecars beside the original input:
-    # - Clean snapshots (no non-empty -wal/-journal) open directly with immutable=1.
-    # - DBs with a pending -wal or -journal are copied to scratch and opened mode=ro
-    #   (never falling back to immutable=1, so hot-journal SQLITE_READONLY_ROLLBACK fails cleanly).
-    if not has_pending_journal_or_wal(path):
-        conn = sqlite3.connect(sqlite_uri(path, immutable=True), uri=True)
-        try:
-            return _read_sqlite_conn(conn, path, source_idx)
-        finally:
-            conn.close()
-
-    with tempfile.TemporaryDirectory(prefix="vlv-dfg-") as tmp:
-        tmp_dir = Path(tmp)
-        resolved = path.resolve()
-        dst_db = tmp_dir / "villv.db"
-        shutil.copy2(resolved, dst_db)
-        for suffix in ("-wal", "-shm", "-journal"):
-            src_sc = Path(f"{resolved}{suffix}")
-            if not src_sc.exists():
-                src_sc = Path(f"{path}{suffix}")
-            if src_sc.exists():
-                shutil.copy2(src_sc, tmp_dir / f"villv.db{suffix}")
-        conn = sqlite3.connect(sqlite_uri(dst_db, immutable=False), uri=True)
-        try:
-            return _read_sqlite_conn(conn, path, source_idx)
-        finally:
-            conn.close()
-
-
-def _read_sqlite_conn(conn: sqlite3.Connection, path: Path, source_idx: int) -> dict:
-    schema = conn.execute("PRAGMA user_version").fetchone()[0]
-    if schema not in (3, 4):
-        raise ValueError(f"{path}: unsupported SQLite schema user_version={schema} (expected 3 or 4)")
-    rows = conn.execute(
-        "SELECT seq, run_id, node_id, event_type, actor_node_id, data_json, created_at "
-        "FROM events ORDER BY run_id, seq"
-    ).fetchall()
-    node_count = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-
-    events = []
-    for seq, run_id, node_id, ev_type, actor, data_json, created_at in rows:
-        data = json.loads(data_json) if data_json else None
-        events.append({
-            "seq": seq,
-            "run_id": run_id,
-            "node_id": node_id,
-            "activity": activity_label(ev_type, data),
-            "actor": actor or node_id,
-            "ts": parse_ts(created_at),
-        })
-    return {
-        "source_idx": source_idx,
-        "path": str(path),
-        "kind": "sqlite",
-        "schema": schema,
-        "node_count": node_count,
-        "events": events,
-    }
-
-
 def load_trace_json(path: Path, source_idx: int) -> dict:
+    if not path.is_file():
+        raise ValueError(f"{path} does not exist or is not a file")
     envelope = json.loads(path.read_bytes())
     if (
         not isinstance(envelope, dict)
@@ -159,12 +65,15 @@ def load_trace_json(path: Path, source_idx: int) -> dict:
         or not isinstance(envelope.get("data"), dict)
         or not isinstance(envelope["data"].get("events"), list)
     ):
-        raise ValueError(f"{path} must be a villv.db file or a successful vlv trace JSON snapshot")
+        raise ValueError(f"{path} must contain a successful vlv trace JSON snapshot, not an export receipt")
     data = envelope["data"]
     schema = (data.get("source") or {}).get("schema_version")
     if schema not in (3, 4):
         raise ValueError(f"{path}: unsupported trace schema_version={schema!r} (expected 3 or 4)")
-    run_id = (data.get("run") or {}).get("run_id") or "run1"
+    raw_run_id = (data.get("run") or {}).get("run_id")
+    if raw_run_id is not None and not isinstance(raw_run_id, str):
+        raise ValueError(f"{path}: run.run_id must be a string")
+    run_id = raw_run_id or "run1"
     nodes = data.get("nodes") or []
 
     events = []
@@ -174,35 +83,35 @@ def load_trace_json(path: Path, source_idx: int) -> dict:
         ev_type = ev.get("event_type")
         ev_seq = ev.get("event_seq")
         created_at = ev.get("created_at")
-        if not isinstance(ev_type, str) or not isinstance(ev_seq, int) or isinstance(ev_seq, bool) or not isinstance(created_at, str):
+        if (
+            not isinstance(ev_type, str)
+            or not isinstance(ev_seq, int)
+            or isinstance(ev_seq, bool)
+            or not isinstance(created_at, str)
+        ):
             raise ValueError(f"{path}: malformed event at index {idx} (requires event_seq, event_type, created_at)")
         node_id = ev.get("node_id")
-        actor = ev.get("actor_node_id") or node_id
+        actor_id = ev.get("actor_node_id")
+        ev_run_id = ev.get("run_id")
+        for field_name, field_val in (("node_id", node_id), ("actor_node_id", actor_id), ("run_id", ev_run_id)):
+            if field_val is not None and not isinstance(field_val, str):
+                raise ValueError(f"{path}: malformed event at index {idx} ({field_name} must be a string or null)")
         events.append({
             "seq": ev_seq,
-            "run_id": ev.get("run_id") or run_id,
+            "run_id": ev_run_id or run_id,
             "node_id": node_id,
             "activity": activity_label(ev_type, ev.get("data")),
-            "actor": actor,
+            "actor": actor_id or node_id,
             "ts": parse_ts(created_at),
         })
     events.sort(key=lambda e: (e["run_id"], e["seq"]))
     return {
         "source_idx": source_idx,
         "path": str(path),
-        "kind": "trace_json",
         "schema": schema,
         "node_count": len(nodes),
         "events": events,
     }
-
-
-def load_input(path: Path, source_idx: int) -> dict:
-    if not path.is_file():
-        raise ValueError(f"{path} does not exist or is not a file")
-    if is_sqlite_file(path):
-        return load_sqlite_db(path, source_idx)
-    return load_trace_json(path, source_idx)
 
 
 def build_dfg(records: list[dict], perspective: str) -> dict:
@@ -424,7 +333,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <script>
 const DATA = JSON.parse(document.getElementById("vlv-dfg-data").textContent);
 const META = Object.assign(Object.create(null), {
-  __START__:{l:"START",s:"▶",g:"term"}, __END__:{l:"END",s:"■",g:"term"},
   run_initialized:{l:"init",s:"init",g:"init"}, resource_policy_set:{l:"res.set",s:"r.set",g:"res"},
   node_spawned:{l:"spawn",s:"spawn",g:"core"}, resource_acquired:{l:"res.acquire",s:"acq",g:"res"},
   node_resumed:{l:"resume",s:"resm",g:"core"}, note_added:{l:"note add",s:"note",g:"collab"},
@@ -435,12 +343,13 @@ const META = Object.assign(Object.create(null), {
   node_retried:{l:"retry",s:"retry",g:"fail"}, node_cancelled:{l:"cancel",s:"cncl",g:"fail"},
   resource_cooldown:{l:"res.cooldown",s:"cool",g:"res"}, resource_recovered:{l:"res.recover",s:"rec",g:"res"},
 });
+const START_POS = [336, 22], END_POS = [336, 430];
 const BASE_POS = Object.assign(Object.create(null), {
-  __START__:[336,22], run_initialized:[78,40], resource_policy_set:[194,40], contract_amended:[106,114],
+  run_initialized:[78,40], resource_policy_set:[194,40], contract_amended:[106,114],
   node_spawned:[336,98], resource_acquired:[518,98], note_added:[148,206], node_resumed:[336,202],
   node_failed:[634,170], node_retried:[634,248], ask_created:[78,298], ask_answered:[194,298],
   resource_released:[518,302], node_cancelled:[104,376], report_failed:[280,376], report_done:[446,376],
-  __END__:[336,430], dependencies_amended:[78,162], resource_cooldown:[634,98], resource_recovered:[634,302],
+  dependencies_amended:[78,162], resource_cooldown:[634,98], resource_recovered:[634,302],
 });
 const metaOf = id => META[id] || { l: id, s: id, g: "core" };
 const NW = 104, NH = 34;
@@ -515,11 +424,14 @@ function render() {
   const el = document.createElementNS(ns, "g"), ll = document.createElementNS(ns, "g"), nl = document.createElementNS(ns, "g");
   svg.appendChild(el); svg.appendChild(ll); svg.appendChild(nl);
 
-  const anchor = (id, tx, ty) => {
-    const [cx, cy] = POS[id], dx = tx - cx, dy = ty - cy;
-    if (id === "__START__" || id === "__END__") { const d = Math.hypot(dx, dy) || 1; return [cx + dx / d * 13, cy + dy / d * 13]; }
+  const anchorRect = ([cx, cy], tx, ty) => {
+    const dx = tx - cx, dy = ty - cy;
     const t = Math.min(dx ? (NW / 2 + 2) / Math.abs(dx) : 1e9, dy ? (NH / 2 + 2) / Math.abs(dy) : 1e9);
     return [cx + dx * t, cy + dy * t];
+  };
+  const anchorCircle = ([cx, cy], tx, ty) => {
+    const dx = tx - cx, dy = ty - cy, d = Math.hypot(dx, dy) || 1;
+    return [cx + dx / d * 13, cy + dy / d * 13];
   };
 
   const minT = Math.max(1, Math.ceil(dfg.case_count * 0.02));
@@ -527,23 +439,23 @@ function render() {
   for (const se of dfg.start_edges) {
     if (se.count < minT || !POS[se.target]) continue;
     conn.add(se.target);
-    const [x1, y1] = anchor("__START__", ...POS[se.target]), [x2, y2] = anchor(se.target, ...POS.__START__);
+    const [x1, y1] = anchorCircle(START_POS, ...POS[se.target]), [x2, y2] = anchorRect(POS[se.target], ...START_POS);
     const p = document.createElementNS(ns, "path");
     p.setAttribute("d", `M ${x1} ${y1} Q ${(x1+x2)/2} ${y1+12} ${x2} ${y2}`); p.setAttribute("fill", "none");
     p.setAttribute("stroke", "var(--muted)"); p.setAttribute("stroke-opacity", "0.45"); p.setAttribute("stroke-dasharray", "3 3");
     p.setAttribute("stroke-width", (1 + 2.2 * se.count / Math.max(1, dfg.case_count)).toFixed(1));
-    p.setAttribute("marker-end", "url(#mm)"); p.classList.add("se"); p.dataset.s = "__START__"; p.dataset.t = se.target;
+    p.setAttribute("marker-end", "url(#mm)"); p.classList.add("se"); p.dataset.term = "start"; p.dataset.t = se.target;
     el.appendChild(p);
   }
   for (const ee of dfg.end_edges) {
     if (ee.count < minT || !POS[ee.source]) continue;
     conn.add(ee.source);
-    const [x1, y1] = anchor(ee.source, ...POS.__END__), [x2, y2] = anchor("__END__", ...POS[ee.source]);
+    const [x1, y1] = anchorRect(POS[ee.source], ...END_POS), [x2, y2] = anchorCircle(END_POS, ...POS[ee.source]);
     const p = document.createElementNS(ns, "path");
     p.setAttribute("d", `M ${x1} ${y1} Q ${(x1+x2)/2} ${y2-12} ${x2} ${y2}`); p.setAttribute("fill", "none");
     p.setAttribute("stroke", "var(--muted)"); p.setAttribute("stroke-opacity", "0.45"); p.setAttribute("stroke-dasharray", "3 3");
     p.setAttribute("stroke-width", (1 + 2.2 * ee.count / Math.max(1, dfg.case_count)).toFixed(1));
-    p.setAttribute("marker-end", "url(#mm)"); p.classList.add("se"); p.dataset.s = ee.source; p.dataset.t = "__END__";
+    p.setAttribute("marker-end", "url(#mm)"); p.classList.add("se"); p.dataset.s = ee.source; p.dataset.term = "end";
     el.appendChild(p);
   }
 
@@ -561,7 +473,7 @@ function render() {
       const [x1c, y1c] = POS[e.source], [x2c, y2c] = POS[e.target], dx = x2c - x1c, dy = y2c - y1c, dist = Math.hypot(dx, dy) || 1;
       const bend = eset.has(`${e.target}|${e.source}`) ? 24 : (Math.abs(dy) < 10 ? -18 : (dist > 260 ? 22 : 8));
       const cpx = (x1c + x2c) / 2 - dy / dist * bend, cpy = (y1c + y2c) / 2 + dx / dist * bend;
-      const [sx, sy] = anchor(e.source, cpx, cpy), [ex, ey] = anchor(e.target, cpx, cpy);
+      const [sx, sy] = anchorRect(POS[e.source], cpx, cpy), [ex, ey] = anchorRect(POS[e.target], cpx, cpy);
       dStr = `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cpx.toFixed(1)} ${cpy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
       lx = 0.25 * sx + 0.5 * cpx + 0.25 * ex; ly = 0.25 * sy + 0.5 * cpy + 0.25 * ey;
     }
@@ -590,19 +502,18 @@ function render() {
     }
   });
 
-  for (const tid of ["__START__", "__END__"]) {
-    const [cx, cy] = POS[tid], g = document.createElementNS(ns, "g"); g.classList.add("sn"); g.dataset.id = tid;
+  for (const [tkey, [cx, cy], sym] of [["start", START_POS, "▶"], ["end", END_POS, "■"]]) {
+    const g = document.createElementNS(ns, "g"); g.classList.add("sn"); g.dataset.term = tkey;
     const c = document.createElementNS(ns, "circle"); c.setAttribute("cx", cx); c.setAttribute("cy", cy); c.setAttribute("r", "12");
-    c.setAttribute("fill", tid === "__START__" ? "var(--ok)" : "var(--fg)"); c.setAttribute("fill-opacity", "0.18");
-    c.setAttribute("stroke", tid === "__START__" ? "var(--ok)" : "var(--fg)"); c.setAttribute("stroke-width", "1.6");
+    c.setAttribute("fill", tkey === "start" ? "var(--ok)" : "var(--fg)"); c.setAttribute("fill-opacity", "0.18");
+    c.setAttribute("stroke", tkey === "start" ? "var(--ok)" : "var(--fg)"); c.setAttribute("stroke-width", "1.6");
     const t = document.createElementNS(ns, "text"); t.setAttribute("x", cx); t.setAttribute("y", cy + 3.5); t.setAttribute("text-anchor", "middle");
     t.setAttribute("font-size", "10"); t.setAttribute("font-weight", "700"); t.setAttribute("fill", "var(--fg)");
-    t.textContent = tid === "__START__" ? "▶" : "■"; g.appendChild(c); g.appendChild(t); nl.appendChild(g);
+    t.textContent = sym; g.appendChild(c); g.appendChild(t); nl.appendChild(g);
   }
 
   const maxA = Math.max(1, ...active.map(n => n.count));
   for (const id of Object.keys(POS)) {
-    if (id === "__START__" || id === "__END__") continue;
     const n = nmap[id]; if (!n || n.count === 0) continue;
     const [cx, cy] = POS[id], m = metaOf(id), col = gCol(m.g), inten = Math.log1p(n.count) / Math.log1p(maxA);
     const g = document.createElementNS(ns, "g"); g.classList.add("sn"); g.dataset.id = id;
@@ -642,13 +553,24 @@ function render() {
 }
 
 function hlNode(id) {
-  const c = new Set([id]);
-  document.querySelectorAll(".se").forEach(el => { const m = el.dataset.s === id || el.dataset.t === id; el.classList.toggle("dim", !m); if (m) { c.add(el.dataset.s); c.add(el.dataset.t); } });
-  document.querySelectorAll(".sn").forEach(el => el.classList.toggle("dim", !c.has(el.dataset.id)));
+  const c = new Set([id]), terms = new Set();
+  document.querySelectorAll(".se").forEach(el => {
+    const m = el.dataset.s === id || el.dataset.t === id;
+    el.classList.toggle("dim", !m);
+    if (m) {
+      if (el.dataset.s !== undefined) c.add(el.dataset.s);
+      if (el.dataset.t !== undefined) c.add(el.dataset.t);
+      if (el.dataset.term) terms.add(el.dataset.term);
+    }
+  });
+  document.querySelectorAll(".sn").forEach(el => {
+    const keep = el.dataset.term ? terms.has(el.dataset.term) : c.has(el.dataset.id);
+    el.classList.toggle("dim", !keep);
+  });
 }
 function hlEdge(e) {
-  document.querySelectorAll(".se").forEach(el => el.classList.toggle("dim", !(el.dataset.s === e.source && el.dataset.t === e.target)));
-  document.querySelectorAll(".sn").forEach(el => el.classList.toggle("dim", el.dataset.id !== e.source && el.dataset.id !== e.target));
+  document.querySelectorAll(".se").forEach(el => el.classList.toggle("dim", !(!el.dataset.term && el.dataset.s === e.source && el.dataset.t === e.target)));
+  document.querySelectorAll(".sn").forEach(el => el.classList.toggle("dim", Boolean(el.dataset.term) || (el.dataset.id !== e.source && el.dataset.id !== e.target)));
 }
 function clrHl() {
   document.querySelectorAll(".dim").forEach(el => el.classList.remove("dim"));
@@ -693,7 +615,7 @@ def build_payload(records: list[dict], perspectives: tuple[str, ...]) -> dict:
             "v3_sources": len(v3),
             "v4_sources": len(v4),
             "sources": [
-                {"path": r["path"], "kind": r["kind"], "schema": r["schema"], "events": len(r["events"])}
+                {"path": r["path"], "schema": r["schema"], "events": len(r["events"])}
                 for r in records
             ],
         },
@@ -706,9 +628,13 @@ def build_payload(records: list[dict], perspectives: tuple[str, ...]) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Aggregate explicitly selected Vill-V DBs (read-only) or `vlv trace` JSON snapshots into a Process Mining Directly-Follows Graph (DFG)."
+        description=(
+            "Aggregate explicitly selected 0.1.0-beta.4+ `vlv trace` JSON snapshots into a "
+            "Process Mining Directly-Follows Graph (DFG). Verify prefix alignment and pass "
+            "only the latest snapshot per (source, run_id) to avoid double-counting one run."
+        )
     )
-    parser.add_argument("inputs", nargs="+", type=Path, help="villv.db files or vlv trace JSON snapshots")
+    parser.add_argument("inputs", nargs="+", type=Path, help="vlv trace JSON snapshot files")
     parser.add_argument(
         "--perspective",
         choices=("node", "actor", "both"),
@@ -724,8 +650,8 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        records = [load_input(p, idx) for idx, p in enumerate(args.inputs)]
-    except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError, KeyError) as exc:
+        records = [load_trace_json(p, idx) for idx, p in enumerate(args.inputs)]
+    except (OSError, ValueError, json.JSONDecodeError, KeyError) as exc:
         print(f"dfg.py error: {exc}", file=sys.stderr)
         return 1
 

@@ -782,13 +782,12 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     let compared: Value = serde_json::from_slice(&py.stdout).unwrap();
     assert_eq!(compared.as_array().unwrap().len(), 2);
 
-    // 4. Verify reflexivity dfg.py handles both trace JSONs and read-only SQLite DBs + --html non-overwrite
+    // 4. Verify reflexivity dfg.py handles v3/v4 trace JSONs, --html non-overwrite, P90, and malformed inputs
     let dfg_script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("skills/reflexivity/scripts/dfg.py");
-    let v3_db = c3.dir.path().join("villv.db");
     let dfg_json = Command::new("python3")
         .arg(&dfg_script)
-        .arg(&v3_db)
+        .arg(&trace3_path)
         .arg(&trace4_path)
         .output()
         .unwrap();
@@ -821,7 +820,6 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     let html_body = std::fs::read_to_string(&dfg_html).unwrap();
     assert!(html_body.contains("Directly-Follows Graph (DFG)"));
     assert!(!html_body.contains("__VLV_DFG_JSON__"));
-    // Refuses to overwrite existing HTML path
     let html_dup = Command::new("python3")
         .arg(&dfg_script)
         .arg(&trace4_path)
@@ -831,34 +829,27 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         .unwrap();
     assert!(!html_dup.status.success(), "dfg.py --html must refuse to overwrite existing files");
 
-    // Clean WAL DB leaves zero -wal/-shm sidecars beside input; malformed trace event exits cleanly
-    let closed_wal = c4.dir.path().join("closed_wal.db");
-    let wconn = Connection::open(&closed_wal).unwrap();
-    wconn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         CREATE TABLE nodes (id TEXT PRIMARY KEY);
-         CREATE TABLE events (seq INTEGER PRIMARY KEY, run_id TEXT, node_id TEXT, event_type TEXT, actor_node_id TEXT, data_json TEXT, created_at TEXT);
-         PRAGMA user_version = 4;
-         INSERT INTO nodes VALUES ('n1');
-         INSERT INTO events VALUES (1, 'run1', 'n1', 'node_spawned', 'n1', '{}', '2026-12-23T00:00:00Z');
-         INSERT INTO events VALUES (2, 'run1', 'n1', 'node_resumed', 'n1', '{}', '2026-12-23T00:00:01Z');
-         INSERT INTO events VALUES (3, 'run1', 'n2', 'node_spawned', 'n2', '{}', '2026-12-23T00:00:00Z');
-         INSERT INTO events VALUES (4, 'run1', 'n2', 'node_resumed', 'n2', '{}', '2026-12-23T00:00:31Z');",
-    ).unwrap();
-    drop(wconn);
-    let _ = std::fs::remove_file(format!("{}-wal", closed_wal.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", closed_wal.display()));
-    let wal_out = Command::new("python3").arg(&dfg_script).arg(&closed_wal).output().unwrap();
-    assert!(wal_out.status.success(), "dfg.py failed on closed WAL db: {}", String::from_utf8_lossy(&wal_out.stderr));
-    assert!(!Path::new(&format!("{}-wal", closed_wal.display())).exists(), "dfg.py left -wal sidecar");
-    assert!(!Path::new(&format!("{}-shm", closed_wal.display())).exists(), "dfg.py left -shm sidecar");
-    let wal_val: Value = serde_json::from_slice(&wal_out.stdout).unwrap();
-    let e = &wal_val["cohorts"]["all"]["node"]["edges"][0];
+    // Nearest-rank P90 on 2-sample [1s, 31s] + malformed event/ID boundary validation
+    let p90_trace = c4.dir.path().join("p90_trace.json");
+    std::fs::write(
+        &p90_trace,
+        r#"{"command":"trace","ok":true,"data":{"source":{"schema_version":4},"run":{"run_id":"run1"},"nodes":[],"events":[
+            {"event_seq":1,"run_id":"run1","node_id":"n1","event_type":"node_spawned","actor_node_id":"n1","created_at":"2026-12-23T00:00:00Z","data":{}},
+            {"event_seq":2,"run_id":"run1","node_id":"n1","event_type":"node_resumed","actor_node_id":"n1","created_at":"2026-12-23T00:00:01Z","data":{}},
+            {"event_seq":3,"run_id":"run1","node_id":"n2","event_type":"node_spawned","actor_node_id":"n2","created_at":"2026-12-23T00:00:00Z","data":{}},
+            {"event_seq":4,"run_id":"run1","node_id":"n2","event_type":"node_resumed","actor_node_id":"n2","created_at":"2026-12-23T00:00:31Z","data":{}}
+        ]}}"#,
+    )
+    .unwrap();
+    let p90_out = Command::new("python3").arg(&dfg_script).arg(&p90_trace).output().unwrap();
+    assert!(p90_out.status.success(), "dfg.py p90 failed: {}", String::from_utf8_lossy(&p90_out.stderr));
+    let p90_val: Value = serde_json::from_slice(&p90_out.stdout).unwrap();
+    let e = &p90_val["cohorts"]["all"]["node"]["edges"][0];
     assert_eq!(e["median_s"], 16.0);
     assert_eq!(e["p90_s"], 31.0);
 
     let bad_trace = c4.dir.path().join("bad_trace.json");
-    std::fs::write(&bad_trace, r#"{"command":"trace","ok":true,"data":{"source":{"schema_version":4},"events":[null]}}"#).unwrap();
+    std::fs::write(&bad_trace, r#"{"command":"trace","ok":true,"data":{"source":{"schema_version":4},"events":[{"event_seq":1,"node_id":["bad"],"event_type":"node_spawned","created_at":"2026-12-23T00:00:00Z"}]}}"#).unwrap();
     let bad_out = Command::new("python3").arg(&dfg_script).arg(&bad_trace).output().unwrap();
     assert!(!bad_out.status.success());
     let bad_err = String::from_utf8_lossy(&bad_out.stderr);
