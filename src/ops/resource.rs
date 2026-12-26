@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::{check_run_scope, output, read_json, required_text};
 use crate::{
     db,
-    error::VlvError,
+    error::{RuleCode, VlvError},
     guardrail::{authorize_write, require_status, WriteAction},
     model::{
         CooldownScope, NodeStatus, OnExhausted, ResourceAcquireArgs, ResourceCooldownArgs,
@@ -218,7 +218,7 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
     let tier_order = match tier_order_raw {
         Some(raw) => serde_json::from_str::<Vec<String>>(&raw).map_err(|err| {
             VlvError::rule_rejected(
-                "DATABASE_ERROR",
+                RuleCode::DatabaseError,
                 format!("corrupt tier_order_json on run {run_id}: {err}"),
                 json!({"run_id": run_id}),
             )
@@ -579,7 +579,7 @@ fn resolve_readonly_run_id(
         [] => Ok(None),
         [root] => Ok(Some(root.run_id.clone())),
         _ => Err(VlvError::rule_rejected(
-            "AMBIGUOUS_ACTIVE_RUN",
+            RuleCode::AmbiguousActiveRun,
             format!("{} runs are active; use --run to select one", roots.len()),
             json!({"candidate_roots": roots}),
         )),
@@ -1259,7 +1259,7 @@ fn acquire_leases_tx(
         {
             return Err(VlvError::conflict(
                 format!(
-                    "node {holder_id} already holds lease {} on resource {rid}; reuse the existing lease or run vlv resource release {rid} --for {holder_id} first",
+                    "node {holder_id} already holds lease {} on resource {rid} (no new leases were acquired); retry without {rid} for any remaining resources, or run vlv resource release {rid} --for {holder_id} --as {actor_id} (with --attempt <n> for non-root) first",
                     existing.lease_id
                 ),
                 json!({"resource_id": rid, "holder_node_id": holder_id, "lease_id": existing.lease_id}),
@@ -1269,7 +1269,7 @@ fn acquire_leases_tx(
         if eff.health == ResourceHealth::Cooldown {
             if is_select {
                 return Err(VlvError::rule_rejected(
-                    "RESOURCE_EXHAUSTED",
+                    RuleCode::ResourceExhausted,
                     format!(
                         "cannot acquire additional resource {rid}: currently in cooldown until {}",
                         eff.cooldown_until.as_deref().unwrap_or("unknown")
@@ -1283,7 +1283,7 @@ fn acquire_leases_tx(
                 ));
             }
             return Err(VlvError::rule_rejected(
-                "RESOURCE_COOLDOWN",
+                RuleCode::ResourceCooldown,
                 format!(
                     "resource {rid} is in cooldown until {} ({} ms remaining)",
                     eff.cooldown_until.as_deref().unwrap_or("unknown"),
@@ -1303,11 +1303,16 @@ fn acquire_leases_tx(
                 .filter(|l| l.resource_id == rid)
                 .map(|l| l.holder_node_id.as_str())
                 .collect();
+            let status_hint = if eff.health == ResourceHealth::Probing {
+                format!("vlv resource status --run {run_id}")
+            } else {
+                format!("vlv resource status --run {run_id} --resource {rid}")
+            };
             if is_select {
                 return Err(VlvError::rule_rejected(
-                    "RESOURCE_EXHAUSTED",
+                    RuleCode::ResourceExhausted,
                     format!(
-                        "cannot acquire additional resource {rid}: effective capacity {} is exhausted; inspect holders via vlv resource status --resource {rid} and wait for active leases to finish",
+                        "cannot acquire additional resource {rid}: effective capacity {} is exhausted; inspect holders via {status_hint} and wait for active leases to finish",
                         eff.effective_capacity
                     ),
                     json!({
@@ -1319,9 +1324,9 @@ fn acquire_leases_tx(
                 ));
             }
             return Err(VlvError::rule_rejected(
-                "CAPACITY_EXHAUSTED",
+                RuleCode::CapacityExhausted,
                 format!(
-                    "resource {rid} has no available slots (effective_capacity={}, active_leases={}); inspect holders via vlv resource status --resource {rid} and wait for active leases to finish",
+                    "resource {rid} has no available slots (effective_capacity={}, active_leases={}); inspect holders via {status_hint} and wait for active leases to finish",
                     eff.effective_capacity, eff.active_leases
                 ),
                 json!({
@@ -1336,14 +1341,19 @@ fn acquire_leases_tx(
             let entry = probing_claims.entry(scope.clone()).or_default();
             if *entry >= 1 {
                 let code = if is_select {
-                    "RESOURCE_EXHAUSTED"
+                    RuleCode::ResourceExhausted
                 } else {
-                    "CAPACITY_EXHAUSTED"
+                    RuleCode::CapacityExhausted
+                };
+                let cli_scope = if scope.0 == "quota_group" {
+                    "quota-group"
+                } else {
+                    scope.0.as_str()
                 };
                 return Err(VlvError::rule_rejected(
                     code,
                     format!(
-                        "probing scope {}:{} allows at most 1 active lease across the scope; wait for the active probe to finish, then run vlv resource recover {}",
+                        "probing scope {}:{} allows at most 1 active lease across the scope (no leases were acquired); retry with at most 1 resource in this scope, and only after that probe succeeds run vlv resource recover {} --scope {cli_scope} --as {actor_id} (with --attempt <n> for non-root)",
                         scope.0, scope.1, scope.1
                     ),
                     json!({
@@ -1415,6 +1425,7 @@ fn acquire_leases_tx(
 
 fn evaluate_select<'a>(
     pool: &'a PoolState,
+    run_id: &str,
     role_name: &str,
     exclude: &[String],
     exclude_model: &[String],
@@ -1422,8 +1433,8 @@ fn evaluate_select<'a>(
 ) -> Result<(Option<&'a ResourceRow>, Vec<Value>, Option<String>, OnExhausted), VlvError> {
     let Some(role) = pool.roles.get(role_name) else {
         return Err(VlvError::not_found(
-            format!("resource role {role_name:?} is not configured; run vlv resource status to list configured roles (or vlv resource set as root)"),
-            json!({"role_name": role_name}),
+            format!("resource role {role_name:?} is not configured in run {run_id}; run vlv resource status --run {run_id} to list configured roles (or vlv resource set --as <root>)"),
+            json!({"run_id": run_id, "role_name": role_name}),
         ));
     };
     let tier_rank = |tier: &str| pool.tier_order.iter().position(|t| t == tier);
@@ -1528,7 +1539,7 @@ pub fn cmd_select(
         })?;
         if version < 4 {
             return Err(VlvError::not_found(
-                format!("resource role {:?} is not configured (schema v3); start a new v4 run via vlv init and configure roles with vlv resource set", args.role),
+                format!("resource role {:?} is not configured (schema v3); start a new v4 run in a fresh state directory via vlv --state <fresh_dir> init ... and configure roles with vlv resource set", args.role),
                 json!({"run_id": run_id, "role_name": args.role}),
             ));
         }
@@ -1538,6 +1549,7 @@ pub fn cmd_select(
         let now_ms = db::now_epoch_ms();
         let (selected, skipped, next_expiry, on_exhausted) = evaluate_select(
             &pool,
+            &run_id,
             &args.role,
             &args.exclude,
             &args.exclude_model,
@@ -1545,7 +1557,7 @@ pub fn cmd_select(
         )?;
         let Some(res) = selected else {
             return Err(VlvError::rule_rejected(
-                "RESOURCE_EXHAUSTED",
+                RuleCode::ResourceExhausted,
                 format!(
                     "no eligible available resource for role {:?} (on_exhausted: {}); inspect details.skipped and details.next_cooldown_expiry and honor on_exhausted rather than downgrading",
                     args.role,
@@ -1617,6 +1629,7 @@ pub fn cmd_select(
         let now_str = db::format_epoch_ms_rfc3339(now_ms);
         let (selected, skipped, next_expiry, on_exhausted) = evaluate_select(
             &pool,
+            &run.id,
             &args.role,
             &args.exclude,
             &args.exclude_model,
@@ -1624,7 +1637,7 @@ pub fn cmd_select(
         )?;
         let Some(res) = selected else {
             return Err(VlvError::rule_rejected(
-                "RESOURCE_EXHAUSTED",
+                RuleCode::ResourceExhausted,
                 format!(
                     "no eligible available resource for role {:?} (on_exhausted: {}); inspect details.skipped and details.next_cooldown_expiry and honor on_exhausted rather than downgrading",
                     args.role,
@@ -1655,7 +1668,7 @@ pub fn cmd_select(
         )
         .map_err(|mut err| {
             if let VlvError::RuleRejected {
-                code: "RESOURCE_EXHAUSTED",
+                code: RuleCode::ResourceExhausted,
                 details: Some(d),
                 ..
             } = &mut err
@@ -1937,7 +1950,7 @@ pub fn cmd_cooldown(
         (Some(until), None) => {
             let parsed = db::parse_rfc3339_epoch_ms(until).map_err(|msg| {
                 VlvError::usage(
-                    format!("invalid --until timestamp: {msg}; pass a future RFC3339 timestamp with timezone (e.g. 2026-01-01T00:00:00Z) or use --for <DURATION>"),
+                    format!("invalid --until timestamp: {msg}; pass a future RFC3339 timestamp with timezone or use --for 30m"),
                     json!({"argument": "--until", "value": until}),
                 )
             })?;
@@ -2146,7 +2159,7 @@ pub fn cmd_recover(
         let is_unexpired = now_ms < cd.cooldown_until_ms;
         if is_unexpired && actor_node.id != run.root_node_id {
             return Err(VlvError::rule_rejected(
-                "GUARDRAIL_VIOLATION",
+                RuleCode::GuardrailViolation,
                 format!(
                     "actor {} cannot clear unexpired cooldown on {}:{} (remaining {} ms); wait until {} for probing or have root {} override",
                     actor_node.id,

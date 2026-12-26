@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::{
     db,
-    error::VlvError,
+    error::{RuleCode, VlvError},
     model::{NodeRecord, NodeStatus},
     protocol::{CommandOutput, WarningItem},
 };
@@ -143,7 +143,7 @@ fn budget_exceeded(
     guidance: &str,
 ) -> VlvError {
     VlvError::rule_rejected(
-        "BUDGET_EXCEEDED",
+        RuleCode::BudgetExceeded,
         format!("node {node} cannot proceed: {limit} limit from {source} is {max}, current or requested value is {current}; {guidance}"),
         json!({"node_id": node, "limit": limit, "current": current, "max": max, "limit_source_node_id": source}),
     )
@@ -158,7 +158,7 @@ fn validate_dependency(
     let dep = db::get_node(conn, id)?;
     if dep.run_id != run_id {
         return Err(VlvError::rule_rejected(
-            "GUARDRAIL_VIOLATION",
+            RuleCode::GuardrailViolation,
             format!(
                 "dependency {id} belongs to run {}; choose a dependency from run {run_id}",
                 dep.run_id
@@ -168,14 +168,14 @@ fn validate_dependency(
     }
     if node_id == Some(id) {
         return Err(VlvError::rule_rejected(
-            "DEPENDENCY_CYCLE",
+            RuleCode::DependencyCycle,
             format!("node {id} cannot depend on itself; remove it from --add-after"),
             json!({"cycle_nodes": [id]}),
         ));
     }
     if dep.status == NodeStatus::Cancelled {
         return Err(VlvError::rule_rejected(
-            "INVALID_STATUS",
+            RuleCode::InvalidStatus,
             format!("dependency {id} is cancelled; choose a dependency that can complete"),
             json!({"node_id": id, "depends_on_node_id": id, "current_status": dep.status, "allowed_statuses": ["pending", "active", "done", "failed"]}),
         ));
@@ -187,7 +187,7 @@ fn check_run_scope(node: Option<&NodeRecord>, run: Option<&str>) -> Result<(), V
     if let (Some(node), Some(run)) = (node, run) {
         if node.run_id != run {
             return Err(VlvError::rule_rejected(
-                "GUARDRAIL_VIOLATION",
+                RuleCode::GuardrailViolation,
                 format!(
                     "node {} belongs to run {}; choose --run {} or omit --run",
                     node.id, node.run_id, node.run_id

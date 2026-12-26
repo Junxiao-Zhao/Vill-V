@@ -20,7 +20,7 @@ Reference for `vlv` (`0.1.0-beta.5`, SQLite `user_version = 4`, additive envelop
 
 ## 2. Commands & Non-Obvious Semantics
 
-Run `vlv --help` or `vlv <command> --help` (including `vlv note <subcmd> --help` and `vlv resource <subcmd> --help`) for exact flags and JSON input shapes. A **candidate run** is a non-terminal run whose root status is `active` or `failed`.
+Run `vlv --help` or `vlv <command> --help` (including `vlv note <subcmd> --help` and `vlv resource <subcmd> --help`) for exact flags (see [Resource Pool Commands (`vlv resource`)](#resource-pool-commands-vlv-resource) for the `resource set` policy JSON shape). A **candidate run** is a non-terminal run whose root status is `active` or `failed`.
 
 | Command | Non-Obvious Semantics & Pitfalls |
 | :--- | :--- |
@@ -50,8 +50,22 @@ Run `vlv --help` or `vlv <command> --help` (including `vlv note <subcmd> --help`
 
 Execution resources (`provider`, `model`, `quota_group`, `tier`, `quota_class`, `options`) and generic concurrency slots (`workstream-slot`, `heavy-build`, `review-slot`) share one flat `resources` pool and node-lifecycle-bound `resource_leases` table. Cooldown expiry is evaluated purely from UTC timestamps inside SQLite transactions (no daemon/timers). Run `vlv resource <subcmd> --help` for flags.
 
-- **Policy validation (`resource set`, `active` `root` only)**: Atomically replaces providers, resources, and roles (`deny_unknown_fields`); rejects removing any resource with active leases (`CONFLICT`, exit `5`); preserves dynamic cooldowns on retained resources unless `--reset-health` is passed. Each provider allows `allowlist` XOR `denylist` (glob patterns on `model`), optional `disabled: true`, and `priority` (integer, default `100`, lower runs first); each resource allows `allowed_roles` XOR `disallowed_roles`.
-- **Orthogonal model × provider selection (`resource select`)**: `roles.<role>.prefer[]` accepts exact `resource_id`s or `model` names (unmatched entries fail `resource set` with `USAGE_ERROR`). Model entries expand dynamically at `select` time ordered by `(provider.priority ASC, available_slots DESC, active_leases ASC, capacity DESC, resource_id ASC)`. With `--acquire`, selects and acquires the primary resource plus all `--also` slots atomically in one SQLite `IMMEDIATE` transaction (all-or-nothing; writes zero leases on failure).
+```json
+{
+  "tier_order": ["fast", "standard", "strong", "frontier"],
+  "providers": { "prov_a": { "disabled": false, "priority": 10, "denylist": ["*legacy*"] } },
+  "resources": {
+    "prov-a-model": { "provider": "prov_a", "model": "model-x", "quota_group": "prov-a-q", "tier": "strong", "quota_class": "normal", "capacity": 2, "options": {} },
+    "workstream-slot": { "capacity": 4 }
+  },
+  "roles": {
+    "reviewer": { "min_tier": "strong", "prefer": ["model-x"], "recommended_effort": "high", "allow_scarce": false, "heterogeneous": true, "on_exhausted": "pause_wait" }
+  }
+}
+```
+
+- **Policy validation (`resource set`, `active` `root` only)**: Atomically replaces `tier_order`, `providers`, `resources`, and `roles` (`deny_unknown_fields`); rejects removing any resource with active leases (`CONFLICT`, exit `5`); preserves dynamic cooldowns on retained resources unless `--reset-health` is passed. `tier_order` defaults to `["fast", "standard", "strong", "frontier"]` (ascending rank). Each provider allows `allowlist` XOR `denylist` (glob patterns on `model`), optional `disabled: true`, and `priority` (integer, default `100`, lower runs first); each resource allows `allowed_roles` XOR `disallowed_roles`.
+- **Orthogonal model × provider selection (`resource select`)**: `roles.<role>.prefer[]` accepts exact `resource_id`s or `model` names (unmatched entries fail `resource set` with `USAGE_ERROR`). Model entries expand dynamically at `select` time ordered by `(provider.priority ASC, available_slots DESC, active_leases ASC, capacity DESC, resource_id ASC)`. Eligibility filters enforce provider `disabled`/filter, resource `allowed_roles`/`disallowed_roles`, `min_tier` (candidate `tier` rank in `tier_order` must be `>= min_tier` rank; missing/unranked tier is rejected), `allow_scarce` (default `false`; excludes `quota_class: "scarce"` unless `true`), and `--exclude`/`--exclude-model`. With `--acquire`, selects and acquires the primary resource plus all `--also` slots atomically in one SQLite `IMMEDIATE` transaction (all-or-nothing; writes zero leases on failure).
 - **Advisory effort vs. required options**: `recommended_effort` on a role is an advisory hint callers map to their harness effort option (overridable per complexity); keys pinned in `selected.options` are resource prerequisites and take precedence.
 - **3-scope cooldown & `probing` cap=1 (`cooldown` / `recover`)**: Keyed by `(scope_type, scope_id)` across `resource`, `quota_group`, and `provider` (`--scope auto` resolves a resource with `quota_group` to that group). Strictest matching scope wins: `cooldown` (`now < cooldown_until`, effective capacity `0`) > `probing` (`now >= cooldown_until`, **total active leases across the probing scope capped at `1`**) > `available`. Any `active` node may set cooldown (`--for` composite duration or future RFC3339 `--until`) and may `recover` once `probing`; only `root` may clear an unexpired cooldown.
 - **Same-transaction auto-release**: `report`, `fail`, `cancel`, and `retry` release all leases held by affected nodes atomically (`resource_released`).

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::{check_run_scope, output, warning};
 use crate::{
     db::{self, SUBTREE_CTE},
-    error::VlvError,
+    error::{RuleCode, VlvError},
     model::{NextArgs, NodeStatus, ShowArgs, TreeArgs},
     protocol::{format_brief, format_command, CommandOutput},
 };
@@ -194,7 +194,7 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
                 _ => {
                     let next_cmd = format_command(state_dir, "next <parent>");
                     return Err(VlvError::rule_rejected(
-                        "AMBIGUOUS_ACTIVE_RUN",
+                        RuleCode::AmbiguousActiveRun,
                         format!(
                             "{} runs are active; use {next_cmd} with one of the candidate roots",
                             roots.len()

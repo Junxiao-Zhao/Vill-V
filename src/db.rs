@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{
-    error::VlvError,
+    error::{RuleCode, VlvError},
     model::{AskRecord, NodeRecord, NodeStatus, NoteIndex, NoteRecord, NoteScope, RunRecord},
 };
 
@@ -185,7 +185,7 @@ pub fn db_schema_version(conn: &Connection) -> Result<i32, VlvError> {
 
 fn unsupported_schema(found_version: i32, reason: &str) -> VlvError {
     VlvError::rule_rejected(
-        "UNSUPPORTED_SCHEMA_VERSION",
+        RuleCode::UnsupportedSchemaVersion,
         format!("{reason}; use an existing schema v{CURRENT_SCHEMA_VERSION} state directory or run vlv init in a fresh directory"),
         json!({"found_version": found_version, "supported_version": CURRENT_SCHEMA_VERSION}),
     )
@@ -1131,7 +1131,7 @@ pub(crate) fn check_mixed_cycle(
     let mut cycle_nodes: Vec<_> = cycle.iter().map(|&(node, _)| node).collect();
     cycle_nodes.dedup();
     Err(VlvError::rule_rejected(
-        "DEPENDENCY_CYCLE",
+        RuleCode::DependencyCycle,
         format!(
             "task and dependency waits form a cycle ({}); dependency edges come from --after or --add-after, and hierarchy edges come from parent-child relationships; remove a dependency in that cycle",
             cycle_nodes.join(" -> ")

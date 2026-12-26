@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use super::{budget_exceeded, output, read_json, required_text, validate_dependency, warning};
 use crate::{
     db,
-    error::VlvError,
+    error::{RuleCode, VlvError},
     guardrail::{authorize_write, require_status, root_open_asks_guidance, WriteAction},
     model::{
         AmendArgs, CancelArgs, Contract, FailArgs, NodeRecord, NodeStatus, ReportArgs,
@@ -17,7 +17,7 @@ use crate::{
 
 fn active_descendants(command: &str, node: &str, ids: &[String], guidance: &str) -> VlvError {
     VlvError::rule_rejected(
-        "ACTIVE_DESCENDANTS",
+        RuleCode::ActiveDescendants,
         format!(
             "cannot {command} on node {node}: {} descendant(s) block it ({}); {guidance}",
             ids.len(),
@@ -105,7 +105,7 @@ pub fn cmd_report(
                         "wait for root to answer the open asks".into()
                     };
                     return Err(VlvError::rule_rejected(
-                        "NOT_READY",
+                        RuleCode::NotReady,
                         format!("cannot report done on {}: {} open ask(s) in its subtree ({}); {guidance}", node.id, facts.open_ask_ids.len(), facts.open_ask_ids.join(", ")),
                         json!({"node_id": node.id, "open_ask_ids": facts.open_ask_ids}),
                     ));
@@ -296,7 +296,7 @@ pub fn cmd_retry(
             .find(|a| a.id != node.id && a.status != NodeStatus::Active)
         {
             return Err(VlvError::rule_rejected(
-                "NOT_READY",
+                RuleCode::NotReady,
                 format!("cannot retry {} while ancestor {} is {}; restore that ancestor to active first", node.id, ancestor.id, ancestor.status.as_str()),
                 json!({"node_id": node.id, "ancestor_id": ancestor.id, "ancestor_status": ancestor.status}),
             ));
@@ -331,7 +331,7 @@ pub fn cmd_retry(
 
         db::check_mixed_cycle(tx, &run.id, &node.id).map_err(|mut error| {
             if let VlvError::RuleRejected {
-                code: "DEPENDENCY_CYCLE",
+                code: RuleCode::DependencyCycle,
                 message,
                 ..
             } = &mut error
@@ -516,7 +516,7 @@ pub fn cmd_amend(
                 }
             } else if node.id == run.root_node_id {
                 return Err(VlvError::rule_rejected(
-                    "BUDGET_EXCEEDED",
+                    RuleCode::BudgetExceeded,
                     format!("root {} has an immutable run max_depth ceiling of {max}; set max_depth to {max} or less in the amended contract", node.id),
                     json!({"node_id": node.id, "limit": "max_depth", "current": null, "max": max,
                            "limit_source_node_id": run.root_node_id}),

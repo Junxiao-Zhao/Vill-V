@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::{
     db::{get_node, is_ancestor, own_open_asks},
-    error::VlvError,
+    error::{RuleCode, VlvError},
     model::{NodeRecord, NodeStatus, RunRecord},
     protocol::format_command,
 };
@@ -133,7 +133,7 @@ pub fn authorize_write(
         details["actor_run_id"] = json!(actor.run_id);
         details["target_run_id"] = json!(target_run.id);
         return Err(VlvError::rule_rejected(
-            "GUARDRAIL_VIOLATION",
+            RuleCode::GuardrailViolation,
             format!("actor {actor_id} belongs to run {}, target {target_id} belongs to run {}; invoke it as {} from the target run", actor.run_id, target_run.id, role_guidance()),
             details,
         ));
@@ -207,7 +207,7 @@ pub fn authorize_write(
             )
         };
         return Err(VlvError::rule_rejected(
-            "GUARDRAIL_VIOLATION",
+            RuleCode::GuardrailViolation,
             message,
             details,
         ));
@@ -228,7 +228,7 @@ pub fn authorize_write(
             Pending => unreachable!("a root node cannot be pending"),
         };
         return Err(VlvError::rule_rejected(
-            "INVALID_STATUS",
+            RuleCode::InvalidStatus,
             format!("root {actor_id} cannot be resumed; {guidance}"),
             json!({"node_id": actor_id, "current_status": actor.status, "reason": "root_cannot_resume"}),
         ));
@@ -286,7 +286,7 @@ pub fn authorize_write(
                 "wait for the root node to answer or end this turn".into()
             };
             return Err(VlvError::rule_rejected(
-                "NOT_READY",
+                RuleCode::NotReady,
                 format!(
                     "cannot {command} while node {actor_id} has {} open ask(s) ({}); {guidance}",
                     open_ask_ids.len(),
@@ -332,7 +332,7 @@ pub(crate) fn require_status(
             format!("allowed states: {statuses}")
         };
         return Err(VlvError::rule_rejected(
-            "INVALID_STATUS",
+            RuleCode::InvalidStatus,
             format!(
                 "cannot {command} on node {} while it is {}; {guidance}",
                 node.id,

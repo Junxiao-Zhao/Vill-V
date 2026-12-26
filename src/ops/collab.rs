@@ -12,7 +12,7 @@ use serde_json::json;
 use super::{check_run_scope, output, required_text, warning};
 use crate::{
     db,
-    error::VlvError,
+    error::{RuleCode, VlvError},
     guardrail::{authorize_write, require_status, WriteAction},
     model::{AnswerArgs, AskArgs, AskStatus, NodeStatus, NoteAddArgs, NoteListArgs, NoteScope},
     protocol::{format_command, CommandOutput},
@@ -278,7 +278,7 @@ pub fn cmd_note_add(
             });
             if old.run_id != run.id {
                 return Err(VlvError::rule_rejected(
-                    "GUARDRAIL_VIOLATION",
+                    RuleCode::GuardrailViolation,
                     format!(
                         "note {id} belongs to run {}, not {}; cannot supersede a note across runs",
                         old.run_id, run.id
@@ -288,7 +288,7 @@ pub fn cmd_note_add(
             }
             if !is_root && actor.id != old.author_node_id {
                 return Err(VlvError::rule_rejected(
-                    "GUARDRAIL_VIOLATION",
+                    RuleCode::GuardrailViolation,
                     format!(
                         "actor {} cannot supersede note {id} by {}; have the original author or root update the note",
                         actor.id, old.author_node_id
@@ -298,7 +298,7 @@ pub fn cmd_note_add(
             }
             if old.node_id != node.id || old.scope != args.scope {
                 return Err(VlvError::rule_rejected(
-                    "GUARDRAIL_VIOLATION",
+                    RuleCode::GuardrailViolation,
                     format!(
                         "note {id} is mounted on {} with scope {}; supersede it on the same node and scope",
                         old.node_id,
@@ -361,7 +361,7 @@ pub fn cmd_note_add(
 pub fn cmd_note_list(state_dir: &Path, args: NoteListArgs) -> Result<CommandOutput, VlvError> {
     if args.scope == Some(NoteScope::Subtree) && args.node.is_none() {
         return Err(VlvError::usage(
-            "--scope subtree requires --node <node_id>; pass --node <node_id> or omit --scope to list run-scoped notes",
+            "--scope subtree requires --node <node_id>; pass --node <node_id> or omit --scope (passing --run <run_id> if multiple runs are active) to list run-scoped notes",
             json!({"argument": "--node"}),
         ));
     }
@@ -397,7 +397,7 @@ pub fn cmd_note_list(state_dir: &Path, args: NoteListArgs) -> Result<CommandOutp
                 [root] => Some(root.run_id.clone()),
                 _ => {
                     return Err(VlvError::rule_rejected(
-                        "AMBIGUOUS_ACTIVE_RUN",
+                        RuleCode::AmbiguousActiveRun,
                         format!("{} runs are active; use --run to select one", roots.len()),
                         json!({"candidate_roots": roots}),
                     ))

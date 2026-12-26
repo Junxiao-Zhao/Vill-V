@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     db,
-    error::VlvError,
+    error::{RuleCode, VlvError},
     guardrail::{authorize_write, WriteAction},
     model::{Contract, InitArgs, NodeRecord, NodeStatus, ResumeArgs, SpawnArgs},
     protocol::{format_brief, format_command, resolve_state_dir, CommandOutput},
@@ -72,7 +72,7 @@ pub fn cmd_init(state_dir: &Path, args: InitArgs) -> Result<CommandOutput, VlvEr
             if !candidate_roots.is_empty() {
                 let tree_cmd = format_command(state_dir, "tree");
                 return Err(VlvError::rule_rejected(
-                    "ACTIVE_RUN_EXISTS",
+                    RuleCode::ActiveRunExists,
                     format!(
                         "the state database already has an active run; use {tree_cmd} to recover it or pass --new-run to start another"
                     ),
@@ -317,7 +317,7 @@ pub fn cmd_resume(
         let parent = db::get_node(tx, parent_id)?;
         if parent.status != NodeStatus::Active {
             return Err(VlvError::rule_rejected(
-                "NOT_READY",
+                RuleCode::NotReady,
                 format!("cannot resume {} while parent {parent_id} is {}; have its ancestor restore it to active first", node.id, parent.status.as_str()),
                 json!({"node_id": node.id, "parent_id": parent_id, "parent_status": parent.status}),
             ));
@@ -325,7 +325,7 @@ pub fn cmd_resume(
         let parent_asks = db::own_open_asks(tx, parent_id)?;
         if !parent_asks.is_empty() {
             return Err(VlvError::rule_rejected(
-                "NOT_READY",
+                RuleCode::NotReady,
                 format!("cannot resume {} while parent {parent_id} has {} open ask(s) ({}); wait for root to answer them", node.id, parent_asks.len(), parent_asks.join(", ")),
                 json!({"node_id": node.id, "parent_id": parent_id, "parent_status": parent.status, "open_ask_ids": parent_asks}),
             ));
@@ -350,7 +350,7 @@ pub fn cmd_resume(
                 "wait for the blockers to clear"
             };
             return Err(VlvError::rule_rejected(
-                "NOT_READY",
+                RuleCode::NotReady,
                 format!(
                     "cannot resume {}: {}; {guidance}",
                     node.id,

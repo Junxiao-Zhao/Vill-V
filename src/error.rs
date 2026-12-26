@@ -3,25 +3,48 @@ use std::{fmt, io};
 use rusqlite::ErrorCode;
 use serde_json::{json, Value};
 
-pub const ALL_ERROR_CODES: &[&str] = &[
-    "ACTIVE_DESCENDANTS",
-    "ACTIVE_RUN_EXISTS",
-    "AMBIGUOUS_ACTIVE_RUN",
-    "BUDGET_EXCEEDED",
-    "CAPACITY_EXHAUSTED",
-    "CONFLICT",
-    "DATABASE_ERROR",
-    "DEPENDENCY_CYCLE",
-    "GUARDRAIL_VIOLATION",
-    "INVALID_STATUS",
-    "IO_ERROR",
-    "NOT_FOUND",
-    "NOT_READY",
-    "RESOURCE_COOLDOWN",
-    "RESOURCE_EXHAUSTED",
-    "UNSUPPORTED_SCHEMA_VERSION",
-    "USAGE_ERROR",
-];
+macro_rules! define_rule_codes {
+    ($( $variant:ident => $name:literal ),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum RuleCode {
+            $( $variant, )+
+        }
+
+        impl RuleCode {
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $name, )+
+                }
+            }
+        }
+    };
+}
+
+define_rule_codes! {
+    ActiveDescendants => "ACTIVE_DESCENDANTS",
+    ActiveRunExists => "ACTIVE_RUN_EXISTS",
+    AmbiguousActiveRun => "AMBIGUOUS_ACTIVE_RUN",
+    BudgetExceeded => "BUDGET_EXCEEDED",
+    CapacityExhausted => "CAPACITY_EXHAUSTED",
+    DatabaseError => "DATABASE_ERROR",
+    DependencyCycle => "DEPENDENCY_CYCLE",
+    GuardrailViolation => "GUARDRAIL_VIOLATION",
+    InvalidStatus => "INVALID_STATUS",
+    IoError => "IO_ERROR",
+    NotReady => "NOT_READY",
+    ResourceCooldown => "RESOURCE_COOLDOWN",
+    ResourceExhausted => "RESOURCE_EXHAUSTED",
+    UnsupportedSchemaVersion => "UNSUPPORTED_SCHEMA_VERSION",
+}
+
+pub fn all_error_codes() -> Vec<&'static str> {
+    let mut codes: Vec<&'static str> = RuleCode::ALL.iter().map(|c| c.as_str()).collect();
+    codes.extend(["USAGE_ERROR", "NOT_FOUND", "CONFLICT"]);
+    codes.sort_unstable();
+    codes
+}
 
 #[derive(Debug)]
 pub enum VlvError {
@@ -30,7 +53,7 @@ pub enum VlvError {
         details: Option<Value>,
     },
     RuleRejected {
-        code: &'static str,
+        code: RuleCode,
         message: String,
         details: Option<Value>,
     },
@@ -52,7 +75,7 @@ impl VlvError {
         }
     }
 
-    pub fn rule_rejected(code: &'static str, message: impl Into<String>, details: Value) -> Self {
+    pub fn rule_rejected(code: RuleCode, message: impl Into<String>, details: Value) -> Self {
         Self::RuleRejected {
             code,
             message: message.into(),
@@ -86,7 +109,7 @@ impl VlvError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::UsageError { .. } => "USAGE_ERROR",
-            Self::RuleRejected { code, .. } => code,
+            Self::RuleRejected { code, .. } => code.as_str(),
             Self::NotFound { .. } => "NOT_FOUND",
             Self::Conflict { .. } => "CONFLICT",
         }
@@ -128,7 +151,7 @@ impl From<rusqlite::Error> for VlvError {
                 details,
             ),
             _ => Self::rule_rejected(
-                "DATABASE_ERROR",
+                RuleCode::DatabaseError,
                 format!("SQLite operation failed: {error}; inspect the state database"),
                 details,
             ),
@@ -139,7 +162,7 @@ impl From<rusqlite::Error> for VlvError {
 impl From<io::Error> for VlvError {
     fn from(error: io::Error) -> Self {
         Self::rule_rejected(
-            "IO_ERROR",
+            RuleCode::IoError,
             format!("filesystem operation failed: {error}; check the path and permissions"),
             json!({"io_error": error.to_string()}),
         )

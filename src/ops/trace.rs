@@ -1,7 +1,7 @@
 use super::{output, resource};
 use crate::{
     db,
-    error::VlvError,
+    error::{RuleCode, VlvError},
     model::{AskRecord, AskStatus, NodeRecord, NodeStatus, NoteRecord, TraceArgs},
     protocol::CommandOutput,
 };
@@ -15,7 +15,7 @@ use std::{
 };
 
 fn bad(message: impl Into<String>) -> VlvError {
-    VlvError::rule_rejected("DATABASE_ERROR", message, json!({}))
+    VlvError::rule_rejected(RuleCode::DatabaseError, message, json!({}))
 }
 
 fn millis(s: &str) -> Result<i64, VlvError> {
@@ -246,7 +246,7 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
                 )
             } else {
                 VlvError::rule_rejected(
-                    "IO_ERROR",
+                    RuleCode::IoError,
                     format!(
                         "failed to create HTML output {}: {err}",
                         html_path.display()
@@ -259,7 +259,7 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
         .and_then(|_| file.flush())
         .map_err(|err| {
             VlvError::rule_rejected(
-                "IO_ERROR",
+                RuleCode::IoError,
                 format!(
                     "failed to write HTML output {}; newly created file may be incomplete: {err}",
                     html_path.display()

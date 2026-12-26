@@ -41,17 +41,25 @@ fn slugify_heading(heading: &str) -> String {
 
 fn strip_fenced_code_blocks(text: &str) -> String {
     let mut out = String::new();
-    let mut in_fence = false;
+    let mut fence: Option<(char, usize)> = None;
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+        if let Some((ch, len)) = fence {
+            let t = trimmed.trim_end();
+            if t.len() >= len && t.chars().all(|c| c == ch) {
+                fence = None;
+            }
             continue;
         }
-        if !in_fence {
-            out.push_str(line);
-            out.push('\n');
+        if let Some(first) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+            let count = trimmed.chars().take_while(|&c| c == first).count();
+            if count >= 3 {
+                fence = Some((first, count));
+                continue;
+            }
         }
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }
@@ -64,8 +72,7 @@ fn extract_headings(text: &str) -> BTreeSet<String> {
         let trimmed = line.trim_start();
         let hashes = trimmed.chars().take_while(|&c| c == '#').count();
         if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
-            let title = &trimmed[hashes + 1..];
-            let slug = slugify_heading(title);
+            let slug = slugify_heading(&trimmed[hashes + 1..]);
             let count = counts.entry(slug.clone()).or_insert(0);
             let anchor = if *count == 0 {
                 slug
@@ -79,29 +86,51 @@ fn extract_headings(text: &str) -> BTreeSet<String> {
     anchors
 }
 
+fn parse_link_destination(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let dest = if let Some(rest) = s.strip_prefix('<') {
+        rest.split_once('>')?.0.trim()
+    } else {
+        s.split_whitespace().next()?
+    };
+    (!dest.is_empty()).then(|| dest.to_owned())
+}
+
 fn extract_markdown_links(text: &str) -> Vec<String> {
     let stripped = strip_fenced_code_blocks(text);
-    let bytes = stripped.as_bytes();
     let mut links = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            // Skip image embeds ![alt](src) only if desired; handle both normal links
-            if let Some(close_bracket) = stripped[i + 1..].find(']') {
-                let after = i + 1 + close_bracket + 1;
-                if bytes.get(after) == Some(&b'(') {
-                    if let Some(close_paren) = stripped[after + 1..].find(')') {
-                        let target = stripped[after + 1..after + 1 + close_paren].trim();
-                        if !target.is_empty() && !target.contains('\n') {
-                            links.push(target.to_owned());
+    for line in stripped.lines() {
+        // Reference-style link definition: `[label]: dest "optional title"`
+        if let Some(rest) = line.trim_start().strip_prefix('[') {
+            if let Some((_, rhs)) = rest.split_once("]:") {
+                if let Some(dest) = parse_link_destination(rhs) {
+                    links.push(dest);
+                }
+                continue;
+            }
+        }
+        // Inline links: `[text](dest "optional title")`
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                if let Some(close_bracket) = line[i + 1..].find(']') {
+                    let after = i + 1 + close_bracket + 1;
+                    if bytes.get(after) == Some(&b'(') {
+                        if let Some(close_paren) = line[after + 1..].find(')') {
+                            if let Some(dest) =
+                                parse_link_destination(&line[after + 1..after + 1 + close_paren])
+                            {
+                                links.push(dest);
+                            }
+                            i = after + 1 + close_paren + 1;
+                            continue;
                         }
-                        i = after + 1 + close_paren + 1;
-                        continue;
                     }
                 }
             }
+            i += 1;
         }
-        i += 1;
     }
     links
 }
@@ -312,48 +341,17 @@ fn code_to_doc_structural_parity() {
         "Mismatch between clap top-level subcommands and cli-reference.md §2 table"
     );
 
-    // 2. Exact VlvError code parity: src/**/*.rs literals == ALL_ERROR_CODES == cli-reference.md §5 table
-    let mut src_files = Vec::new();
-    collect_files(&root.join("src"), "rs", &mut src_files);
-    let mut scanned_codes: BTreeSet<String> = ["USAGE_ERROR", "NOT_FOUND", "CONFLICT"]
+    // 2. Exact VlvError code parity: compiler-enforced RuleCode/VlvError set == cli-reference.md §5 table
+    let const_codes: BTreeSet<String> = villv::error::all_error_codes()
         .into_iter()
         .map(str::to_owned)
         .collect();
-    for sf in &src_files {
-        let txt = fs::read_to_string(sf).unwrap();
-        let needle = "rule_rejected(";
-        let mut rest = txt.as_str();
-        while let Some(pos) = rest.find(needle) {
-            rest = &rest[pos + needle.len()..];
-            let trimmed = rest.trim_start();
-            if let Some(after_quote) = trimmed.strip_prefix('"') {
-                if let Some(end_quote) = after_quote.find('"') {
-                    let code = &after_quote[..end_quote];
-                    if !code.is_empty()
-                        && code
-                            .chars()
-                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-                    {
-                        scanned_codes.insert(code.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    let const_codes: BTreeSet<String> = villv::error::ALL_ERROR_CODES
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    assert_eq!(
-        scanned_codes, const_codes,
-        "ALL_ERROR_CODES in src/error.rs drifted from rule_rejected(...) sites in src/"
-    );
 
     let sec5 = extract_section(&cli_ref, "## 5. ");
     let doc_codes = extract_table_first_col_backticks(sec5);
     assert_eq!(
         const_codes, doc_codes,
-        "Mismatch between ALL_ERROR_CODES and cli-reference.md §5 error table"
+        "Mismatch between villv::error::all_error_codes() and cli-reference.md §5 error table"
     );
 
     // 3. Version & schema parity: Cargo.toml & CURRENT_SCHEMA_VERSION == latest row of Version Matrix & README
@@ -390,20 +388,34 @@ fn no_hardcoded_vendor_model_names_in_public_docs() {
     let mut docs = vec![root.join("README.md")];
     collect_files(&root.join("skills"), "md", &mut docs);
 
+    // Finite vendor/model-family deny-list to keep public Vill-V docs model/vendor-agnostic.
     let forbidden = [
+        "gpt-4",
         "gpt-5",
         "gpt-6",
+        "o1-",
+        "o3-",
+        "o4-",
+        "gemini-1",
         "gemini-2",
         "gemini-3",
         "gemini-4",
+        "claude-3",
+        "claude-4",
+        "claude-5",
         "claude-sonnet",
         "claude-opus",
+        "claude-haiku",
         "deepseek-v",
+        "deepseek-r",
         "kimi-k",
+        "glm-4",
         "glm-5",
         "doubao-",
         "antigravity_ultra",
         "codex_cli",
+        "codex-ark",
+        "claude-ark",
     ];
     let mut hits = Vec::new();
     for doc in &docs {
@@ -449,6 +461,7 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     let (code, init_json) = run_vlv(&state, &["init", "--goal", "audit reverse disclosure"]);
     assert_eq!(code, 0);
     let root_id = init_json["data"]["node_id"].as_str().unwrap().to_owned();
+    let run_id = init_json["data"]["run_id"].as_str().unwrap().to_owned();
 
     // Missing --node with --scope subtree
     let (code, err) = run_vlv(&state, &["note", "list", "--scope", "subtree"]);
@@ -456,7 +469,7 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     assert_eq!(err["error"]["code"], "USAGE_ERROR");
     let msg = err["error"]["message"].as_str().unwrap();
     assert!(
-        msg.contains("--node") && msg.contains("omit --scope"),
+        msg.contains("--node") && msg.contains("omit --scope") && msg.contains("--run"),
         "expected actionable hint in note list error, got: {msg}"
     );
 
@@ -466,21 +479,24 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     assert_eq!(err["error"]["code"], "NOT_FOUND");
     let msg = err["error"]["message"].as_str().unwrap();
     assert!(
-        msg.contains("vlv resource status"),
-        "expected resource status hint, got: {msg}"
+        msg.contains(&format!("vlv resource status --run {run_id}")),
+        "expected run-scoped resource status hint, got: {msg}"
     );
 
-    // Configure a 1-slot resource pool + role
+    // Configure resources including shared quota_group & resource colliding on name "g"
     let policy_path = dir.path().join("policy.json");
     fs::write(
         &policy_path,
         r#"{
             "providers": { "p1": { "priority": 10 } },
             "resources": {
-                "r1": { "provider": "p1", "model": "m1", "tier": "strong", "capacity": 1 }
+                "r1": { "provider": "p1", "model": "m1", "tier": "strong", "capacity": 1 },
+                "g": { "provider": "p1", "model": "m1", "tier": "strong", "capacity": 2 },
+                "pa": { "provider": "p1", "model": "m1", "quota_group": "g", "tier": "strong", "capacity": 2 },
+                "pb": { "provider": "p1", "model": "m1", "quota_group": "g", "tier": "strong", "capacity": 2 }
             },
             "roles": {
-                "coder": { "prefer": ["m1"], "min_tier": "strong", "on_exhausted": "pause_wait" }
+                "coder": { "prefer": ["r1"], "min_tier": "strong", "on_exhausted": "pause_wait" }
             }
         }"#,
     )
@@ -498,7 +514,7 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     );
     assert_eq!(code, 0);
 
-    // Acquire r1 once -> ok; duplicate acquire -> CONFLICT with actionable hint
+    // Acquire r1 once -> ok; duplicate acquire -> CONFLICT with --as, --for, and rollback clarity
     let (code, _) = run_vlv(&state, &["resource", "acquire", "r1", "--as", &root_id]);
     assert_eq!(code, 0);
     let (code, err) = run_vlv(&state, &["resource", "acquire", "r1", "--as", &root_id]);
@@ -506,11 +522,13 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     assert_eq!(err["error"]["code"], "CONFLICT");
     let msg = err["error"]["message"].as_str().unwrap();
     assert!(
-        msg.contains("vlv resource release"),
-        "expected release hint on duplicate lease conflict, got: {msg}"
+        msg.contains(&format!(
+            "vlv resource release r1 --for {root_id} --as {root_id}"
+        )) && msg.contains("no new leases were acquired"),
+        "expected executable release hint on duplicate lease conflict, got: {msg}"
     );
 
-    // Capacity exhausted for a child -> CAPACITY_EXHAUSTED with status hint
+    // Capacity exhausted for a child -> CAPACITY_EXHAUSTED with run-scoped status hint
     let (code, sp) = run_vlv(
         &state,
         &["spawn", &root_id, "--goal", "child", "--as", &root_id],
@@ -527,8 +545,88 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     assert_eq!(err["error"]["code"], "CAPACITY_EXHAUSTED");
     let msg = err["error"]["message"].as_str().unwrap();
     assert!(
-        msg.contains("vlv resource status"),
-        "expected status hint on CAPACITY_EXHAUSTED, got: {msg}"
+        msg.contains(&format!("vlv resource status --run {run_id} --resource r1")),
+        "expected run-scoped status hint on CAPACITY_EXHAUSTED, got: {msg}"
+    );
+
+    // Probing cap=1 batch rejection & shared-probe status hint:
+    // Set unexpired cooldown on resource "g" and short cooldown on quota_group "g"
+    let (code, _) = run_vlv(
+        &state,
+        &[
+            "resource", "cooldown", "g", "--scope", "resource", "--for", "30m", "--reason",
+            "res cd", "--as", &root_id,
+        ],
+    );
+    assert_eq!(code, 0);
+    let (code, _) = run_vlv(
+        &state,
+        &[
+            "resource",
+            "cooldown",
+            "g",
+            "--scope",
+            "quota-group",
+            "--for",
+            "60ms",
+            "--reason",
+            "qg cd",
+            "--as",
+            &root_id,
+        ],
+    );
+    assert_eq!(code, 0);
+    std::thread::sleep(std::time::Duration::from_millis(90));
+    let (code, err) = run_vlv(
+        &state,
+        &["resource", "acquire", "pa", "pb", "--as", &root_id],
+    );
+    assert_eq!(code, 3);
+    assert_eq!(err["error"]["code"], "CAPACITY_EXHAUSTED");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("no leases were acquired")
+            && msg.contains(&format!(
+                "vlv resource recover g --scope quota-group --as {root_id}"
+            )),
+        "expected explicit quota-group recover hint, got: {msg}"
+    );
+    // Acquiring pa alone starts the probe; acquiring pb then points to whole-run status (not --resource pb)
+    let (code, _) = run_vlv(&state, &["resource", "acquire", "pa", "--as", &root_id]);
+    assert_eq!(code, 0);
+    let (code, err) = run_vlv(&state, &["resource", "acquire", "pb", "--as", &root_id]);
+    assert_eq!(code, 3);
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains(&format!("vlv resource status --run {run_id} "))
+            && !msg.contains("--resource pb"),
+        "shared probe exhaustion should direct to whole-run status, got: {msg}"
+    );
+    // Executing the suggested quota-group recover command clears quota_group:g without clearing resource:g
+    let (code, _) = run_vlv(
+        &state,
+        &[
+            "resource",
+            "recover",
+            "g",
+            "--scope",
+            "quota-group",
+            "--as",
+            &root_id,
+        ],
+    );
+    assert_eq!(code, 0);
+    let (code, st) = run_vlv(&state, &["resource", "status", "--run", &run_id]);
+    assert_eq!(code, 0);
+    let g_res = st["data"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resource_id"] == "g")
+        .unwrap();
+    assert_eq!(
+        g_res["health"], "cooldown",
+        "recovering quota-group g must leave resource g's unexpired cooldown intact"
     );
 
     // Role select exhausted -> RESOURCE_EXHAUSTED with skipped/on_exhausted hint
@@ -541,7 +639,7 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
         "expected actionable hint on RESOURCE_EXHAUSTED, got: {msg}"
     );
 
-    // Invalid --until timestamp -> USAGE_ERROR with RFC3339/--for hint
+    // Invalid --until timestamp -> USAGE_ERROR with RFC3339/--for 30m hint (no past sample)
     let (code, err) = run_vlv(
         &state,
         &[
@@ -560,7 +658,7 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     assert_eq!(err["error"]["code"], "USAGE_ERROR");
     let msg = err["error"]["message"].as_str().unwrap();
     assert!(
-        msg.contains("RFC3339") && msg.contains("--for"),
-        "expected RFC3339/--for hint on invalid --until, got: {msg}"
+        msg.contains("RFC3339") && msg.contains("--for 30m"),
+        "expected RFC3339/--for 30m hint on invalid --until, got: {msg}"
     );
 }
