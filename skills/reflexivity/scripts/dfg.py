@@ -7,9 +7,12 @@ Python 3 standard library only. Never auto-scans directories or modifies inputs.
 
 import argparse
 import json
+import math
+import shutil
 import sqlite3
 import statistics
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -67,40 +70,64 @@ def sqlite_uri(path: Path, immutable: bool = False) -> str:
     return f"file:{quote(posix, safe='/:')}?{query}"
 
 
-def wal_absent_or_empty(path: Path) -> bool:
-    for candidate in (path, path.resolve()):
-        wal = Path(f"{candidate}-wal")
-        if wal.exists() and wal.stat().st_size > 0:
-            return False
-    return True
+def sidecar_paths(path: Path) -> list[Path]:
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for base in (path, path.resolve()):
+        for suffix in ("-wal", "-shm", "-journal"):
+            cand = Path(f"{base}{suffix}")
+            if cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+    return out
 
 
-def open_sqlite_readonly(path: Path) -> sqlite3.Connection:
-    try:
-        conn = sqlite3.connect(sqlite_uri(path, immutable=False), uri=True)
-        conn.execute("PRAGMA user_version").fetchone()
-        return conn
-    except sqlite3.OperationalError:
-        if not wal_absent_or_empty(path):
-            raise
-        conn = sqlite3.connect(sqlite_uri(path, immutable=True), uri=True)
-        conn.execute("PRAGMA user_version").fetchone()
-        return conn
+def has_pending_journal_or_wal(path: Path) -> bool:
+    for cand in sidecar_paths(path):
+        if cand.name.endswith(("-wal", "-journal")) and cand.exists() and cand.stat().st_size > 0:
+            return True
+    return False
 
 
 def load_sqlite_db(path: Path, source_idx: int) -> dict:
-    conn = open_sqlite_readonly(path)
-    try:
-        schema = conn.execute("PRAGMA user_version").fetchone()[0]
-        if schema not in (3, 4):
-            raise ValueError(f"{path}: unsupported SQLite schema user_version={schema} (expected 3 or 4)")
-        rows = conn.execute(
-            "SELECT seq, run_id, node_id, event_type, actor_node_id, data_json, created_at "
-            "FROM events ORDER BY run_id, seq"
-        ).fetchall()
-        node_count = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-    finally:
-        conn.close()
+    # Avoid creating -wal/-shm sidecars beside the original input:
+    # - Clean snapshots (no non-empty -wal/-journal) open directly with immutable=1.
+    # - DBs with a pending -wal or -journal are copied to scratch and opened mode=ro
+    #   (never falling back to immutable=1, so hot-journal SQLITE_READONLY_ROLLBACK fails cleanly).
+    if not has_pending_journal_or_wal(path):
+        conn = sqlite3.connect(sqlite_uri(path, immutable=True), uri=True)
+        try:
+            return _read_sqlite_conn(conn, path, source_idx)
+        finally:
+            conn.close()
+
+    with tempfile.TemporaryDirectory(prefix="vlv-dfg-") as tmp:
+        tmp_dir = Path(tmp)
+        resolved = path.resolve()
+        dst_db = tmp_dir / "villv.db"
+        shutil.copy2(resolved, dst_db)
+        for suffix in ("-wal", "-shm", "-journal"):
+            src_sc = Path(f"{resolved}{suffix}")
+            if not src_sc.exists():
+                src_sc = Path(f"{path}{suffix}")
+            if src_sc.exists():
+                shutil.copy2(src_sc, tmp_dir / f"villv.db{suffix}")
+        conn = sqlite3.connect(sqlite_uri(dst_db, immutable=False), uri=True)
+        try:
+            return _read_sqlite_conn(conn, path, source_idx)
+        finally:
+            conn.close()
+
+
+def _read_sqlite_conn(conn: sqlite3.Connection, path: Path, source_idx: int) -> dict:
+    schema = conn.execute("PRAGMA user_version").fetchone()[0]
+    if schema not in (3, 4):
+        raise ValueError(f"{path}: unsupported SQLite schema user_version={schema} (expected 3 or 4)")
+    rows = conn.execute(
+        "SELECT seq, run_id, node_id, event_type, actor_node_id, data_json, created_at "
+        "FROM events ORDER BY run_id, seq"
+    ).fetchall()
+    node_count = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
 
     events = []
     for seq, run_id, node_id, ev_type, actor, data_json, created_at in rows:
@@ -141,17 +168,23 @@ def load_trace_json(path: Path, source_idx: int) -> dict:
     nodes = data.get("nodes") or []
 
     events = []
-    for ev in data["events"]:
-        ev_type = ev["event_type"]
+    for idx, ev in enumerate(data["events"]):
+        if not isinstance(ev, dict):
+            raise ValueError(f"{path}: malformed event at index {idx} (expected JSON object)")
+        ev_type = ev.get("event_type")
+        ev_seq = ev.get("event_seq")
+        created_at = ev.get("created_at")
+        if not isinstance(ev_type, str) or not isinstance(ev_seq, int) or isinstance(ev_seq, bool) or not isinstance(created_at, str):
+            raise ValueError(f"{path}: malformed event at index {idx} (requires event_seq, event_type, created_at)")
         node_id = ev.get("node_id")
         actor = ev.get("actor_node_id") or node_id
         events.append({
-            "seq": ev["event_seq"],
+            "seq": ev_seq,
             "run_id": ev.get("run_id") or run_id,
             "node_id": node_id,
             "activity": activity_label(ev_type, ev.get("data")),
             "actor": actor,
-            "ts": parse_ts(ev["created_at"]),
+            "ts": parse_ts(created_at),
         })
     events.sort(key=lambda e: (e["run_id"], e["seq"]))
     return {
@@ -230,7 +263,7 @@ def build_dfg(records: list[dict], perspective: str) -> dict:
     for (a, b), cnt in edge_counts.most_common():
         dts = sorted(edge_deltas[(a, b)])
         med = statistics.median(dts) if dts else 0.0
-        p90 = dts[int(0.9 * (len(dts) - 1))] if dts else 0.0
+        p90 = dts[math.ceil(0.9 * len(dts)) - 1] if dts else 0.0
         edges_out.append({
             "source": a,
             "target": b,
@@ -242,10 +275,10 @@ def build_dfg(records: list[dict], perspective: str) -> dict:
         })
 
     edge_map = dict(edge_counts)
-    two_cycles = []
+    reciprocal_edges = []
     for (a, b), c_ab in edge_map.items():
         if a < b and (b, a) in edge_map:
-            two_cycles.append({
+            reciprocal_edges.append({
                 "a": a,
                 "b": b,
                 "ab": c_ab,
@@ -253,7 +286,7 @@ def build_dfg(records: list[dict], perspective: str) -> dict:
                 "min_flow": min(c_ab, edge_map[(b, a)]),
                 "total": c_ab + edge_map[(b, a)],
             })
-    two_cycles.sort(key=lambda item: item["min_flow"], reverse=True)
+    reciprocal_edges.sort(key=lambda item: item["min_flow"], reverse=True)
 
     return {
         "source_count": len(records),
@@ -264,7 +297,7 @@ def build_dfg(records: list[dict], perspective: str) -> dict:
         "edges": edges_out,
         "start_edges": [{"target": a, "count": c} for a, c in start_counts.most_common()],
         "end_edges": [{"source": a, "count": c} for a, c in end_counts.most_common()],
-        "two_cycles": two_cycles[:12],
+        "reciprocal_edges": reciprocal_edges[:12],
         "top_variants": [
             {"trace": list(v), "count": c, "pct": round(100.0 * c / n_cases, 1) if n_cases else 0.0}
             for v, c in variants.most_common(8)
@@ -380,8 +413,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="tw"><table><thead><tr><th>Source → Target</th><th class="n">Count</th><th class="n">P(B|A)</th><th class="n">Median Δt</th></tr></thead><tbody id="ebody"></tbody></table></div>
     </div>
     <div class="panel">
-      <h3>Loops · Unused Primitives · Top Variants</h3>
-      <div style="margin-bottom:8px"><div class="lbl" style="margin-bottom:3px">Self-Loops &amp; 2-Cycles</div><div id="lbox"></div></div>
+      <h3>Self-Loops · Reciprocal Edges · Unused · Variants</h3>
+      <div style="margin-bottom:8px"><div class="lbl" style="margin-bottom:3px">Self-Loops &amp; Reciprocal Transitions</div><div id="lbox"></div></div>
       <div style="margin-bottom:8px"><div class="lbl" style="margin-bottom:3px">Zero-Trigger Activities</div><div id="zbox"></div></div>
       <div><div class="lbl" style="margin-bottom:3px">Top Trace Variants</div><div id="vbox"></div></div>
     </div>
@@ -390,7 +423,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <script id="vlv-dfg-data" type="application/json">__VLV_DFG_JSON__</script>
 <script>
 const DATA = JSON.parse(document.getElementById("vlv-dfg-data").textContent);
-const META = {
+const META = Object.assign(Object.create(null), {
   __START__:{l:"START",s:"▶",g:"term"}, __END__:{l:"END",s:"■",g:"term"},
   run_initialized:{l:"init",s:"init",g:"init"}, resource_policy_set:{l:"res.set",s:"r.set",g:"res"},
   node_spawned:{l:"spawn",s:"spawn",g:"core"}, resource_acquired:{l:"res.acquire",s:"acq",g:"res"},
@@ -401,14 +434,15 @@ const META = {
   report_failed:{l:"report:failed",s:"r.fail",g:"fail"}, node_failed:{l:"fail",s:"fail",g:"fail"},
   node_retried:{l:"retry",s:"retry",g:"fail"}, node_cancelled:{l:"cancel",s:"cncl",g:"fail"},
   resource_cooldown:{l:"res.cooldown",s:"cool",g:"res"}, resource_recovered:{l:"res.recover",s:"rec",g:"res"},
-};
-const POS = {
+});
+const BASE_POS = Object.assign(Object.create(null), {
   __START__:[336,22], run_initialized:[78,40], resource_policy_set:[194,40], contract_amended:[106,114],
   node_spawned:[336,98], resource_acquired:[518,98], note_added:[148,206], node_resumed:[336,202],
   node_failed:[634,170], node_retried:[634,248], ask_created:[78,298], ask_answered:[194,298],
   resource_released:[518,302], node_cancelled:[104,376], report_failed:[280,376], report_done:[446,376],
   __END__:[336,430], dependencies_amended:[78,162], resource_cooldown:[634,98], resource_recovered:[634,302],
-};
+});
+const metaOf = id => META[id] || { l: id, s: id, g: "core" };
 const NW = 104, NH = 34;
 const cohortKeys = Object.keys(DATA.cohorts);
 const state = { persp: "node", cohort: cohortKeys[0], metric: "freq", thresh: 1 };
@@ -437,8 +471,20 @@ const eCol = (e, m, maxM) => {
 
 function render() {
   const dfg = DATA.cohorts[state.cohort][state.persp];
-  const nmap = Object.fromEntries(dfg.nodes.map(n => [n.id, n]));
+  const nmap = Object.create(null);
+  dfg.nodes.forEach(n => { nmap[n.id] = n; });
   const active = dfg.nodes.filter(n => n.count > 0);
+  const POS = Object.assign(Object.create(null), BASE_POS);
+  let extraIdx = 0;
+  for (const n of active) {
+    if (!POS[n.id]) {
+      const col = extraIdx % 5;
+      const row = Math.floor(extraIdx / 5);
+      POS[n.id] = [96 + col * 128, 476 + row * 48];
+      extraIdx += 1;
+    }
+  }
+  const viewH = extraIdx > 0 ? 476 + Math.ceil(extraIdx / 5) * 48 : 450;
   const maxE = dfg.edges.length ? dfg.edges[0].count : 1;
   const minC = state.thresh === 0 ? 1 : Math.max(1, Math.ceil(maxE * state.thresh / 100));
   const vis = dfg.edges.filter(e => e.count >= minC && POS[e.source] && POS[e.target]);
@@ -454,6 +500,7 @@ function render() {
   document.getElementById("ctitle").textContent = `Directly-Follows Graph (DFG) · ${state.persp} · ${state.cohort}`;
 
   const svg = document.getElementById("svg"), ns = "http://www.w3.org/2000/svg";
+  svg.setAttribute("viewBox", `0 0 704 ${viewH}`);
   svg.innerHTML = "";
   const defs = document.createElementNS(ns, "defs");
   for (const [id, col] of [["mb","var(--c1)"],["mg","var(--c2)"],["mw","var(--warn)"],["mr","var(--danger)"],["mm","var(--muted)"]]) {
@@ -557,7 +604,7 @@ function render() {
   for (const id of Object.keys(POS)) {
     if (id === "__START__" || id === "__END__") continue;
     const n = nmap[id]; if (!n || n.count === 0) continue;
-    const [cx, cy] = POS[id], m = META[id] || { l: id, g: "core" }, col = gCol(m.g), inten = Math.log1p(n.count) / Math.log1p(maxA);
+    const [cx, cy] = POS[id], m = metaOf(id), col = gCol(m.g), inten = Math.log1p(n.count) / Math.log1p(maxA);
     const g = document.createElementNS(ns, "g"); g.classList.add("sn"); g.dataset.id = id;
     const r = document.createElementNS(ns, "rect");
     r.setAttribute("x", cx - NW / 2); r.setAttribute("y", cy - NH / 2); r.setAttribute("width", NW); r.setAttribute("height", NH); r.setAttribute("rx", "7");
@@ -577,18 +624,18 @@ function render() {
   document.getElementById("esub").textContent = `Top 10 / ${dfg.edges.length}`;
   dfg.edges.slice(0, 10).forEach(e => {
     const tr = document.createElement("tr"); tr.style.cursor = "pointer";
-    tr.innerHTML = `<td class="mono">${esc((META[e.source]||{l:e.source}).l)} → ${esc((META[e.target]||{l:e.target}).l)}</td><td class="n">${e.count}</td><td class="n">${(e.prob*100).toFixed(1)}%</td><td class="n">${fmtDur(e.median_s)}</td>`;
+    tr.innerHTML = `<td class="mono">${esc(metaOf(e.source).l)} → ${esc(metaOf(e.target).l)}</td><td class="n">${e.count}</td><td class="n">${(e.prob*100).toFixed(1)}%</td><td class="n">${fmtDur(e.median_s)}</td>`;
     tr.addEventListener("mouseenter", () => { hlEdge(e); inspEdge(e); }); tr.addEventListener("mouseleave", clrHl);
     tb.appendChild(tr);
   });
 
   const lp = [];
-  dfg.edges.filter(e => e.is_self_loop).slice(0, 4).forEach(e => lp.push(`<span class="pill l">${esc((META[e.source]||{l:e.source}).l)} ↻ ${e.count} (${Math.round(e.prob*100)}%)</span>`));
-  dfg.two_cycles.slice(0, 4).forEach(c => lp.push(`<span class="pill">${esc((META[c.a]||{l:c.a}).l)} ↔ ${esc((META[c.b]||{l:c.b}).l)} (${c.ab}/${c.ba})</span>`));
+  dfg.edges.filter(e => e.is_self_loop).slice(0, 4).forEach(e => lp.push(`<span class="pill l">${esc(metaOf(e.source).l)} ↻ ${e.count} (${Math.round(e.prob*100)}%)</span>`));
+  (dfg.reciprocal_edges || []).slice(0, 4).forEach(c => lp.push(`<span class="pill">${esc(metaOf(c.a).l)} ↔ ${esc(metaOf(c.b).l)} (${c.ab}/${c.ba})</span>`));
   document.getElementById("lbox").innerHTML = lp.join("") || `<span class="mono" style="color:var(--muted)">None</span>`;
-  document.getElementById("zbox").innerHTML = dfg.zero_activities.length ? dfg.zero_activities.map(z => `<span class="pill z">${esc((META[z]||{l:z}).l)}</span>`).join("") : `<span class="mono" style="color:var(--ok)">All triggered</span>`;
+  document.getElementById("zbox").innerHTML = dfg.zero_activities.length ? dfg.zero_activities.map(z => `<span class="pill z">${esc(metaOf(z).l)}</span>`).join("") : `<span class="mono" style="color:var(--ok)">All triggered</span>`;
   document.getElementById("vbox").innerHTML = dfg.top_variants.slice(0, 4).map(v => {
-    const sq = v.trace.map(a => (META[a] || { s: a }).s);
+    const sq = v.trace.map(a => metaOf(a).s);
     const txt = sq.length > 7 ? `${sq.slice(0, 5).join("→")}→…(${sq.length})→${sq[sq.length - 1]}` : sq.join("→");
     return `<div class="vr"><span class="p">${v.pct}%</span><span class="c">(${v.count})</span><span class="t" title="${esc(v.trace.join(" -> "))}">${esc(txt)}</span></div>`;
   }).join("");
@@ -611,7 +658,7 @@ function inspNode(n, m) {
   document.getElementById("insp").innerHTML = `<span>Activity <strong>${esc(m.l)}</strong> (${esc(n.id)})</span><span>count <strong>${n.count}</strong> · cases <strong>${n.cases}</strong> (${n.case_pct}%) · start ${n.start_count} / end ${n.end_count}</span>`;
 }
 function inspEdge(e) {
-  document.getElementById("insp").innerHTML = `<span>Edge <strong>${esc((META[e.source]||{l:e.source}).l)} → ${esc((META[e.target]||{l:e.target}).l)}</strong></span><span>count <strong>${e.count}</strong> · P(B|A)=<strong>${(e.prob*100).toFixed(1)}%</strong> · median <strong>${fmtDur(e.median_s)}</strong> · P90 <strong>${fmtDur(e.p90_s)}</strong></span>`;
+  document.getElementById("insp").innerHTML = `<span>Edge <strong>${esc(metaOf(e.source).l)} → ${esc(metaOf(e.target).l)}</strong></span><span>count <strong>${e.count}</strong> · P(B|A)=<strong>${(e.prob*100).toFixed(1)}%</strong> · median <strong>${fmtDur(e.median_s)}</strong> · P90 <strong>${fmtDur(e.p90_s)}</strong></span>`;
 }
 function bindSeg(id, key) {
   const box = document.getElementById(id);
