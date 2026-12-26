@@ -781,6 +781,55 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     );
     let compared: Value = serde_json::from_slice(&py.stdout).unwrap();
     assert_eq!(compared.as_array().unwrap().len(), 2);
+
+    // 4. Verify reflexivity dfg.py handles both trace JSONs and read-only SQLite DBs + --html non-overwrite
+    let dfg_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("skills/reflexivity/scripts/dfg.py");
+    let v3_db = c3.dir.path().join("villv.db");
+    let dfg_json = Command::new("python3")
+        .arg(&dfg_script)
+        .arg(&v3_db)
+        .arg(&trace4_path)
+        .output()
+        .unwrap();
+    assert!(
+        dfg_json.status.success(),
+        "dfg.py JSON failed: {}",
+        String::from_utf8_lossy(&dfg_json.stderr)
+    );
+    let dfg_val: Value = serde_json::from_slice(&dfg_json.stdout).unwrap();
+    assert_eq!(dfg_val["meta"]["source_count"], 2);
+    assert_eq!(dfg_val["meta"]["v3_sources"], 1);
+    assert_eq!(dfg_val["meta"]["v4_sources"], 1);
+    assert!(dfg_val["cohorts"]["all"]["node"]["event_count"].as_u64().unwrap() > 0);
+    assert!(dfg_val["cohorts"]["v4"]["actor"]["event_count"].as_u64().unwrap() > 0);
+
+    let dfg_html = c4.dir.path().join("dfg.html");
+    let html_out = Command::new("python3")
+        .arg(&dfg_script)
+        .arg(&trace3_path)
+        .arg(&trace4_path)
+        .arg("--html")
+        .arg(&dfg_html)
+        .output()
+        .unwrap();
+    assert!(
+        html_out.status.success(),
+        "dfg.py --html failed: {}",
+        String::from_utf8_lossy(&html_out.stderr)
+    );
+    let html_body = std::fs::read_to_string(&dfg_html).unwrap();
+    assert!(html_body.contains("Directly-Follows Graph (DFG)"));
+    assert!(!html_body.contains("__VLV_DFG_JSON__"));
+    // Refuses to overwrite existing HTML path
+    let html_dup = Command::new("python3")
+        .arg(&dfg_script)
+        .arg(&trace4_path)
+        .arg("--html")
+        .arg(&dfg_html)
+        .output()
+        .unwrap();
+    assert!(!html_dup.status.success(), "dfg.py --html must refuse to overwrite existing files");
 }
 
 #[cfg(unix)]

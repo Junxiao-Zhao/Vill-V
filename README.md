@@ -80,7 +80,7 @@ Current paired release: **`0.1.0-beta.5`** (`vlv` binary + `skills/` family, SQL
 
 > **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. New runs start on schema v4 (`vlv resource` pools/cooldowns/leases, `run_active_nodes` in `next`, and trace resource summaries). `0.1.0-beta.5` reads v3 runs (`0.1.0-beta.2`–`0.1.0-beta.4`) read-only (`show`, `tree`, `trace`, `next`, `note list`, `resource status`, read-only `resource select`) without mutating them; writes against v3 continue under paired `0.1.0-beta.4` binaries. `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
 
-Building from source requires Git and Rust/Cargo. The launcher uses POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). The [CLI quick start](#cli-quick-start) uses Bash and `jq`. Only the optional [trace comparison script](skills/reflexivity/scripts/compare.py) needs Python 3 and its standard library.
+Building from source requires Git and Rust/Cargo. The launcher uses POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). The [CLI quick start](#cli-quick-start) uses Bash and `jq`. Only the optional [trace comparison](skills/reflexivity/scripts/compare.py) and [Directly-Follows Graph](skills/reflexivity/scripts/dfg.py) scripts need Python 3 and its standard library.
 
 Build the CLI from the [source repository](https://github.com/Junxiao-Zhao/Vill-V) and check that the launcher finds it.
 
