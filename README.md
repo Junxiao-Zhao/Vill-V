@@ -191,3 +191,7 @@ Built-in `vlv trace --run <run_id> [--html <file>]` replaces the retired standal
 - [skills/villv/references/execution.md](skills/villv/references/execution.md) — Shared `vlv` execution protocol: launcher, entry/claim/recovery, worker loop, and parent scheduling loop.
 - [skills/villv/adapters.md](skills/villv/adapters.md) — Harness mappings, topology contract, and Flows A–D.
 - [skills/villv/references/cli-reference.md](skills/villv/references/cli-reference.md) — [Versions & launcher (§1)](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables), [commands & semantics (§2)](skills/villv/references/cli-reference.md#2-commands--non-obvious-semantics), [resource pools (`vlv resource`)](skills/villv/references/cli-reference.md#resource-pool-commands-vlv-resource), [budgets & predicates (§4)](skills/villv/references/cli-reference.md#4-budgets--scheduling-predicates), and [envelopes, warnings & errors (§5)](skills/villv/references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
+
+## License
+
+Licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`). See [`LICENSE`](LICENSE) for full terms.
