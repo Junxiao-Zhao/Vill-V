@@ -8,7 +8,7 @@ Keeps [SKILL.md](SKILL.md), [references/execution.md](references/execution.md), 
   1. **Capacity yield**: waiting containers end turn cleanly while `active` so descendants run without slot deadlock.
   2. **Deep-ask surfacing & parent re-scan**: deep `ask`s never raise `needs_attention` on ancestors (`root` checks `tree --run <run_id>` `data.open_asks[]` by `ask_id`), **and** branch completion or `root` `answer` triggers parents to re-run `next` (`just_unblocked`/`needs_attention` -> `resume`).
 - **Flat** (`--max-depth 1`): Use [Flow A](#flow-a-flat-plan-then-execute) for one layer of leaves, explicit flat requests or unavailable nesting. Keep decisions inline if a blocked child cannot return to its parent and continue under [Flow C](#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover).
-- **Concurrency**: Respect user and host limits. Share a global WIP budget across branches using `vlv next` and `vlv resource status`. Scale from a verified slice. Drain work before expanding when startup queues or downstream bottlenecks build up.
+- **Concurrency**: Respect user and host limits. Share a global WIP budget across branches using `vlv next` and `vlv resource status`. Scale a repeated method only after a pilot meets its agreed acceptance criteria on the final output, including any required review. Drain work before expanding when startup queues or downstream bottlenecks build up.
 - **Node granularity**: Dedicated node when needing independent acceptance, `--after` dependencies, independent recovery/retry, or distinct claim ownership; group ordinary work inline.
 
 ## 2. State/Host Boundary & Continuation Modes

@@ -19,7 +19,7 @@ Validate ambitious deadlines or throughput targets against end-to-end delivery e
 
 - Assign each independent outcome to a direct lead. Combine roles when practical. Use [parallel-work](../parallel-work/SKILL.md) for independent pieces and [pipeline](../pipeline/SKILL.md) for real prerequisites.
 - Keep mechanical dispatch lightweight. A lead who may adjudicate needs at least `high` effort. Delegate costly analysis as needed without transferring decision authority by implication.
-- Prove a small slice through the agreed acceptance point before expanding. If the pilot keeps missing the same defect, suspend expansion until a revised check catches the known failures and the final pilot passes. Share the global WIP budget across leads.
+- Apply the [pilot and WIP rules](../villv/adapters.md#1-topology-contract) across leads. If the pilot keeps missing the same defect, suspend expansion until a revised check catches the known failures and the final pilot passes.
 - Track delivered, awaiting acceptance and accepted work separately in the existing record. Reconcile against the actual target version. Prepare other eligible work only when dependencies, authority and capacity permit.
 - Give shared outputs a single integrator. When another branch finds a changed baseline, send the evidence to its owner and recheck the affected conclusions before using them. Keep unrelated work moving.
 
