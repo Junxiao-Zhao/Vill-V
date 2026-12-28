@@ -32,7 +32,8 @@ Pick one route (one owner per `--as <id>`, `--attempt`, `--contract-version`):
   - Distinguish delivery from proof of acceptance. Clarify push and merge rights. Recommend an option with reasons for each material decision left to the user.
 - Direct only your own children. Pass on binding limits, verified facts, inputs and counterexamples. Delegate no more authority than you hold. Leave the child's method, split and staffing to the child. Never steer its solution through suggestions, file lists or invented acceptance criteria. Justify constraints by user instructions, governing rules, safety, established contracts or real coordination needs. Accept any solution meeting those requirements.
 - Decide within your grant. Refer unresolved disputes (including challenges to your own design) and decisions outside it to your immediate parent with evidence and impact. Each parent decides or relays one level up, preserving the question and options. Only `root` consults the user. Never substitute an agent ruling for required approval.
-- For a blocking decision, stay `active`. A child writes a `subtree` note on itself (`breaker:<key>`, include `attempt` and issue), returns its reference to the parent and yields for [Flow C](../adapters.md#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover). Ensure a callback and continuation path first. A note alone cannot wake anyone.
+- **Child to parent**: Use `vlv` state and host callbacks. Never message or wake an ancestor directly, even on request. Parents must not solicit such messages, including progress updates.
+- For a blocking decision, stay `active`. A child writes a `subtree` note on itself (`breaker:<key>`, include `attempt` and issue) and ends its turn for [Flow C](../adapters.md#flow-c-normal-turn-end-callback-parent-adjudication-handoff--crash-takeover). Ensure a return and continuation path first. A note alone cannot wake anyone.
 
 ### Worker actions
 
@@ -89,7 +90,7 @@ Each claim (`--as <id>`, `--attempt`, `--contract-version`) has one owner:
 - **Direct worker (initial)**: Use saved `spawn` `data.brief`; if lost or the saved brief points to a previous launcher, recover read-only via the current paired `vlv show <id> --brief` (`null` if non-`pending`; check `show --help` / pin matching `VLV_BIN` if missing). Before forwarding `data.brief` **verbatim**, verify all four hold: `parent_open_asks == 0`, `next` lists the node in `ready_to_start`, parent-child ownership and current `contract`/`contract_version` match, and no live host unit exists. Put host-allowed nested dispatch authorization in the **outer delegation message** (never edit `data.brief`). If `data.brief` is `null` (e.g., `IDEMPOTENT_REUSE_NON_PENDING`), skip dispatch and reconcile via `next`/`show`. Never guess `--key`, hand-craft claim commands, or treat read as claim.
 - **Script-held claim**: script alone runs `resume`/verify/`report`; blind evaluators never get `data.brief`, `--state`, or claim commands ([`adapters.md` §2](../adapters.md#2-statehost-boundary--continuation-modes)).
 
-On re-dispatch, pass verified current `attempt` from `vlv next` (never a stale brief); append ≤1 wakeup line only on hosts without native callbacks.
+On re-dispatch, pass the verified current `attempt` from `vlv next` (never a stale brief).
 
 ### Dedicated Container vs. Inline Coordinator Lifecycle
 

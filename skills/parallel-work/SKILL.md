@@ -58,7 +58,7 @@ container / root (active)
    - `needs_action` (`failed`): inspect `show` + partial artifact; for transient errors, run `vlv retry` and dispatch `resume --attempt <new_attempt>`. For **oversized slices** that reported `failed` incomplete with a persisted remaining-items list, do **not** blindly `retry` the same oversized contract — `vlv cancel` the overloaded leaf and `spawn` smaller replacement leaves covering only the remaining slice.
    - `needs_action` (`broken_dep`): run `amend --drop-after <cancelled_id>` or `cancel`.
    - Hung/crashed live slice: stop host unit first, `vlv fail "$CHILD" --target-attempt "$CHILD_ATTEMPT"`, then `retry` or `cancel`.
-   - **Worker exit**: Claim once. Report completed work or genuine failure (persist partial findings and remaining items). For blocking decisions use the [parent handoff](../villv/references/execution.md#mandate-and-decisions). Stay `active` and ensure the parent is notified.
+   - **Worker exit**: Claim once. Report completed work or genuine failure (persist partial findings and remaining items). For blocking decisions use the [parent handoff](../villv/references/execution.md#mandate-and-decisions).
 2. **Single-owner convergence**:
    - Inspect every `done` slice via `vlv show "$CHILD"` (`last_report.summary`, `last_report.outputs`, and required primary artifacts) against `scope` and `acceptance` (**never** treat `status: "done"` alone as acceptance), following the read stop rule in [execution.md §3](../villv/references/execution.md#3-parent--root-scheduling-loop).
    - Run shared schema/index/snapshot generators and integrated build/test checks once in the parent (never in parallel workers).
