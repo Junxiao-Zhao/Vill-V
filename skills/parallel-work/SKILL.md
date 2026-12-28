@@ -24,7 +24,7 @@ Use `parallel-work` when one deliverable splits into `N >= 2` independent, non-o
 | Conceptual Role | `vlv` Node State | Responsibility |
 | :--- | :--- | :--- |
 | **Coordinator / Container** | `active` parent (`root` on `depth=1`, container on `depth>=2`) | Partition disjoint plain-text `scope` contracts, reconcile `vlv next`, audit `show`, converge |
-| **Slice Worker** | Leaf `active` child | Execute one subtask strictly inside its `scope` and submit `vlv report` (or `vlv ask` and yield `active`) |
+| **Slice Worker** | Leaf `active` child | Work inside `scope`. Deliver the slice or refer blockers to its parent. |
 
 ```text
 container / root (active)
@@ -58,7 +58,7 @@ container / root (active)
    - `needs_action` (`failed`): inspect `show` + partial artifact; for transient errors, run `vlv retry` and dispatch `resume --attempt <new_attempt>`. For **oversized slices** that reported `failed` incomplete with a persisted remaining-items list, do **not** blindly `retry` the same oversized contract — `vlv cancel` the overloaded leaf and `spawn` smaller replacement leaves covering only the remaining slice.
    - `needs_action` (`broken_dep`): run `amend --drop-after <cancelled_id>` or `cancel`.
    - Hung/crashed live slice: stop host unit first, `vlv fail "$CHILD" --target-attempt "$CHILD_ATTEMPT"`, then `retry` or `cancel`.
-   - **Worker exit discipline**: Claim once per dispatch (never call `resume` a second time inside an already-claimed attempt). Before ending the turn, either call `vlv report` (`done` when complete; `failed` with partial findings + explicit remaining-items list persisted on disk when incomplete — never exit silently after writing only a `vlv note`), or call `vlv ask` and yield while staying `active` (never `report failed` when awaiting human input).
+   - **Worker exit**: Claim once. Report completed work or genuine failure (persist partial findings and remaining items). For blocking decisions use the [parent handoff](../villv/references/execution.md#mandate-and-decisions). Stay `active` and ensure the parent is notified.
 2. **Single-owner convergence**:
    - Inspect every `done` slice via `vlv show "$CHILD"` (`last_report.summary`, `last_report.outputs`, and required primary artifacts) against `scope` and `acceptance` (**never** treat `status: "done"` alone as acceptance), following the read stop rule in [execution.md §3](../villv/references/execution.md#3-parent--root-scheduling-loop).
    - Run shared schema/index/snapshot generators and integrated build/test checks once in the parent (never in parallel workers).
@@ -66,10 +66,10 @@ container / root (active)
 
 ## 5. Human Asks, Verification & Circuit Breakers
 
-- **Human asks**: No mandatory gate. A blocked slice calls `vlv ask` (stays `active`) and ends its turn while unblocked siblings continue; `root` answers via `vlv tree` + `vlv answer`, triggering `just_unblocked` -> `resume`.
+- **Decisions**: No mandatory gate. Resolve blockers within the parent's mandate or relay them upward. Keep unaffected slices moving.
 - **Pre-dispatch audit & shared-artifact prohibition**: Audit plain-text `scope` before dispatch; forbid slice edits to shared lockfiles, generated registries, or shared snapshots.
 - **Post-convergence verifier (optional)**: Attach a heterogeneous verifier `--after "$CONTAINER"` on a dedicated container (or spawn directly under `root` after convergence when inline — never `--after "$ROOT"`), or compose [review-loop](../review-loop/SKILL.md).
-- **Circuit breakers**: `vlv` enforces `max_children`, `max_depth` (bounded by `runs.max_depth`), and `max_retries` ([cli-reference.md §4](../villv/references/cli-reference.md#4-budgets--scheduling-predicates)). Stop retrying deterministic failures; `cancel` obsolete slices or `ask` while `active`.
+- **Circuit breakers**: Respect [inherited budgets](../villv/references/cli-reference.md#4-budgets--scheduling-predicates). Stop retrying deterministic failures. Cancel obsolete slices.
 
 ## 6. Composability
 

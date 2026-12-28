@@ -67,9 +67,9 @@ stage_b ──┘
 
 ## 5. Human Asks, Verification & Circuit Breakers
 
-- **Human asks**: Use the gate owner required by the domain. A dedicated gate stage can ask while independent siblings proceed. If the coordinator asks directly, account for the [parent dispatch restriction](../villv/references/execution.md#goal-continuity) first.
-- **Verification & negative-result locks**: Attach an independent verifier (`--after` upstream stages, heterogeneous model) prior to irreversible actions or final synthesis. When an upstream stage or container finishes `failed`, downstream `--after` stages remain locked; the coordinator inspects `show` to `retry`, `amend`, spawn recovery, or `ask`.
-- **Circuit breakers**: `vlv` enforces `max_depth`, `max_children`, `max_retries`, and `DEPENDENCY_CYCLE` across `spawn`, `amend`, and `retry` ([cli-reference.md §4](../villv/references/cli-reference.md#4-budgets--scheduling-predicates)). Cap retries by failure class; workers request topology changes via `escalations` or `ask` rather than mutating the DAG directly.
+- **Decisions**: Use the [parent handoff](../villv/references/execution.md#mandate-and-decisions) for blockers. Honor the domain's human gate owner and [parent dispatch restrictions](../villv/references/execution.md#goal-continuity). Keep independent siblings moving.
+- **Verification & negative-result locks**: Use an independent verifier (heterogeneous model) before irreversible actions or final synthesis. A `failed` upstream stage locks its dependents. Inspect `show` before retry, dependency repair, recovery or escalation.
+- **Circuit breakers**: Respect [budgets](../villv/references/cli-reference.md#4-budgets--scheduling-predicates) and cycle checks. Cap retries by failure class. Refer topology changes to the direct parent. Use `report.escalations` only when the stage can finish independently.
 
 ## 6. Composability
 

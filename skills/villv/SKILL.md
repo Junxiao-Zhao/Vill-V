@@ -15,7 +15,7 @@ description: Entry point for the Vill-V multi-agent orchestration family and alr
   1. **Simple work stays in place**: If one agent can finish directly without durable tracking, parallel splits, or multi-round gates, work normally with **zero `vlv init`**.
   2. **Domain skills take priority**: Follow the matching domain skill's entry and precedence rules. For ongoing goals that span batches or workflows, use [stewardship](../stewardship/SKILL.md) to coordinate them while each domain retains its own gates.
   3. **Select or combine family skills**: Pick the matching sibling skill below (or combine multiple skills inside **one** shared `vlv` run/`--state` without bouncing back to `villv` to re-select).
-  4. **Direct-report appointment boundary**: When delegating hierarchically, specify goal, resources/inputs, scope boundaries, and acceptance criteria, and appoint only your own direct reports — never pre-assign lower-layer roles beneath a direct lead.
+  4. **Agree on the [mandate](references/execution.md#mandate-and-decisions)** before delegating. Assign only direct reports. Roles can coincide or nest as the task requires.
 
 ## 2. Skill Family Routing
 
@@ -34,7 +34,7 @@ Check first whether zero selections can satisfy delivery: use [`research-loop`](
 
 ## 3. Shared Protocol & Reference Routing (Load on Demand)
 
-Routine leaf ops (`resume`, `report`, `ask`, `note add`, `note list` for required topics or `omitted_notes > 0`, `amend` `CONFLICT` on `report done`) and own-ledger `--supersedes` in [`review-loop`](../review-loop/SKILL.md) do NOT need [`references/cli-reference.md`](references/cli-reference.md).
+Routine operations in execution §§1–2 and own-ledger updates in [review-loop](../review-loop/SKILL.md) need no CLI reference.
 
 | Role / Trigger | Load |
 | :--- | :--- |
