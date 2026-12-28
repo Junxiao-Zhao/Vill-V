@@ -23,7 +23,7 @@ Keeps [SKILL.md](SKILL.md), [references/execution.md](references/execution.md), 
   - **Direct**: worker claims via `resume` ([Dispatch Brief Forwarding](references/execution.md#dispatch-brief-forwarding)) and runs `report` under write fences and user authorization.
   - **Script-held**: script alone runs `resume`, verifies outputs, and runs `report`. Invoked workers/evaluators receive only permitted inputs and return artifacts—never pass `data.brief`, `--state`, claim commands, or unauthorized review history.
   - **Anonymization vs. isolation**: scripts enforce material scope/anonymization; host runtime enforces read/sandbox isolation (`vlv` note `scope` is query visibility only).
-- **Return path**: For subagents, threads and CLI sessions, use the host's callback or wait mechanism. Where neither exists, the parent arranges a supported check of host and `vlv` state before dispatch or keeps the work inline.
+- **Return path**: Use the host's callback or wait mechanism. If neither exists, the parent must arrange follow-up checks of host and `vlv` state before dispatch or keep the work inline.
 - **5 continuation & recovery cases** (never copy `attempt` from `show`/`next` for writes):
   1. **Normal child callback (intact context)**: Start with `vlv next <self>`; verify `parent_id`, `parent_status == "active"`, host unit, and `attempt == parent_attempt` (non-`root` stops on mismatch). Refresh `show <self>` if `parent_contract_version` changed, `note list` if `parent_latest_external_note_id` changed, and `show <child>` + required artifacts on completion ([read stop rule](references/execution.md#3-parent--root-scheduling-loop)).
   2. **Compaction / cold recovery**: Retain `[villv recovery] state_dir=<dir> node_id=<id> attempt=<n> contract_version=<v>`. Recover read-only via `vlv show <id>` (`tree` if ID lost; `--full` only for history/batch reports), reset `latest_external_note_id`, fetch required topics via `note list`, and keep original `attempt` only if credentials match `show` (and after Case 3 checks if resuming from adjudication); else stop writing.
@@ -87,7 +87,7 @@ When a child returns without a terminal report, verify the host unit and attempt
      - **Transient gate unmet**: Write no `ruling:<key>` yet; revisit next reconciliation.
    - **Mount rule for `ruling:<key>`**: `actor==root` mounts `--scope subtree` on `c` (`--topic "ruling:<key>"`, citing `"breaker_note_id"` and prior `"attempt"` on handoff). Non-`root` parent mounts `--scope subtree` on `parent` (`actor==target`; `c` inherits) with `"target_node_id":"<c>"`, `"breaker_note_id"`, and prior `"attempt"` on handoff.
    - **Deferred reuse (`NOT_READY`)**: If Branch 2b `resume` returns `NOT_READY`, keep `(target, attempt)` pending under step 2; once blockers clear, verify and reuse the existing `ruling:<key>` on re-dispatch. Once `c` continues/claims/is replaced, skip that `breaker_note_id` to steps 3–4.
-3. **Waiting container**: Await child callbacks; re-dispatch per [Parent Re-Dispatch Rule](references/execution.md#parent-re-dispatch-rule).
+3. **Waiting container**: Follow the [Parent Re-Dispatch Rule](references/execution.md#parent-re-dispatch-rule).
 4. **Active leaf** (`has_children==false`, 0 open asks, no unadjudicated `breaker:<key>` for `c.attempt`, no report): re-dispatch if `just_unblocked` in `next <parent>`; else escalate failure to `root`.
 
 **Host-confirmed abnormal exit / timeout (Crash Takeover)**:
