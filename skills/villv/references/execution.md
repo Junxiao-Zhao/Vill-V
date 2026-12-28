@@ -26,7 +26,7 @@ Pick one route (one owner per `--as <id>`, `--attempt`, `--contract-version`):
 ### Mandate and decisions
 
 - The user delegates to `root`. Reuse granted decisions in the contract, plan or note. State outcome, acceptance evidence, scope, resources and authority. Distinguish investigation, implementation, publication and merge. Clarify only material gaps.
-- **Mandate alignment on request** (e.g. `先立项对齐`, `先对齐需求和授权`, `先检查我有没有遗漏`, `先规划，等我确认` or `推进到原 Human Gate #1`). `root` checks project evidence read-only, briefs the user and waits for confirmation before `init`, dispatch or changes, even if no questions remain. Direct starts skip alignment and retain required gates.
+- **Mandate alignment on request.** Use this when the user asks to agree on goals or permissions, check the brief for omissions, or see a plan for confirmation before starting. This includes requests to stop at the former `Human Gate #1`. `root` checks project evidence read-only, briefs the user and waits for confirmation before `init`, dispatch or changes, even if no questions remain. Direct starts skip alignment and retain required gates.
   - Separate facts and requirements from assumptions. Restate the outcome, scope, exclusions and constraints. Challenge faulty premises, flag gaps, conflicts and feasibility risks, and offer simpler options.
   - Justify a tentative split, roles, model tiers and concurrency budget. Leave each lead's methods and staffing open.
   - Distinguish delivery from proof of acceptance. Clarify push and merge rights. Recommend an option with reasons for each material decision left to the user.
