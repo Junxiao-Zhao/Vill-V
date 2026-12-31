@@ -1270,7 +1270,7 @@ enum BundleStatus {
         probing_scopes_to_mark: BTreeSet<(String, String)>,
     },
     Waitable(BundleWaitable),
-    Fatal(BundleBlocker),
+    Fatal(Vec<BundleBlocker>),
 }
 
 enum SelectOutcome {
@@ -1319,7 +1319,6 @@ struct BundleBlocker {
     holders: Vec<String>,
     cooldown_until: Option<String>,
     remaining_ms: Option<i64>,
-    effective_capacity: Option<u32>,
     scope_type: Option<String>,
     scope_id: Option<String>,
 }
@@ -1334,6 +1333,10 @@ impl BundleWaitable {
         let error = self.blockers.remove(0).error;
         (error, self.earliest_cooldown_until_ms)
     }
+}
+
+fn first_fatal_error(mut blockers: Vec<BundleBlocker>) -> VlvError {
+    blockers.remove(0).error
 }
 
 fn enrich_error_details(
@@ -1529,7 +1532,6 @@ fn missing_blocker(run_id: &str, rid: &str) -> BundleBlocker {
         holders: Vec::new(),
         cooldown_until: None,
         remaining_ms: None,
-        effective_capacity: None,
         scope_type: None,
         scope_id: None,
     }
@@ -1548,7 +1550,6 @@ fn holder_conflict_blocker(
         holders: vec![holder_id.to_owned()],
         cooldown_until: None,
         remaining_ms: None,
-        effective_capacity: None,
         scope_type: None,
         scope_id: None,
     }
@@ -1574,7 +1575,6 @@ fn scope_conflict_blocker(
         holders: Vec::new(),
         cooldown_until: None,
         remaining_ms: None,
-        effective_capacity: Some(1),
         scope_type: Some(cd.scope_type.clone()),
         scope_id: Some(cd.scope_id.clone()),
     }
@@ -1588,7 +1588,6 @@ fn cooldown_blocker(res: &ResourceRow, eff: &EffectiveResource, is_select: bool)
         holders: Vec::new(),
         cooldown_until: eff.cooldown_until.clone(),
         remaining_ms: Some(eff.remaining_ms),
-        effective_capacity: Some(eff.effective_capacity),
         scope_type: None,
         scope_id: None,
     }
@@ -1622,7 +1621,6 @@ fn capacity_blocker(
         holders,
         cooldown_until: None,
         remaining_ms: None,
-        effective_capacity: Some(eff.effective_capacity),
         scope_type: None,
         scope_id: None,
     }
@@ -1652,7 +1650,7 @@ fn evaluate_bundle(
 
     for rid in &deduped_ids {
         if !pool.resources.contains_key(rid) {
-            return BundleStatus::Fatal(missing_blocker(run_id, rid));
+            return BundleStatus::Fatal(vec![missing_blocker(run_id, rid)]);
         }
     }
     for (idx, rid) in deduped_ids.iter().enumerate() {
@@ -1664,9 +1662,9 @@ fn evaluate_bundle(
             for other_rid in &deduped_ids[..idx] {
                 let other = &pool.resources[other_rid];
                 if resource_matches_scope(other, &cd.scope_type, &cd.scope_id) {
-                    return BundleStatus::Fatal(scope_conflict_blocker(
+                    return BundleStatus::Fatal(vec![scope_conflict_blocker(
                         actor_id, rid, cd, is_select,
-                    ));
+                    )]);
                 }
             }
         }
@@ -1680,6 +1678,7 @@ fn evaluate_bundle(
         })
         .collect();
 
+    let mut fatal_cooldowns = Vec::new();
     for (res, eff) in &effs {
         if eff.health != ResourceHealth::Cooldown {
             continue;
@@ -1687,8 +1686,11 @@ fn evaluate_bundle(
         let within_budget = (eff.remaining_ms as u128) <= rem_ceil_ms
             || (waited_any && remaining_wait.is_zero());
         if !within_budget {
-            return BundleStatus::Fatal(cooldown_blocker(res, eff, is_select));
+            fatal_cooldowns.push(cooldown_blocker(res, eff, is_select));
         }
+    }
+    if !fatal_cooldowns.is_empty() {
+        return BundleStatus::Fatal(fatal_cooldowns);
     }
 
     for rid in &deduped_ids {
@@ -1697,12 +1699,12 @@ fn evaluate_bundle(
             .iter()
             .find(|l| l.resource_id == *rid && l.holder_node_id == holder_id)
         {
-            return BundleStatus::Fatal(holder_conflict_blocker(
+            return BundleStatus::Fatal(vec![holder_conflict_blocker(
                 holder_id,
                 actor_id,
                 rid,
                 &existing.lease_id,
-            ));
+            )]);
         }
     }
 
@@ -2034,31 +2036,6 @@ fn evaluate_select<'a>(
     ))
 }
 
-fn blocker_detail_json(blocker: &BundleBlocker) -> Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("blocked_by".into(), json!(blocker.resource_id));
-    obj.insert("reason".into(), json!(blocker.cause.reason()));
-    if let Some(capacity) = blocker.effective_capacity {
-        obj.insert("effective_capacity".into(), json!(capacity));
-    }
-    if !blocker.holders.is_empty() {
-        obj.insert("holders".into(), json!(blocker.holders));
-    }
-    if let Some(until) = &blocker.cooldown_until {
-        obj.insert("cooldown_until".into(), json!(until));
-    }
-    if let Some(remaining) = blocker.remaining_ms {
-        obj.insert("remaining_ms".into(), json!(remaining));
-    }
-    if let Some(scope_type) = &blocker.scope_type {
-        obj.insert("scope_type".into(), json!(scope_type));
-    }
-    if let Some(scope_id) = &blocker.scope_id {
-        obj.insert("scope_id".into(), json!(scope_id));
-    }
-    Value::Object(obj)
-}
-
 fn union_blocker_holders(blockers: &[BundleBlocker]) -> Vec<String> {
     let mut holders = Vec::new();
     for blocker in blockers {
@@ -2099,28 +2076,25 @@ fn skipped_entry_for_bundle(candidate_id: &str, blockers: &[BundleBlocker]) -> V
 }
 
 fn select_error_from_blockers(
+    candidate_id: &str,
     mut blockers: Vec<BundleBlocker>,
     role_name: &str,
     on_exhausted: OnExhausted,
     next_cooldown_expiry: Option<String>,
     skipped: Vec<Value>,
 ) -> VlvError {
-    let first = blockers.remove(0);
-    let mut holders = union_blocker_holders(&blockers);
-    for holder in &first.holders {
-        if !holders.iter().any(|h| h == holder) {
-            holders.push(holder.clone());
-        }
-    }
-    let extra: Vec<Value> = blockers.iter().map(blocker_detail_json).collect();
-    enrich_error_details(first.error, |map| {
+    let top_index = if blockers.len() > 1 && blockers[0].resource_id == candidate_id {
+        1
+    } else {
+        0
+    };
+    let holders = union_blocker_holders(&blockers);
+    let top = blockers.swap_remove(top_index);
+    enrich_error_details(top.error, |map| {
         map.insert("role".into(), json!(role_name));
         map.insert("on_exhausted".into(), json!(on_exhausted));
         map.insert("next_cooldown_expiry".into(), json!(next_cooldown_expiry));
         map.insert("skipped".into(), json!(skipped));
-        if !extra.is_empty() {
-            map.insert("also_blockers".into(), json!(extra));
-        }
         if !holders.is_empty() {
             map.insert("holders".into(), json!(holders));
         }
@@ -2153,8 +2127,8 @@ fn evaluate_select_wait(
     let mut eligible_count = 0usize;
     let mut holder_conflict_count = 0usize;
     let mut first_holder_conflict: Option<VlvError> = None;
-    let mut first_waitable: Option<BundleWaitable> = None;
-    let mut first_other_fatal: Option<BundleBlocker> = None;
+    let mut first_waitable: Option<(String, BundleWaitable)> = None;
+    let mut first_other_fatal: Option<(String, Vec<BundleBlocker>)> = None;
 
     let resolved_prefer = expand_role_prefer(pool, role, now_ms);
     for pref_id in &resolved_prefer {
@@ -2213,44 +2187,41 @@ fn evaluate_select_wait(
                     &waitable.blockers,
                 ));
                 if first_waitable.is_none() {
-                    first_waitable = Some(waitable);
+                    first_waitable = Some((res.resource_id.clone(), waitable));
                 }
             }
-            BundleStatus::Fatal(blocker) => {
-                if let Some(until_str) = &blocker.cooldown_until {
-                    record_cooldown_expiry(&mut next_expiry, until_str);
+            BundleStatus::Fatal(blockers) => {
+                for blocker in &blockers {
+                    if let Some(until_str) = &blocker.cooldown_until {
+                        record_cooldown_expiry(&mut next_expiry, until_str);
+                    }
                 }
-                skipped.push(skipped_entry_for_bundle(
-                    &res.resource_id,
-                    std::slice::from_ref(&blocker),
-                ));
-                match blocker.cause {
-                    BlockerCause::HolderLease => {
-                        holder_conflict_count += 1;
-                        if first_holder_conflict.is_none() {
-                            first_holder_conflict = Some(blocker.error);
-                        }
+                skipped.push(skipped_entry_for_bundle(&res.resource_id, &blockers));
+                let primary_only_cooldown_fatal = blockers.len() == 1
+                    && blockers[0].cause == BlockerCause::Cooldown
+                    && blockers[0].resource_id == res.resource_id;
+                if primary_only_cooldown_fatal {
+                    // Primary candidate cooldown is skipped in favor of later candidates.
+                } else if blockers.len() == 1 && blockers[0].cause == BlockerCause::HolderLease {
+                    holder_conflict_count += 1;
+                    if first_holder_conflict.is_none() {
+                        first_holder_conflict = Some(first_fatal_error(blockers));
                     }
-                    BlockerCause::Cooldown if blocker.resource_id == res.resource_id => {
-                        // Primary candidate cooldown is skipped in favor of later candidates.
-                    }
-                    _ => {
-                        if first_other_fatal.is_none() {
-                            first_other_fatal = Some(blocker);
-                        }
-                    }
+                } else if first_other_fatal.is_none() {
+                    first_other_fatal = Some((res.resource_id.clone(), blockers));
                 }
             }
         }
     }
 
     let next_expiry_str = next_expiry.map(|(_, s)| s);
-    if let Some(waitable) = first_waitable {
+    if let Some((candidate_id, waitable)) = first_waitable {
         let BundleWaitable {
             blockers,
             earliest_cooldown_until_ms,
         } = waitable;
         let error = select_error_from_blockers(
+            &candidate_id,
             blockers,
             &args.role,
             role.on_exhausted,
@@ -2267,9 +2238,10 @@ fn evaluate_select_wait(
             first_holder_conflict.expect("holder conflict error recorded"),
         ));
     }
-    if let Some(blocker) = first_other_fatal {
+    if let Some((candidate_id, blockers)) = first_other_fatal {
         return Ok(SelectOutcome::Fatal(select_error_from_blockers(
-            vec![blocker],
+            &candidate_id,
+            blockers,
             &args.role,
             role.on_exhausted,
             next_expiry_str,
@@ -2626,7 +2598,7 @@ fn acquire_wait(
                 eval_acquire_wait_tx(&tx, state_dir, actor_id, &args, deadline, waited_any)?;
             tx.commit()?;
             match preflight.decision {
-                BundleStatus::Fatal(blocker) => return Err(blocker.error),
+                BundleStatus::Fatal(blockers) => return Err(first_fatal_error(blockers)),
                 BundleStatus::Waitable(waitable) => Some(waitable),
                 BundleStatus::Ready { .. } => {
                     runner.before_write();
@@ -2666,9 +2638,9 @@ fn acquire_wait(
                                 }),
                             ));
                         }
-                        BundleStatus::Fatal(blocker) => {
+                        BundleStatus::Fatal(blockers) => {
                             drop(tx);
-                            return Err(blocker.error);
+                            return Err(first_fatal_error(blockers));
                         }
                         BundleStatus::Waitable(waitable) => {
                             drop(tx);
@@ -4005,20 +3977,16 @@ mod tests {
         }
         assert!(matches!(
             rerun(now_ms + 1, Duration::ZERO, false, false),
-            BundleStatus::Fatal(blocker) if blocker.error.code() == "RESOURCE_COOLDOWN"
+            BundleStatus::Fatal(blockers) if blockers[0].error.code() == "RESOURCE_COOLDOWN"
         ));
 
         // While remaining wait budget is positive, a long cooldown fails fast without wait_timed_out.
         let until_long = now_ms + 3_600_000;
         match rerun(until_long, Duration::from_millis(150), false, false) {
-            BundleStatus::Fatal(blocker) => {
-                assert_eq!(blocker.error.code(), "RESOURCE_COOLDOWN");
-                assert!(blocker
-                    .error
-                    .details()
-                    .unwrap()
-                    .get("wait_timed_out")
-                    .is_none());
+            BundleStatus::Fatal(blockers) => {
+                let error = first_fatal_error(blockers);
+                assert_eq!(error.code(), "RESOURCE_COOLDOWN");
+                assert!(error.details().unwrap().get("wait_timed_out").is_none());
             }
             _ => panic!("long cooldown with positive budget must be fatal"),
         }
@@ -4132,6 +4100,29 @@ mod tests {
         assert_eq!(details["resource_id"], "model-a");
         assert_eq!(details["holder_node_id"], waiter);
         assert_eq!(env.lease_rows(&waiter), vec!["model-a".to_owned()]);
+
+        // Simultaneous fatal cooldowns preserve primary in skipped[] and --also at top level.
+        env.release(&waiter, &["model-a"]);
+        env.cooldown("model-a", "2h");
+        let err = select_wait(
+            env.state_dir(),
+            &env.root,
+            select_args("worker", &waiter, &["heavy-build"]),
+            &test_runner(2000, 10),
+        )
+        .expect_err("simultaneous cooldowns fail fast");
+        assert_eq!(err.code(), "RESOURCE_EXHAUSTED");
+        let details = err.details().unwrap();
+        assert_eq!(details["blocked_by"], "heavy-build");
+        assert_eq!(details["reason"], "cooldown");
+        assert!(details["next_cooldown_expiry"].is_string());
+        assert!(details.get("also_blockers").is_none());
+        let skipped = details["skipped"].as_array().unwrap();
+        assert_eq!(skipped[0]["resource_id"], "model-a");
+        assert_eq!(skipped[0]["reason"], "cooldown");
+        assert!(skipped[0]["cooldown_until"].is_string());
+        assert_ne!(skipped[0]["cooldown_until"], details["cooldown_until"]);
+        assert_eq!(env.lease_count(), 0);
     }
 
     #[test]
@@ -4154,8 +4145,9 @@ mod tests {
         let details = err.details().unwrap();
         assert_eq!(details["wait_timed_out"], true);
         assert!(details["waited_ms"].as_u64().unwrap() >= 150);
-        assert_eq!(details["blocked_by"], "model-a");
+        assert_eq!(details["blocked_by"], "heavy-build");
         assert_eq!(details["reason"], "capacity_exhausted");
+        assert!(details.get("also_blockers").is_none());
         let holders: Vec<&str> = details["holders"]
             .as_array()
             .unwrap()
@@ -4166,11 +4158,6 @@ mod tests {
             holders.contains(&primary_holder.as_str()) && holders.contains(&also_holder.as_str()),
             "holders must include both blockers: {holders:?}"
         );
-        let also_blockers = details["also_blockers"].as_array().unwrap();
-        assert_eq!(also_blockers.len(), 1);
-        assert_eq!(also_blockers[0]["blocked_by"], "heavy-build");
-        assert_eq!(also_blockers[0]["reason"], "capacity_exhausted");
-        assert_eq!(also_blockers[0]["holders"], json!([also_holder]));
         let skipped = details["skipped"].as_array().unwrap();
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0]["resource_id"], "model-a");

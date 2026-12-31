@@ -1419,6 +1419,44 @@ fn resource_wait_fail_fast_subprocess_controls() {
     );
     assert_eq!(err["details"]["resource_id"], "primary");
 
+    // R2-M1: simultaneous fatal cooldowns on primary and --also fail fast while
+    // preserving the primary in skipped[] and the --also identity/expiry at top level.
+    c.ok(&["resource", "release", "primary", "--for", &waiter, "--as", &root]);
+    let primary_cd = c.ok(&[
+        "resource", "cooldown", "primary", "--for", "2h", "--reason", "primary long", "--as",
+        &root,
+    ]);
+    let slot_cd = c.ok(&[
+        "resource", "cooldown", "slot", "--for", "1h", "--reason", "slot long", "--as", &root,
+    ]);
+    let waiter_two = c.ok(&["spawn", &root, "--goal", "waiter two", "--as", &root])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let err = c.err(
+        &[
+            "resource", "select", "--role", "worker", "--acquire", "--for", &waiter_two, "--also",
+            "slot", "--wait", "--as", &root,
+        ],
+        3,
+        "RESOURCE_EXHAUSTED",
+    );
+    assert!(err["details"].get("wait_timed_out").is_none());
+    assert_eq!(err["details"]["blocked_by"], "slot");
+    assert_eq!(err["details"]["cooldown_until"], slot_cd["cooldown_until"]);
+    assert_eq!(err["details"]["next_cooldown_expiry"], slot_cd["cooldown_until"]);
+    assert!(err["details"].get("also_blockers").is_none());
+    let skipped = err["details"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["resource_id"], "primary");
+    assert_eq!(skipped[0]["reason"], "cooldown");
+    assert_eq!(skipped[0]["cooldown_until"], primary_cd["cooldown_until"]);
+    assert_ne!(skipped[0]["cooldown_until"], slot_cd["cooldown_until"]);
+    assert!(c.ok(&["resource", "status", "--node", &waiter_two])["resources"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
     // select --wait without --acquire is a clap usage error (exit 2).
     c.err(
         &["resource", "select", "--role", "worker", "--wait", "--as", &root],
