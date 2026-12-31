@@ -1254,7 +1254,7 @@ fn resource_wait_subprocess_smoke_acquire_and_select_also() {
     let waiter = c.spawn_async(&[
         "resource", "acquire", "heavy-build", "--for", &holder_b, "--wait", "--as", &root,
     ]);
-    thread::sleep(Duration::from_millis(350));
+    thread::sleep(Duration::from_millis(150));
     c.ok(&[
         "resource", "release", "heavy-build", "--for", &holder_a, "--as", &root,
     ]);
@@ -1267,25 +1267,19 @@ fn resource_wait_subprocess_smoke_acquire_and_select_also() {
     assert_eq!(leases.len(), 1);
     assert_eq!(leases[0]["resource_id"], "heavy-build");
 
-    // select --acquire --also --wait stays blocked while --also is busy and then
-    // acquires both atomically with waited_ms.
+    // select --acquire --also --wait succeeds atomically with waited_ms after the
+    // holder releases both resources (synchronized unit tests cover partial-release blocking).
     c.ok(&[
         "resource", "acquire", "primary", "slot", "--for", &holder_a, "--as", &root,
     ]);
-    let mut waiter = c.spawn_async(&[
+    let waiter = c.spawn_async(&[
         "resource", "select", "--role", "worker", "--acquire", "--for", &holder_b, "--also", "slot",
         "--wait", "--as", &root,
     ]);
-    thread::sleep(Duration::from_millis(350));
+    thread::sleep(Duration::from_millis(150));
     c.ok(&[
-        "resource", "release", "primary", "--for", &holder_a, "--as", &root,
+        "resource", "release", "primary", "slot", "--for", &holder_a, "--as", &root,
     ]);
-    thread::sleep(Duration::from_millis(350));
-    assert!(
-        waiter.try_wait().unwrap().is_none(),
-        "select waiter must remain blocked while --also slot is held"
-    );
-    c.ok(&["resource", "release", "slot", "--for", &holder_a, "--as", &root]);
     let (code, env) = c.finish_async(waiter);
     assert_eq!(code, 0, "select --wait failed: {env}");
     assert_eq!(env["ok"], true);
@@ -1396,6 +1390,34 @@ fn resource_wait_fail_fast_subprocess_controls() {
         "GUARDRAIL_VIOLATION",
     );
     assert!(err["details"].get("wait_timed_out").is_none());
+
+    // R1-M1 control (a): held primary + --also in 1h cooldown reports the cooldown
+    // blocker as RESOURCE_EXHAUSTED (exit 3), not CONFLICT.
+    c.ok(&["resource", "recover", "primary", "--as", &root]);
+    c.ok(&[
+        "resource", "acquire", "primary", "--for", &waiter, "--as", &root,
+    ]);
+    let err = c.err(
+        &[
+            "resource", "select", "--role", "worker", "--acquire", "--for", &waiter, "--also",
+            "cooled", "--wait", "--as", &root,
+        ],
+        3,
+        "RESOURCE_EXHAUSTED",
+    );
+    assert!(err["details"].get("wait_timed_out").is_none());
+    assert_eq!(err["details"]["blocked_by"], "cooled");
+    assert_eq!(err["details"]["reason"], "cooldown");
+    // R1-M1 control (b): held primary + available --also stays CONFLICT (exit 5).
+    let err = c.err(
+        &[
+            "resource", "select", "--role", "worker", "--acquire", "--for", &waiter, "--also",
+            "slot", "--wait", "--as", &root,
+        ],
+        5,
+        "CONFLICT",
+    );
+    assert_eq!(err["details"]["resource_id"], "primary");
 
     // select --wait without --acquire is a clap usage error (exit 2).
     c.err(
