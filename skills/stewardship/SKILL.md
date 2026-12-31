@@ -33,7 +33,7 @@ Use the [shared scheduling loop](../villv/references/execution.md#3-parent--root
 
 When an eligible execution path is unproven, start with a real assignment. Confirm it started before expanding the batch. A direct worker's claim is evidence it reached the protocol. A script-held claim needs separate evidence from the host.
 
-When launches queue up, downstream reviews or merges back up, or quota burns rapidly, pause new fan-out and drain in-flight work to delivery checkpoints. Retain verified work, reduce parallelism or reorder independent tasks. Fallbacks must respect the agreed triggers, capability floors and domain review rules. If no qualified resource remains, pause affected work and name the next reassessment trigger.
+When launches queue up, downstream reviews or merges back up, or quota burns rapidly, pause new fan-out and drain in-flight work to delivery checkpoints. Retain verified work, reduce parallelism or reorder independent tasks. Under low quota, cap WIP explicitly, prefer a small checkpoint and a temporary run-only policy; per-resource capacity is not an aggregate throttle. Restore allowed speed only after confirming quota, retaining later restrictions. Fallbacks must respect the agreed triggers, capability floors and domain review rules. If no qualified resource remains, pause affected work and name the next reassessment trigger.
 
 When pausing a workstream, stop active leaves before their enclosing containers and record an explicit pause barrier in the plan or a `vlv note` so late callbacks or resource resets do not automatically resume dispatch.
 

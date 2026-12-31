@@ -48,7 +48,7 @@ Run `vlv --help` or `vlv <command> --help` (including `vlv note <subcmd> --help`
 
 ### Resource Pool Commands (`vlv resource`)
 
-Execution resources (`provider`, `model`, `quota_group`, `tier`, `quota_class`, `options`) and generic concurrency slots (`workstream-slot`, `heavy-build`, `review-slot`) share one flat `resources` pool and node-lifecycle-bound `resource_leases` table. Cooldown expiry is evaluated purely from UTC timestamps inside SQLite transactions (no daemon/timers). Run `vlv resource <subcmd> --help` for flags.
+Execution resources (`provider`, `model`, `quota_group`, `tier`, `quota_class`, `options`) and generic concurrency slots (e.g. `heavy-build`) share one flat `resources` pool and node-lifecycle-bound `resource_leases` table. Cooldown expiry is evaluated purely from UTC timestamps inside SQLite transactions (no daemon/timers). Run `vlv resource <subcmd> --help` for flags.
 
 ```json
 {
@@ -56,7 +56,7 @@ Execution resources (`provider`, `model`, `quota_group`, `tier`, `quota_class`, 
   "providers": { "prov_a": { "disabled": false, "priority": 10, "denylist": ["*legacy*"] } },
   "resources": {
     "prov-a-model": { "provider": "prov_a", "model": "model-x", "quota_group": "prov-a-q", "tier": "strong", "quota_class": "normal", "capacity": 2, "options": {} },
-    "workstream-slot": { "capacity": 4 }
+    "heavy-build": { "capacity": 4 }
   },
   "roles": {
     "reviewer": { "min_tier": "strong", "prefer": ["model-x"], "recommended_effort": "high", "allow_scarce": false, "heterogeneous": true, "on_exhausted": "pause_wait" }
