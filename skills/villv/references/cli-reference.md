@@ -56,7 +56,7 @@ Execution resources (`provider`, `model`, `quota_group`, `tier`, `quota_class`, 
   "providers": { "prov_a": { "disabled": false, "priority": 10, "denylist": ["*legacy*"] } },
   "resources": {
     "prov-a-model": { "provider": "prov_a", "model": "model-x", "quota_group": "prov-a-q", "tier": "strong", "quota_class": "normal", "capacity": 2, "options": {} },
-    "heavy-build": { "capacity": 4 }
+    "heavy-build": { "capacity": 2 }
   },
   "roles": {
     "reviewer": { "min_tier": "strong", "prefer": ["model-x"], "recommended_effort": "high", "allow_scarce": false, "heterogeneous": true, "on_exhausted": "pause_wait" }
