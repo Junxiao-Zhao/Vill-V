@@ -603,6 +603,9 @@ pub struct ResourceSelectArgs {
     /// Additional slot/resource IDs to acquire atomically with the selected resource (repeatable)
     #[arg(long, requires = "acquire", value_name = "RESOURCE_ID")]
     pub also: Vec<String>,
+    /// Wait up to 15 minutes for transient capacity/probing/cooldown to clear before failing (requires --acquire)
+    #[arg(long, requires = "acquire")]
+    pub wait: bool,
     /// Run to inspect (defaults to the sole non-terminal run or actor's run)
     #[arg(long)]
     pub run: Option<String>,
@@ -619,6 +622,9 @@ pub struct ResourceAcquireArgs {
     /// Lease holder node ID (defaults to --as actor)
     #[arg(long = "for", value_name = "NODE_ID")]
     pub for_node: Option<String>,
+    /// Wait up to 15 minutes for transient capacity/probing/cooldown to clear before failing
+    #[arg(long)]
+    pub wait: bool,
     /// Attempt returned by the acting node's own resume (required for non-root actors)
     #[arg(long)]
     pub attempt: Option<u64>,

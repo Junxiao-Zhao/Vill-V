@@ -1,9 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
+    time::{Duration, Instant},
 };
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 
 use super::{check_run_scope, output, read_json, required_text};
@@ -21,6 +22,8 @@ use crate::{
 };
 
 pub const DEFAULT_TIER_ORDER: &[&str] = &["light", "standard", "strong"];
+const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderRow {
@@ -1222,6 +1225,433 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
     ))
 }
 
+struct WaitRunner {
+    timeout: Duration,
+    poll_interval: Duration,
+    #[cfg(test)]
+    seams: WaitSeams,
+}
+
+impl WaitRunner {
+    fn production() -> Self {
+        Self {
+            timeout: DEFAULT_WAIT_TIMEOUT,
+            poll_interval: WAIT_POLL_INTERVAL,
+            #[cfg(test)]
+            seams: WaitSeams::default(),
+        }
+    }
+
+    fn before_sleep(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.seams.before_sleep {
+            hook();
+        }
+    }
+
+    fn before_write(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.seams.before_write {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct WaitSeams {
+    before_sleep: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    before_write: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+enum BundleStatus {
+    Ready {
+        deduped_ids: Vec<String>,
+        probing_scopes_to_mark: BTreeSet<(String, String)>,
+    },
+    Waitable {
+        error: VlvError,
+        earliest_cooldown_until_ms: Option<i64>,
+    },
+    Fatal(VlvError),
+}
+
+enum SelectOutcome {
+    Ready(SelectReady),
+    Waitable {
+        error: VlvError,
+        earliest_cooldown_until_ms: Option<i64>,
+    },
+    Fatal(VlvError),
+}
+
+struct SelectReady {
+    selected_resource_id: String,
+    deduped_ids: Vec<String>,
+    probing_scopes_to_mark: BTreeSet<(String, String)>,
+    skipped: Vec<Value>,
+}
+
+fn enrich_error_details(
+    mut error: VlvError,
+    update: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> VlvError {
+    let details = match &mut error {
+        VlvError::UsageError { details, .. }
+        | VlvError::RuleRejected { details, .. }
+        | VlvError::NotFound { details, .. }
+        | VlvError::Conflict { details, .. } => details,
+    };
+    if let Some(Value::Object(map)) = details {
+        update(map);
+    } else {
+        let mut map = serde_json::Map::new();
+        update(&mut map);
+        *details = Some(Value::Object(map));
+    }
+    error
+}
+
+fn attach_wait_timeout(error: VlvError, waited_ms: u64) -> VlvError {
+    enrich_error_details(error, |map| {
+        map.insert("wait_timed_out".into(), json!(true));
+        map.insert("waited_ms".into(), json!(waited_ms));
+    })
+}
+
+fn blocking_holders(pool: &PoolState, res: &ResourceRow, eff: &EffectiveResource) -> Vec<String> {
+    let mut holders = Vec::new();
+    for lease in &pool.leases {
+        let direct = lease.resource_id == res.resource_id;
+        let in_probing_scope = eff.probing_scopes.iter().any(|(scope_type, scope_id)| {
+            pool.resources
+                .get(&lease.resource_id)
+                .is_some_and(|r| resource_matches_scope(r, scope_type, scope_id))
+        });
+        if (direct || in_probing_scope) && !holders.iter().any(|h| h == &lease.holder_node_id) {
+            holders.push(lease.holder_node_id.clone());
+        }
+    }
+    holders
+}
+
+fn cooldown_blocked_error(
+    res: &ResourceRow,
+    eff: &EffectiveResource,
+    is_select: bool,
+) -> VlvError {
+    if is_select {
+        VlvError::rule_rejected(
+            RuleCode::ResourceExhausted,
+            format!(
+                "cannot acquire additional resource {}: currently in cooldown until {}",
+                res.resource_id,
+                eff.cooldown_until.as_deref().unwrap_or("unknown")
+            ),
+            json!({
+                "blocked_by": res.resource_id,
+                "reason": "cooldown",
+                "cooldown_until": eff.cooldown_until,
+                "remaining_ms": eff.remaining_ms,
+            }),
+        )
+    } else {
+        VlvError::rule_rejected(
+            RuleCode::ResourceCooldown,
+            format!(
+                "resource {} is in cooldown until {} ({} ms remaining)",
+                res.resource_id,
+                eff.cooldown_until.as_deref().unwrap_or("unknown"),
+                eff.remaining_ms
+            ),
+            json!({
+                "resource_id": res.resource_id,
+                "cooldown_until": eff.cooldown_until,
+                "remaining_ms": eff.remaining_ms,
+            }),
+        )
+    }
+}
+
+fn capacity_blocked_error(
+    state_dir: &Path,
+    pool: &PoolState,
+    run_id: &str,
+    res: &ResourceRow,
+    eff: &EffectiveResource,
+    is_select: bool,
+) -> VlvError {
+    let rid = &res.resource_id;
+    let holders = blocking_holders(pool, res, eff);
+    let status_hint = format_command(state_dir, &format!("resource status --run {run_id}"));
+    if is_select {
+        VlvError::rule_rejected(
+            RuleCode::ResourceExhausted,
+            format!(
+                "cannot acquire additional resource {rid:?}: effective capacity {} is exhausted; inspect active leases via {status_hint} and wait for active leases to finish",
+                eff.effective_capacity
+            ),
+            json!({
+                "blocked_by": rid,
+                "reason": if eff.health == ResourceHealth::Probing { "probing_busy" } else { "capacity_exhausted" },
+                "effective_capacity": eff.effective_capacity,
+                "holders": holders,
+            }),
+        )
+    } else {
+        VlvError::rule_rejected(
+            RuleCode::CapacityExhausted,
+            format!(
+                "resource {rid:?} has no available slots (effective_capacity={}, active_leases={}); inspect active leases via {status_hint} and wait for active leases to finish",
+                eff.effective_capacity, eff.active_leases
+            ),
+            json!({
+                "resource_id": rid,
+                "effective_capacity": eff.effective_capacity,
+                "active_leases": eff.active_leases,
+                "holders": holders,
+            }),
+        )
+    }
+}
+
+fn evaluate_bundle(
+    state_dir: &Path,
+    pool: &PoolState,
+    run_id: &str,
+    holder_id: &str,
+    actor_id: &str,
+    raw_ids: &[String],
+    now_ms: i64,
+    remaining_wait: Duration,
+    waited_any: bool,
+    is_select: bool,
+) -> BundleStatus {
+    let mut seen = HashSet::new();
+    let mut deduped_ids = Vec::new();
+    for id in raw_ids {
+        if seen.insert(id.as_str()) {
+            deduped_ids.push(id.clone());
+        }
+    }
+    let rem_ceil_ms = remaining_wait.as_millis()
+        + u128::from(remaining_wait.subsec_nanos() % 1_000_000 > 0);
+
+    for rid in &deduped_ids {
+        if !pool.resources.contains_key(rid) {
+            return BundleStatus::Fatal(VlvError::not_found(
+                format!("resource {rid} does not exist in run {run_id}"),
+                json!({"run_id": run_id, "resource_id": rid}),
+            ));
+        }
+    }
+    for rid in &deduped_ids {
+        if let Some(existing) = pool
+            .leases
+            .iter()
+            .find(|l| l.resource_id == *rid && l.holder_node_id == holder_id)
+        {
+            return BundleStatus::Fatal(VlvError::conflict(
+                format!(
+                    "node {holder_id} already holds lease {} on resource {rid:?} (no new leases were acquired); retry without that resource for any remaining resources, or release the existing lease via resource release (--for {holder_id} --as {actor_id}, plus --attempt <n> for non-root) first",
+                    existing.lease_id
+                ),
+                json!({"resource_id": rid, "holder_node_id": holder_id, "lease_id": existing.lease_id}),
+            ));
+        }
+    }
+    for (idx, rid) in deduped_ids.iter().enumerate() {
+        let res = &pool.resources[rid];
+        for cd in &pool.cooldowns {
+            if !resource_matches_scope(res, &cd.scope_type, &cd.scope_id) {
+                continue;
+            }
+            for other_rid in &deduped_ids[..idx] {
+                let other = &pool.resources[other_rid];
+                if resource_matches_scope(other, &cd.scope_type, &cd.scope_id) {
+                    let code = if is_select {
+                        RuleCode::ResourceExhausted
+                    } else {
+                        RuleCode::CapacityExhausted
+                    };
+                    let cli_scope = if cd.scope_type == "quota_group" {
+                        "quota-group"
+                    } else {
+                        cd.scope_type.as_str()
+                    };
+                    return BundleStatus::Fatal(VlvError::rule_rejected(
+                        code,
+                        format!(
+                            "probing scope {}:{} allows at most 1 active lease across the scope (no leases were acquired); retry with at most 1 resource in this scope, and only after that probe succeeds clear it via resource recover (--scope {cli_scope} --as {actor_id}, plus --attempt <n> for non-root)",
+                            cd.scope_type, cd.scope_id
+                        ),
+                        json!({
+                            "resource_id": rid,
+                            "scope_type": cd.scope_type,
+                            "scope_id": cd.scope_id,
+                            "effective_capacity": 1,
+                        }),
+                    ));
+                }
+            }
+        }
+    }
+
+    let effs: Vec<(&ResourceRow, EffectiveResource)> = deduped_ids
+        .iter()
+        .map(|rid| {
+            let res = &pool.resources[rid];
+            (res, evaluate_resource(pool, res, now_ms))
+        })
+        .collect();
+
+    let mut earliest_cooldown_until_ms: Option<i64> = None;
+    for (res, eff) in &effs {
+        if eff.health != ResourceHealth::Cooldown {
+            continue;
+        }
+        let within_budget = (eff.remaining_ms as u128) <= rem_ceil_ms
+            || (waited_any && remaining_wait.is_zero());
+        if !within_budget {
+            return BundleStatus::Fatal(cooldown_blocked_error(res, eff, is_select));
+        }
+        let until_ms = now_ms.saturating_add(eff.remaining_ms);
+        earliest_cooldown_until_ms = Some(match earliest_cooldown_until_ms {
+            Some(existing) => existing.min(until_ms),
+            None => until_ms,
+        });
+    }
+
+    let mut first_waitable = None;
+    let mut probing_scopes_to_mark = BTreeSet::new();
+    for (res, eff) in &effs {
+        if eff.health == ResourceHealth::Cooldown {
+            if first_waitable.is_none() {
+                first_waitable = Some(cooldown_blocked_error(res, eff, is_select));
+            }
+            continue;
+        }
+        if eff.available_slots == 0 {
+            if first_waitable.is_none() {
+                first_waitable = Some(capacity_blocked_error(
+                    state_dir, pool, run_id, res, eff, is_select,
+                ));
+            }
+            continue;
+        }
+        for scope in &eff.probing_scopes {
+            probing_scopes_to_mark.insert(scope.clone());
+        }
+    }
+    if let Some(error) = first_waitable {
+        return BundleStatus::Waitable {
+            error,
+            earliest_cooldown_until_ms,
+        };
+    }
+    BundleStatus::Ready {
+        deduped_ids,
+        probing_scopes_to_mark,
+    }
+}
+
+fn sleep_or_timeout(
+    runner: &WaitRunner,
+    start: Instant,
+    deadline: Instant,
+    error: VlvError,
+    earliest_cooldown_until_ms: Option<i64>,
+    waited_any: &mut bool,
+) -> Result<(), VlvError> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(attach_wait_timeout(
+            error,
+            start.elapsed().as_millis() as u64,
+        ));
+    }
+    *waited_any = true;
+    let mut sleep_duration = runner.poll_interval.min(rem);
+    if let Some(until_ms) = earliest_cooldown_until_ms {
+        let now_ms = db::now_epoch_ms();
+        let cooldown_delta = Duration::from_millis((until_ms - now_ms).max(0) as u64);
+        sleep_duration = sleep_duration.min(cooldown_delta);
+    }
+    runner.before_sleep();
+    std::thread::sleep(sleep_duration);
+    if Instant::now() >= deadline {
+        return Err(attach_wait_timeout(
+            error,
+            start.elapsed().as_millis() as u64,
+        ));
+    }
+    Ok(())
+}
+
+fn write_leases_tx(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    holder_id: &str,
+    holder_attempt: u64,
+    actor_id: &str,
+    deduped_ids: &[String],
+    probing_scopes_to_mark: &BTreeSet<(String, String)>,
+    now_str: &str,
+) -> Result<Vec<Value>, VlvError> {
+    for (scope_type, scope_id) in probing_scopes_to_mark {
+        tx.execute(
+            "UPDATE resource_cooldowns SET health_state = 'probing', updated_at = ?1
+             WHERE run_id = ?2 AND scope_type = ?3 AND scope_id = ?4 AND health_state = 'cooldown'",
+            params![now_str, run_id, scope_type, scope_id],
+        )?;
+    }
+
+    let mut created = Vec::with_capacity(deduped_ids.len());
+    for rid in deduped_ids {
+        let lease_id = db::next_id(tx, "lease")?;
+        tx.execute(
+            "INSERT INTO resource_leases(lease_id, run_id, resource_id, holder_node_id, holder_attempt,
+                                         acquired_by_node_id, acquired_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                lease_id,
+                run_id,
+                rid.as_str(),
+                holder_id,
+                holder_attempt,
+                actor_id,
+                now_str
+            ],
+        )?;
+        created.push(json!({
+            "lease_id": lease_id,
+            "resource_id": rid,
+            "holder_node_id": holder_id,
+            "holder_attempt": holder_attempt,
+            "acquired_by_node_id": actor_id,
+            "acquired_at": now_str,
+        }));
+    }
+
+    let event_seq = db::append_event(
+        tx,
+        run_id,
+        Some(holder_id),
+        "resource_acquired",
+        Some(actor_id),
+        &json!({
+            "holder_node_id": holder_id,
+            "holder_attempt": holder_attempt,
+            "leases": created,
+        }),
+        now_str,
+    )?;
+    for lease in &mut created {
+        lease["event_seq"] = json!(event_seq);
+    }
+    Ok(created)
+}
+
 fn acquire_leases_tx(
     tx: &Transaction<'_>,
     state_dir: &Path,
@@ -1366,58 +1796,62 @@ fn acquire_leases_tx(
         }
     }
 
-    for (scope_type, scope_id) in probing_scopes_to_mark {
-        tx.execute(
-            "UPDATE resource_cooldowns SET health_state = 'probing', updated_at = ?1
-             WHERE run_id = ?2 AND scope_type = ?3 AND scope_id = ?4 AND health_state = 'cooldown'",
-            params![now_str, run_id, scope_type, scope_id],
-        )?;
-    }
-
-    let mut created = Vec::with_capacity(deduped.len());
-    for &rid in &deduped {
-        let lease_id = db::next_id(tx, "lease")?;
-        tx.execute(
-            "INSERT INTO resource_leases(lease_id, run_id, resource_id, holder_node_id, holder_attempt,
-                                         acquired_by_node_id, acquired_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                lease_id,
-                run_id,
-                rid,
-                holder_id,
-                holder_attempt,
-                actor_id,
-                now_str
-            ],
-        )?;
-        created.push(json!({
-            "lease_id": lease_id,
-            "resource_id": rid,
-            "holder_node_id": holder_id,
-            "holder_attempt": holder_attempt,
-            "acquired_by_node_id": actor_id,
-            "acquired_at": now_str,
-        }));
-    }
-
-    let event_seq = db::append_event(
+    let deduped_ids: Vec<String> = deduped.into_iter().map(str::to_owned).collect();
+    write_leases_tx(
         tx,
         run_id,
-        Some(holder_id),
-        "resource_acquired",
-        Some(actor_id),
-        &json!({
-            "holder_node_id": holder_id,
-            "holder_attempt": holder_attempt,
-            "leases": created,
-        }),
+        holder_id,
+        holder_attempt,
+        actor_id,
+        &deduped_ids,
+        &probing_scopes_to_mark,
         now_str,
-    )?;
-    for lease in &mut created {
-        lease["event_seq"] = json!(event_seq);
+    )
+}
+
+fn record_cooldown_expiry(next_expiry: &mut Option<(i64, String)>, until_str: &str) {
+    if let Ok(until_ms) = db::parse_rfc3339_epoch_ms(until_str) {
+        match next_expiry {
+            Some((best_ms, _)) if *best_ms <= until_ms => {}
+            _ => *next_expiry = Some((until_ms, until_str.to_owned())),
+        }
     }
-    Ok(created)
+}
+
+fn candidate_filter_reason(
+    pool: &PoolState,
+    role: &RoleRow,
+    role_name: &str,
+    min_rank: Option<usize>,
+    res: &ResourceRow,
+    exclude: &[String],
+    exclude_model: &[String],
+) -> Option<&'static str> {
+    if let Some(reason) = provider_block_reason(pool, res) {
+        return Some(reason);
+    }
+    if let Some(reason) = role_filter_block_reason(res, role_name) {
+        return Some(reason);
+    }
+    if let Some(min_r) = min_rank {
+        let tier_rank = |tier: &str| pool.tier_order.iter().position(|t| t == tier);
+        let res_r = res.tier.as_deref().and_then(tier_rank);
+        if res_r.is_none_or(|r| r < min_r) {
+            return Some("below_min_tier");
+        }
+    }
+    if !role.allow_scarce && res.quota_class.as_deref() == Some("scarce") {
+        return Some("scarce_disallowed");
+    }
+    if exclude.iter().any(|x| x == &res.resource_id) {
+        return Some("excluded_resource");
+    }
+    if let Some(model) = &res.model {
+        if exclude_model.iter().any(|x| x == model) {
+            return Some("excluded_model");
+        }
+    }
+    None
 }
 
 fn evaluate_select<'a>(
@@ -1447,44 +1881,22 @@ fn evaluate_select<'a>(
             skipped.push(json!({"resource_id": pref_id, "reason": "not_found"}));
             continue;
         };
-        if let Some(reason) = provider_block_reason(pool, res) {
+        if let Some(reason) = candidate_filter_reason(
+            pool,
+            role,
+            role_name,
+            min_rank,
+            res,
+            exclude,
+            exclude_model,
+        ) {
             skipped.push(json!({"resource_id": pref_id, "reason": reason}));
             continue;
-        }
-        if let Some(reason) = role_filter_block_reason(res, role_name) {
-            skipped.push(json!({"resource_id": pref_id, "reason": reason}));
-            continue;
-        }
-        if let Some(min_r) = min_rank {
-            let res_r = res.tier.as_deref().and_then(tier_rank);
-            if res_r.is_none_or(|r| r < min_r) {
-                skipped.push(json!({"resource_id": pref_id, "reason": "below_min_tier"}));
-                continue;
-            }
-        }
-        if !role.allow_scarce && res.quota_class.as_deref() == Some("scarce") {
-            skipped.push(json!({"resource_id": pref_id, "reason": "scarce_disallowed"}));
-            continue;
-        }
-        if exclude.iter().any(|x| x == pref_id) {
-            skipped.push(json!({"resource_id": pref_id, "reason": "excluded_resource"}));
-            continue;
-        }
-        if let Some(model) = &res.model {
-            if exclude_model.iter().any(|x| x == model) {
-                skipped.push(json!({"resource_id": pref_id, "reason": "excluded_model"}));
-                continue;
-            }
         }
         let eff = evaluate_resource(pool, res, now_ms);
         if eff.health == ResourceHealth::Cooldown {
             if let Some(until_str) = &eff.cooldown_until {
-                if let Ok(until_ms) = db::parse_rfc3339_epoch_ms(until_str) {
-                    match &next_expiry {
-                        Some((best_ms, _)) if *best_ms <= until_ms => {}
-                        _ => next_expiry = Some((until_ms, until_str.clone())),
-                    }
-                }
+                record_cooldown_expiry(&mut next_expiry, until_str);
             }
             skipped.push(json!({
                 "resource_id": pref_id,
@@ -1517,6 +1929,226 @@ fn evaluate_select<'a>(
         next_expiry.map(|(_, s)| s),
         role.on_exhausted,
     ))
+}
+
+fn enrich_select_error(
+    error: VlvError,
+    role_name: &str,
+    on_exhausted: OnExhausted,
+    next_cooldown_expiry: Option<String>,
+    skipped: Vec<Value>,
+) -> VlvError {
+    enrich_error_details(error, |map| {
+        map.insert("role".into(), json!(role_name));
+        map.insert("on_exhausted".into(), json!(on_exhausted));
+        map.insert("next_cooldown_expiry".into(), json!(next_cooldown_expiry));
+        map.insert("skipped".into(), json!(skipped));
+    })
+}
+
+fn evaluate_select_wait(
+    state_dir: &Path,
+    pool: &PoolState,
+    run_id: &str,
+    holder_id: &str,
+    actor_id: &str,
+    args: &ResourceSelectArgs,
+    now_ms: i64,
+    remaining_wait: Duration,
+    waited_any: bool,
+) -> Result<SelectOutcome, VlvError> {
+    let Some(role) = pool.roles.get(&args.role) else {
+        let status_cmd = format_command(state_dir, &format!("resource status --run {run_id}"));
+        return Err(VlvError::not_found(
+            format!("resource role {:?} is not configured in run {run_id}; run {status_cmd} to list configured roles (or configure roles via resource set as root)", args.role),
+            json!({"run_id": run_id, "role_name": args.role}),
+        ));
+    };
+    for rid in &args.also {
+        if !pool.resources.contains_key(rid) {
+            return Err(VlvError::not_found(
+                format!("resource {rid} does not exist in run {run_id}"),
+                json!({"run_id": run_id, "resource_id": rid}),
+            ));
+        }
+    }
+    let tier_rank = |tier: &str| pool.tier_order.iter().position(|t| t == tier);
+    let min_rank = role.min_tier.as_deref().and_then(tier_rank);
+    let mut skipped = Vec::new();
+    let mut next_expiry: Option<(i64, String)> = None;
+    let mut eligible_count = 0usize;
+    let mut holder_conflict_count = 0usize;
+    let mut first_holder_conflict: Option<VlvError> = None;
+    let mut first_waitable: Option<(VlvError, Option<i64>)> = None;
+    let mut first_other_fatal: Option<VlvError> = None;
+
+    let resolved_prefer = expand_role_prefer(pool, role, now_ms);
+    for pref_id in &resolved_prefer {
+        let Some(res) = pool.resources.get(pref_id) else {
+            skipped.push(json!({"resource_id": pref_id, "reason": "not_found"}));
+            continue;
+        };
+        if let Some(reason) = candidate_filter_reason(
+            pool,
+            role,
+            &args.role,
+            min_rank,
+            res,
+            &args.exclude,
+            &args.exclude_model,
+        ) {
+            skipped.push(json!({"resource_id": pref_id, "reason": reason}));
+            continue;
+        }
+        eligible_count += 1;
+        let eff = evaluate_resource(pool, res, now_ms);
+        let primary_skip_entry = if eff.health == ResourceHealth::Cooldown {
+            if let Some(until_str) = &eff.cooldown_until {
+                record_cooldown_expiry(&mut next_expiry, until_str);
+            }
+            Some(json!({
+                "resource_id": pref_id,
+                "reason": "cooldown",
+                "cooldown_until": eff.cooldown_until,
+                "remaining_ms": eff.remaining_ms,
+            }))
+        } else if eff.available_slots == 0 {
+            let reason = if eff.health == ResourceHealth::Probing {
+                "probing_busy"
+            } else {
+                "capacity_exhausted"
+            };
+            let holders = blocking_holders(pool, res, &eff);
+            Some(json!({"resource_id": pref_id, "reason": reason, "holders": holders}))
+        } else {
+            None
+        };
+        let mut bundle_ids = Vec::with_capacity(1 + args.also.len());
+        bundle_ids.push(res.resource_id.clone());
+        bundle_ids.extend(args.also.iter().cloned());
+        let bundle = evaluate_bundle(
+            state_dir,
+            pool,
+            run_id,
+            holder_id,
+            actor_id,
+            &bundle_ids,
+            now_ms,
+            remaining_wait,
+            waited_any,
+            true,
+        );
+        match bundle {
+            BundleStatus::Ready {
+                deduped_ids,
+                probing_scopes_to_mark,
+            } => {
+                return Ok(SelectOutcome::Ready(SelectReady {
+                    selected_resource_id: res.resource_id.clone(),
+                    deduped_ids,
+                    probing_scopes_to_mark,
+                    skipped,
+                }));
+            }
+            BundleStatus::Waitable {
+                error,
+                earliest_cooldown_until_ms,
+            } => {
+                if let Some(until_str) = error
+                    .details()
+                    .and_then(|d| d.get("cooldown_until"))
+                    .and_then(Value::as_str)
+                {
+                    record_cooldown_expiry(&mut next_expiry, until_str);
+                }
+                if let Some(entry) = primary_skip_entry {
+                    skipped.push(entry);
+                }
+                if first_waitable.is_none() {
+                    first_waitable = Some((error, earliest_cooldown_until_ms));
+                }
+            }
+            BundleStatus::Fatal(err) => {
+                let is_holder_conflict = err.code() == "CONFLICT";
+                let is_primary_cooldown_fatal = err.code() == "RESOURCE_EXHAUSTED"
+                    && err.details().and_then(|d| d.get("reason")).and_then(Value::as_str)
+                        == Some("cooldown")
+                    && err
+                        .details()
+                        .and_then(|d| d.get("blocked_by"))
+                        .and_then(Value::as_str)
+                        == Some(res.resource_id.as_str());
+                if is_holder_conflict {
+                    holder_conflict_count += 1;
+                    if first_holder_conflict.is_none() {
+                        first_holder_conflict = Some(err);
+                    }
+                } else if is_primary_cooldown_fatal {
+                    if let Some(entry) = primary_skip_entry {
+                        skipped.push(entry);
+                    }
+                } else {
+                    if let Some(until_str) = err
+                        .details()
+                        .and_then(|d| d.get("cooldown_until"))
+                        .and_then(Value::as_str)
+                    {
+                        record_cooldown_expiry(&mut next_expiry, until_str);
+                    }
+                    if let Some(entry) = primary_skip_entry {
+                        skipped.push(entry);
+                    }
+                    if first_other_fatal.is_none() {
+                        first_other_fatal = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
+    let next_expiry_str = next_expiry.map(|(_, s)| s);
+    if let Some((error, earliest_cooldown_until_ms)) = first_waitable {
+        let error = enrich_select_error(
+            error,
+            &args.role,
+            role.on_exhausted,
+            next_expiry_str,
+            skipped,
+        );
+        return Ok(SelectOutcome::Waitable {
+            error,
+            earliest_cooldown_until_ms,
+        });
+    }
+    if eligible_count > 0 && holder_conflict_count == eligible_count {
+        return Ok(SelectOutcome::Fatal(
+            first_holder_conflict.expect("holder conflict error recorded"),
+        ));
+    }
+    if let Some(base) = first_other_fatal {
+        return Ok(SelectOutcome::Fatal(enrich_select_error(
+            base,
+            &args.role,
+            role.on_exhausted,
+            next_expiry_str,
+            skipped,
+        )));
+    }
+    let error = VlvError::rule_rejected(
+        RuleCode::ResourceExhausted,
+        format!(
+            "no eligible available resource for role {:?} (on_exhausted: {}); inspect details.skipped and details.next_cooldown_expiry and honor on_exhausted rather than downgrading",
+            args.role,
+            role.on_exhausted.as_str()
+        ),
+        json!({
+            "role": args.role,
+            "on_exhausted": role.on_exhausted,
+            "next_cooldown_expiry": next_expiry_str,
+            "skipped": skipped,
+        }),
+    );
+    Ok(SelectOutcome::Fatal(error))
 }
 
 pub fn cmd_select(
@@ -1602,6 +2234,9 @@ pub fn cmd_select(
     }
 
     let actor_id = require_actor(actor, "resource select --acquire")?;
+    if args.wait {
+        return select_wait(state_dir, actor_id, args, &WaitRunner::production());
+    }
     let mut conn = db::open_db_existing(state_dir)?;
     db::with_write_tx(&mut conn, |tx| {
         let holder_id = args.for_node.as_deref().unwrap_or(actor_id);
@@ -1721,6 +2356,9 @@ pub fn cmd_acquire(
     args: ResourceAcquireArgs,
 ) -> Result<CommandOutput, VlvError> {
     let actor_id = require_actor(actor, "resource acquire")?;
+    if args.wait {
+        return acquire_wait(state_dir, actor_id, args, &WaitRunner::production());
+    }
     let mut conn = db::open_db_existing(state_dir)?;
     db::with_write_tx(&mut conn, |tx| {
         let holder_id = args.for_node.as_deref().unwrap_or(actor_id);
@@ -1767,6 +2405,330 @@ pub fn cmd_acquire(
             }),
         ))
     })
+}
+
+fn acquire_wait(
+    state_dir: &Path,
+    actor_id: &str,
+    args: ResourceAcquireArgs,
+    runner: &WaitRunner,
+) -> Result<CommandOutput, VlvError> {
+    let mut conn = db::open_db_existing(state_dir)?;
+    let start = Instant::now();
+    let deadline = start + runner.timeout;
+    let mut waited_any = false;
+    loop {
+        let decision = {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let holder_id = args.for_node.as_deref().unwrap_or(actor_id);
+            let holder = db::get_node(&tx, holder_id)?;
+            let run = db::get_run(&tx, &holder.run_id)?;
+            authorize_write(
+                &tx,
+                state_dir,
+                Some(actor_id),
+                args.attempt,
+                &run,
+                Some(&holder),
+                WriteAction::ResourceAcquire,
+            )?;
+            require_status(
+                &holder,
+                state_dir,
+                "resource acquire",
+                &[NodeStatus::Pending, NodeStatus::Active],
+            )?;
+            let pool = load_pool_state(&tx, &run.id)?;
+            let now_ms = db::now_epoch_ms();
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let decision = evaluate_bundle(
+                state_dir,
+                &pool,
+                &run.id,
+                &holder.id,
+                actor_id,
+                &args.resources,
+                now_ms,
+                rem,
+                waited_any,
+                false,
+            );
+            tx.commit()?;
+            decision
+        };
+        match decision {
+            BundleStatus::Fatal(err) => return Err(err),
+            BundleStatus::Waitable {
+                error,
+                earliest_cooldown_until_ms,
+            } => {
+                sleep_or_timeout(
+                    runner,
+                    start,
+                    deadline,
+                    error,
+                    earliest_cooldown_until_ms,
+                    &mut waited_any,
+                )?;
+            }
+            BundleStatus::Ready { .. } => {
+                runner.before_write();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let holder_id = args.for_node.as_deref().unwrap_or(actor_id);
+                let holder = db::get_node(&tx, holder_id)?;
+                let run = db::get_run(&tx, &holder.run_id)?;
+                let actor_node = authorize_write(
+                    &tx,
+                    state_dir,
+                    Some(actor_id),
+                    args.attempt,
+                    &run,
+                    Some(&holder),
+                    WriteAction::ResourceAcquire,
+                )?;
+                require_status(
+                    &holder,
+                    state_dir,
+                    "resource acquire",
+                    &[NodeStatus::Pending, NodeStatus::Active],
+                )?;
+                let pool = load_pool_state(&tx, &run.id)?;
+                let now_ms = db::now_epoch_ms();
+                let now_str = db::format_epoch_ms_rfc3339(now_ms);
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let decision = evaluate_bundle(
+                    state_dir,
+                    &pool,
+                    &run.id,
+                    &holder.id,
+                    actor_id,
+                    &args.resources,
+                    now_ms,
+                    rem,
+                    waited_any,
+                    false,
+                );
+                match decision {
+                    BundleStatus::Ready {
+                        deduped_ids,
+                        probing_scopes_to_mark,
+                    } => {
+                        let leases = write_leases_tx(
+                            &tx,
+                            &run.id,
+                            &holder.id,
+                            holder.attempt,
+                            &actor_node.id,
+                            &deduped_ids,
+                            &probing_scopes_to_mark,
+                            &now_str,
+                        )?;
+                        tx.commit()?;
+                        return Ok(output(
+                            "resource acquire",
+                            json!({
+                                "run_id": run.id,
+                                "holder_node_id": holder.id,
+                                "leases": leases,
+                                "waited_ms": start.elapsed().as_millis() as u64,
+                            }),
+                        ));
+                    }
+                    BundleStatus::Fatal(err) => {
+                        drop(tx);
+                        return Err(err);
+                    }
+                    BundleStatus::Waitable {
+                        error,
+                        earliest_cooldown_until_ms,
+                    } => {
+                        drop(tx);
+                        sleep_or_timeout(
+                            runner,
+                            start,
+                            deadline,
+                            error,
+                            earliest_cooldown_until_ms,
+                            &mut waited_any,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn select_wait(
+    state_dir: &Path,
+    actor_id: &str,
+    args: ResourceSelectArgs,
+    runner: &WaitRunner,
+) -> Result<CommandOutput, VlvError> {
+    let mut conn = db::open_db_existing(state_dir)?;
+    let start = Instant::now();
+    let deadline = start + runner.timeout;
+    let mut waited_any = false;
+    loop {
+        let outcome = {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let holder_id = args.for_node.as_deref().unwrap_or(actor_id);
+            let holder = db::get_node(&tx, holder_id)?;
+            check_run_scope(Some(&holder), args.run.as_deref())?;
+            let run = db::get_run(&tx, &holder.run_id)?;
+            authorize_write(
+                &tx,
+                state_dir,
+                Some(actor_id),
+                args.attempt,
+                &run,
+                Some(&holder),
+                WriteAction::ResourceAcquire,
+            )?;
+            require_status(
+                &holder,
+                state_dir,
+                "resource select --acquire",
+                &[NodeStatus::Pending, NodeStatus::Active],
+            )?;
+            let pool = load_pool_state(&tx, &run.id)?;
+            let now_ms = db::now_epoch_ms();
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let outcome = evaluate_select_wait(
+                state_dir,
+                &pool,
+                &run.id,
+                &holder.id,
+                actor_id,
+                &args,
+                now_ms,
+                rem,
+                waited_any,
+            )?;
+            tx.commit()?;
+            outcome
+        };
+        match outcome {
+            SelectOutcome::Fatal(err) => return Err(err),
+            SelectOutcome::Waitable {
+                error,
+                earliest_cooldown_until_ms,
+            } => {
+                sleep_or_timeout(
+                    runner,
+                    start,
+                    deadline,
+                    error,
+                    earliest_cooldown_until_ms,
+                    &mut waited_any,
+                )?;
+            }
+            SelectOutcome::Ready(_) => {
+                runner.before_write();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let holder_id = args.for_node.as_deref().unwrap_or(actor_id);
+                let holder = db::get_node(&tx, holder_id)?;
+                check_run_scope(Some(&holder), args.run.as_deref())?;
+                let run = db::get_run(&tx, &holder.run_id)?;
+                let actor_node = authorize_write(
+                    &tx,
+                    state_dir,
+                    Some(actor_id),
+                    args.attempt,
+                    &run,
+                    Some(&holder),
+                    WriteAction::ResourceAcquire,
+                )?;
+                require_status(
+                    &holder,
+                    state_dir,
+                    "resource select --acquire",
+                    &[NodeStatus::Pending, NodeStatus::Active],
+                )?;
+                let pool = load_pool_state(&tx, &run.id)?;
+                let now_ms = db::now_epoch_ms();
+                let now_str = db::format_epoch_ms_rfc3339(now_ms);
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let outcome = evaluate_select_wait(
+                    state_dir,
+                    &pool,
+                    &run.id,
+                    &holder.id,
+                    actor_id,
+                    &args,
+                    now_ms,
+                    rem,
+                    waited_any,
+                )?;
+                match outcome {
+                    SelectOutcome::Ready(ready) => {
+                        let leases = write_leases_tx(
+                            &tx,
+                            &run.id,
+                            &holder.id,
+                            holder.attempt,
+                            &actor_node.id,
+                            &ready.deduped_ids,
+                            &ready.probing_scopes_to_mark,
+                            &now_str,
+                        )?;
+                        tx.commit()?;
+                        let res = pool
+                            .resources
+                            .get(&ready.selected_resource_id)
+                            .expect("selected resource is present in pool snapshot");
+                        let eff = evaluate_resource(&pool, res, now_ms);
+                        let recommended_effort = pool
+                            .roles
+                            .get(&args.role)
+                            .and_then(|r| r.recommended_effort.clone());
+                        return Ok(output(
+                            "resource select",
+                            json!({
+                                "run_id": run.id,
+                                "role": args.role,
+                                "recommended_effort": recommended_effort,
+                                "selected": {
+                                    "resource_id": res.resource_id,
+                                    "provider_id": res.provider_id,
+                                    "model": res.model,
+                                    "quota_group": res.quota_group,
+                                    "tier": res.tier,
+                                    "quota_class": res.quota_class,
+                                    "options": res.options,
+                                    "health": eff.health,
+                                    "effective_capacity": eff.effective_capacity,
+                                    "available_slots": eff.available_slots.saturating_sub(1),
+                                },
+                                "acquired": true,
+                                "holder_node_id": holder.id,
+                                "leases": leases,
+                                "skipped": ready.skipped,
+                                "waited_ms": start.elapsed().as_millis() as u64,
+                            }),
+                        ));
+                    }
+                    SelectOutcome::Fatal(err) => {
+                        drop(tx);
+                        return Err(err);
+                    }
+                    SelectOutcome::Waitable {
+                        error,
+                        earliest_cooldown_until_ms,
+                    } => {
+                        drop(tx);
+                        sleep_or_timeout(
+                            runner,
+                            start,
+                            deadline,
+                            error,
+                            earliest_cooldown_until_ms,
+                            &mut waited_any,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn cmd_release(
@@ -2224,7 +3186,900 @@ pub fn cmd_recover(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        path::PathBuf,
+        sync::{mpsc, Arc},
+        thread,
+        time::Duration,
+    };
+
     use super::*;
+    use crate::model::{
+        AskArgs, CancelArgs, InitArgs, ResumeArgs, SpawnArgs,
+    };
+
+    struct UnitEnv {
+        dir: tempfile::TempDir,
+        run_id: String,
+        root: String,
+        policy_path: PathBuf,
+    }
+
+    impl UnitEnv {
+        fn new(policy: &Value) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let init = crate::ops::lifecycle::cmd_init(
+                dir.path(),
+                InitArgs {
+                    goal: Some("unit wait test".into()),
+                    workspace: Some(dir.path().to_path_buf()),
+                    budget: Default::default(),
+                    notify: None,
+                    new_run: false,
+                    contract: None,
+                },
+            )
+            .unwrap();
+            let run_id = init.data["run_id"].as_str().unwrap().to_owned();
+            let root = init.data["node_id"].as_str().unwrap().to_owned();
+            let policy_path = dir.path().join("policy.json");
+            let env = Self {
+                dir,
+                run_id,
+                root,
+                policy_path,
+            };
+            env.set_policy(policy);
+            env
+        }
+
+        fn state_dir(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn set_policy(&self, policy: &Value) {
+            std::fs::write(&self.policy_path, policy.to_string()).unwrap();
+            cmd_set(
+                self.state_dir(),
+                Some(&self.root),
+                ResourceSetArgs {
+                    file: self.policy_path.clone(),
+                    run: None,
+                    reset_health: false,
+                    attempt: None,
+                },
+            )
+            .unwrap();
+        }
+
+        fn spawn(&self, parent: &str, goal: &str) -> String {
+            let out = crate::ops::lifecycle::cmd_spawn(
+                self.state_dir(),
+                Some(&self.root),
+                SpawnArgs {
+                    parent: parent.to_owned(),
+                    goal: Some(goal.to_owned()),
+                    scope: None,
+                    acceptance: None,
+                    budget: Default::default(),
+                    contract: None,
+                    after: Vec::new(),
+                    key: None,
+                    attempt: None,
+                },
+            )
+            .unwrap();
+            out.data["node_id"].as_str().unwrap().to_owned()
+        }
+
+        fn resume(&self, node: &str) -> u64 {
+            let out = crate::ops::lifecycle::cmd_resume(
+                self.state_dir(),
+                Some(node),
+                ResumeArgs {
+                    node: node.to_owned(),
+                    attempt: Some(0),
+                    notes_limit: 10,
+                },
+            )
+            .unwrap();
+            out.data["attempt"].as_u64().unwrap()
+        }
+
+        fn acquire(&self, holder: &str, resources: &[&str]) -> Result<CommandOutput, VlvError> {
+            cmd_acquire(
+                self.state_dir(),
+                Some(&self.root),
+                ResourceAcquireArgs {
+                    resources: resources.iter().map(|s| (*s).to_owned()).collect(),
+                    for_node: Some(holder.to_owned()),
+                    wait: false,
+                    attempt: None,
+                },
+            )
+        }
+
+        fn release(&self, holder: &str, resources: &[&str]) {
+            cmd_release(
+                self.state_dir(),
+                Some(&self.root),
+                ResourceReleaseArgs {
+                    resources: resources.iter().map(|s| (*s).to_owned()).collect(),
+                    all: false,
+                    for_node: Some(holder.to_owned()),
+                    attempt: None,
+                },
+            )
+            .unwrap();
+        }
+
+        fn cooldown(&self, target: &str, duration: &str) {
+            cmd_cooldown(
+                self.state_dir(),
+                Some(&self.root),
+                ResourceCooldownArgs {
+                    target: target.to_owned(),
+                    scope: CooldownScope::Auto,
+                    until: None,
+                    for_duration: Some(duration.to_owned()),
+                    reason: "test cooldown".into(),
+                    evidence: None,
+                    attempt: None,
+                },
+            )
+            .unwrap();
+        }
+
+        fn expire_cooldowns(&self) {
+            let conn = Connection::open(self.dir.path().join("villv.db")).unwrap();
+            conn.execute(
+                "UPDATE resource_cooldowns SET cooldown_until = '2020-01-01T00:00:00.000Z' WHERE run_id = ?1",
+                [&self.run_id],
+            )
+            .unwrap();
+        }
+
+        fn lease_rows(&self, holder: &str) -> Vec<String> {
+            let conn = Connection::open(self.dir.path().join("villv.db")).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT resource_id FROM resource_leases WHERE holder_node_id = ?1 ORDER BY resource_id",
+                )
+                .unwrap();
+            stmt.query_map([holder], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        fn cooldown_health_state(&self) -> Vec<String> {
+            let conn = Connection::open(self.dir.path().join("villv.db")).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT health_state FROM resource_cooldowns WHERE run_id = ?1")
+                .unwrap();
+            stmt.query_map([&self.run_id], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+    }
+
+    fn unit_policy() -> Value {
+        json!({
+            "providers": {
+                "provider-a": {},
+                "provider-b": {}
+            },
+            "resources": {
+                "heavy-build": { "capacity": 1 },
+                "slot-a": { "provider": "provider-a", "capacity": 1 },
+                "model-a": {
+                    "provider": "provider-a",
+                    "model": "model-a",
+                    "quota_group": "qg-a",
+                    "tier": "strong",
+                    "capacity": 1
+                },
+                "model-a2": {
+                    "provider": "provider-a",
+                    "model": "model-a2",
+                    "quota_group": "qg-a",
+                    "tier": "strong",
+                    "capacity": 1
+                },
+                "model-b": {
+                    "provider": "provider-b",
+                    "model": "model-b",
+                    "quota_group": "qg-b",
+                    "tier": "strong",
+                    "capacity": 1
+                }
+            },
+            "roles": {
+                "worker": {
+                    "min_tier": "strong",
+                    "prefer": ["model-a"],
+                    "on_exhausted": "pause_wait"
+                },
+                "worker_fallback": {
+                    "min_tier": "strong",
+                    "prefer": ["model-a", "model-b"],
+                    "on_exhausted": "pause_wait"
+                },
+                "worker_escalate": {
+                    "min_tier": "strong",
+                    "prefer": ["model-a"],
+                    "on_exhausted": "escalate"
+                },
+                "worker_a2": {
+                    "min_tier": "strong",
+                    "prefer": ["model-a2"],
+                    "on_exhausted": "escalate"
+                }
+            }
+        })
+    }
+
+    fn test_runner(timeout_ms: u64, poll_ms: u64) -> WaitRunner {
+        WaitRunner {
+            timeout: Duration::from_millis(timeout_ms),
+            poll_interval: Duration::from_millis(poll_ms),
+            seams: WaitSeams::default(),
+        }
+    }
+
+    fn controllable_hook() -> (
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+        Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+        let proceed_rx = std::sync::Mutex::new(proceed_rx);
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            proceed_rx.lock().unwrap().recv().unwrap();
+        });
+        (entered_rx, proceed_tx, hook)
+    }
+
+    fn acquire_args(holder: &str, resources: &[&str]) -> ResourceAcquireArgs {
+        ResourceAcquireArgs {
+            resources: resources.iter().map(|s| (*s).to_owned()).collect(),
+            for_node: Some(holder.to_owned()),
+            wait: true,
+            attempt: None,
+        }
+    }
+
+    fn select_args(role: &str, holder: &str, also: &[&str]) -> ResourceSelectArgs {
+        ResourceSelectArgs {
+            role: role.to_owned(),
+            exclude: Vec::new(),
+            exclude_model: Vec::new(),
+            acquire: true,
+            for_node: Some(holder.to_owned()),
+            also: also.iter().map(|s| (*s).to_owned()).collect(),
+            wait: true,
+            run: None,
+            attempt: None,
+        }
+    }
+
+    fn spawn_acquire_wait(
+        env: &UnitEnv,
+        holder: String,
+        resources: Vec<String>,
+        attempt: Option<u64>,
+        runner: WaitRunner,
+    ) -> thread::JoinHandle<Result<CommandOutput, VlvError>> {
+        let dir = env.state_dir().to_path_buf();
+        let root = env.root.clone();
+        thread::spawn(move || {
+            acquire_wait(
+                &dir,
+                &root,
+                ResourceAcquireArgs {
+                    resources,
+                    for_node: Some(holder),
+                    wait: true,
+                    attempt,
+                },
+                &runner,
+            )
+        })
+    }
+
+    fn spawn_select_wait(
+        env: &UnitEnv,
+        role: &str,
+        holder: String,
+        also: &[&str],
+        runner: WaitRunner,
+    ) -> thread::JoinHandle<Result<CommandOutput, VlvError>> {
+        let dir = env.state_dir().to_path_buf();
+        let root = env.root.clone();
+        let args = select_args(role, &holder, also);
+        thread::spawn(move || select_wait(&dir, &root, args, &runner))
+    }
+
+    fn synthetic_pool(until_ms: i64) -> PoolState {
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            "res".to_owned(),
+            ResourceRow {
+                resource_id: "res".to_owned(),
+                provider_id: None,
+                model: None,
+                quota_group: None,
+                tier: None,
+                quota_class: None,
+                capacity: 1,
+                role_filter_mode: ResourceFilterMode::None,
+                role_patterns: Vec::new(),
+                options: json!({}),
+                updated_at: String::new(),
+            },
+        );
+        PoolState {
+            tier_order: DEFAULT_TIER_ORDER.iter().map(|s| (*s).to_owned()).collect(),
+            providers: BTreeMap::new(),
+            resources,
+            cooldowns: vec![CooldownRow {
+                scope_type: "resource".into(),
+                scope_id: "res".into(),
+                health_state: "cooldown".into(),
+                cooldown_until: db::format_epoch_ms_rfc3339(until_ms),
+                cooldown_until_ms: until_ms,
+                reason: "test".into(),
+                evidence: None,
+                actor_node_id: "actor".into(),
+                updated_at: String::new(),
+            }],
+            roles: BTreeMap::new(),
+            leases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn busy_acquire_wait_acquires_after_release() {
+        let env = UnitEnv::new(&unit_policy());
+        let blocker = env.spawn(&env.root.clone(), "blocker");
+        let waiter = env.spawn(&env.root.clone(), "waiter");
+        env.acquire(&blocker, &["heavy-build"]).unwrap();
+
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(2000, 10);
+        runner.seams.before_sleep = Some(hook);
+        let handle = spawn_acquire_wait(
+            &env,
+            waiter.clone(),
+            vec!["heavy-build".into()],
+            None,
+            runner,
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("confirmed blocked preflight");
+        assert!(env.lease_rows(&waiter).is_empty());
+        env.release(&blocker, &["heavy-build"]);
+        proceed_tx.send(()).unwrap();
+
+        let out = handle.join().unwrap().expect("waiter acquires after release");
+        assert_eq!(out.command, "resource acquire");
+        assert_eq!(out.data["holder_node_id"], waiter);
+        assert_eq!(out.data["leases"].as_array().unwrap().len(), 1);
+        assert!(out.data["waited_ms"].is_u64());
+        assert_eq!(env.lease_rows(&waiter), vec!["heavy-build".to_owned()]);
+    }
+
+    #[test]
+    fn atomic_select_also_wait_writes_zero_partial_leases() {
+        let env = UnitEnv::new(&unit_policy());
+        let blocker = env.spawn(&env.root.clone(), "blocker");
+        let waiter = env.spawn(&env.root.clone(), "waiter");
+        env.acquire(&blocker, &["model-a", "heavy-build"]).unwrap();
+
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(3000, 10);
+        runner.seams.before_sleep = Some(hook);
+        let handle = spawn_select_wait(&env, "worker", waiter.clone(), &["heavy-build"], runner);
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first blocked probe");
+        assert!(env.lease_rows(&waiter).is_empty());
+        env.release(&blocker, &["model-a"]);
+        proceed_tx.send(()).unwrap();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second blocked probe on --also");
+        assert!(
+            env.lease_rows(&waiter).is_empty(),
+            "no partial primary lease may be written while --also is blocked"
+        );
+        env.release(&blocker, &["heavy-build"]);
+        proceed_tx.send(()).unwrap();
+
+        let out = handle.join().unwrap().expect("acquires both atomically");
+        assert_eq!(out.data["selected"]["resource_id"], "model-a");
+        assert_eq!(out.data["leases"].as_array().unwrap().len(), 2);
+        assert!(out.data["waited_ms"].is_u64());
+        assert_eq!(
+            env.lease_rows(&waiter),
+            vec!["heavy-build".to_owned(), "model-a".to_owned()]
+        );
+        assert!(env.lease_rows(&blocker).is_empty());
+    }
+
+    #[test]
+    fn late_release_past_cutoff_does_not_launch_retry_for_acquire() {
+        let env = UnitEnv::new(&unit_policy());
+        let blocker = env.spawn(&env.root.clone(), "blocker");
+        let waiter = env.spawn(&env.root.clone(), "waiter");
+        env.acquire(&blocker, &["heavy-build"]).unwrap();
+
+        let timeout_ms = 120;
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(timeout_ms, 10);
+        runner.seams.before_sleep = Some(hook);
+        let handle = spawn_acquire_wait(
+            &env,
+            waiter.clone(),
+            vec!["heavy-build".into()],
+            None,
+            runner,
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocked probe before sleep");
+        // Hold strictly past the monotonic deadline, release the slot inside the
+        // sleep-step hook, then let the waiter return through the post-sleep guard.
+        thread::sleep(Duration::from_millis(timeout_ms + 180));
+        env.release(&blocker, &["heavy-build"]);
+        proceed_tx.send(()).unwrap();
+
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("post-cutoff late release must not be acquired");
+        assert_eq!(err.code(), "CAPACITY_EXHAUSTED");
+        let details = err.details().unwrap();
+        assert_eq!(details["wait_timed_out"], true);
+        assert!(details["waited_ms"].as_u64().unwrap() >= timeout_ms);
+        assert!(env.lease_rows(&waiter).is_empty());
+    }
+
+    #[test]
+    fn late_release_past_cutoff_does_not_launch_retry_for_select() {
+        let env = UnitEnv::new(&unit_policy());
+        let blocker = env.spawn(&env.root.clone(), "blocker");
+        let waiter = env.spawn(&env.root.clone(), "waiter");
+        env.acquire(&blocker, &["model-a"]).unwrap();
+
+        let timeout_ms = 120;
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(timeout_ms, 10);
+        runner.seams.before_sleep = Some(hook);
+        let handle = spawn_select_wait(&env, "worker_escalate", waiter.clone(), &[], runner);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocked select probe before sleep");
+        thread::sleep(Duration::from_millis(timeout_ms + 180));
+        env.release(&blocker, &["model-a"]);
+        proceed_tx.send(()).unwrap();
+
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("post-cutoff late release must not be acquired");
+        assert_eq!(err.code(), "RESOURCE_EXHAUSTED");
+        let details = err.details().unwrap();
+        assert_eq!(details["wait_timed_out"], true);
+        assert!(details["waited_ms"].as_u64().unwrap() >= timeout_ms);
+        assert!(env.lease_rows(&waiter).is_empty());
+    }
+
+    #[test]
+    fn mid_wait_invalidation_stops_without_writing_leases() {
+        let env = UnitEnv::new(&unit_policy());
+        let blocker = env.spawn(&env.root.clone(), "blocker");
+        env.acquire(&blocker, &["heavy-build"]).unwrap();
+
+        // (i) non-root actor opens an ask -> NOT_READY
+        let actor = env.spawn(&env.root.clone(), "asking actor");
+        let actor_attempt = env.resume(&actor);
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(2000, 10);
+        runner.seams.before_sleep = Some(hook);
+        let dir = env.state_dir().to_path_buf();
+        let actor_clone = actor.clone();
+        let handle = thread::spawn(move || {
+            acquire_wait(
+                &dir,
+                &actor_clone,
+                ResourceAcquireArgs {
+                    resources: vec!["heavy-build".into()],
+                    for_node: Some(actor_clone.clone()),
+                    wait: true,
+                    attempt: Some(actor_attempt),
+                },
+                &runner,
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        crate::ops::collab::cmd_ask(
+            env.state_dir(),
+            Some(&actor),
+            AskArgs {
+                node: actor.clone(),
+                question: "blocked?".into(),
+                options: Vec::new(),
+                context_refs: Vec::new(),
+                attempt: Some(actor_attempt),
+            },
+        )
+        .unwrap();
+        proceed_tx.send(()).unwrap();
+        let err = handle.join().unwrap().expect_err("open ask blocks acquire");
+        assert_eq!(err.code(), "NOT_READY");
+        assert!(env.lease_rows(&actor).is_empty());
+
+        // (ii) actor attempt reclaimed via resume -> CONFLICT
+        let reclaimed = env.spawn(&env.root.clone(), "reclaimed actor");
+        let reclaimed_attempt = env.resume(&reclaimed);
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(2000, 10);
+        runner.seams.before_sleep = Some(hook);
+        let dir = env.state_dir().to_path_buf();
+        let reclaimed_clone = reclaimed.clone();
+        let handle = thread::spawn(move || {
+            acquire_wait(
+                &dir,
+                &reclaimed_clone,
+                ResourceAcquireArgs {
+                    resources: vec!["heavy-build".into()],
+                    for_node: Some(reclaimed_clone.clone()),
+                    wait: true,
+                    attempt: Some(reclaimed_attempt),
+                },
+                &runner,
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        crate::ops::lifecycle::cmd_resume(
+            env.state_dir(),
+            Some(&reclaimed),
+            ResumeArgs {
+                node: reclaimed.clone(),
+                attempt: Some(reclaimed_attempt),
+                notes_limit: 10,
+            },
+        )
+        .unwrap();
+        proceed_tx.send(()).unwrap();
+        let err = handle.join().unwrap().expect_err("reclaimed attempt conflicts");
+        assert_eq!(err.code(), "CONFLICT");
+        assert!(env.lease_rows(&reclaimed).is_empty());
+
+        // (iii) holder cancelled -> INVALID_STATUS
+        let cancelled = env.spawn(&env.root.clone(), "cancelled holder");
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(2000, 10);
+        runner.seams.before_sleep = Some(hook);
+        let handle = spawn_acquire_wait(
+            &env,
+            cancelled.clone(),
+            vec!["heavy-build".into()],
+            None,
+            runner,
+        );
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        crate::ops::execution::cmd_cancel(
+            env.state_dir(),
+            Some(&env.root),
+            CancelArgs {
+                node: cancelled.clone(),
+                attempt: None,
+                reason: Some("aborted".into()),
+            },
+        )
+        .unwrap();
+        proceed_tx.send(()).unwrap();
+        let err = handle.join().unwrap().expect_err("cancelled holder rejected");
+        assert_eq!(err.code(), "INVALID_STATUS");
+        assert!(env.lease_rows(&cancelled).is_empty());
+    }
+
+    #[test]
+    fn policy_replacement_between_preflight_and_write_tx_rejects_select() {
+        let env = UnitEnv::new(&unit_policy());
+        let waiter = env.spawn(&env.root.clone(), "waiter");
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(2000, 10);
+        runner.seams.before_write = Some(hook);
+        let handle = spawn_select_wait(&env, "worker", waiter.clone(), &[], runner);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Ready preflight observed before write tx");
+        let mut disabled = unit_policy();
+        disabled["providers"]["provider-a"]["disabled"] = json!(true);
+        env.set_policy(&disabled);
+        proceed_tx.send(()).unwrap();
+
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("fresh write-tx policy rejects disabled provider");
+        assert_eq!(err.code(), "RESOURCE_EXHAUSTED");
+        let details = err.details().unwrap();
+        assert!(details.get("wait_timed_out").is_none());
+        assert!(details["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["resource_id"] == "model-a" && s["reason"] == "provider_disabled"));
+        assert!(env.lease_rows(&waiter).is_empty());
+    }
+
+    #[test]
+    fn cooldown_fractional_ms_boundary_and_zero_budget_tie() {
+        let now_ms = 1_700_000_000_000i64;
+        let rerun = |until_ms: i64, remaining: Duration, waited_any: bool, is_select: bool| {
+            let pool = synthetic_pool(until_ms);
+            evaluate_bundle(
+                Path::new("."),
+                &pool,
+                "run1",
+                "holder",
+                "actor",
+                &["res".to_owned()],
+                now_ms,
+                remaining,
+                waited_any,
+                is_select,
+            )
+        };
+
+        // R3-M1: 1 ms cooldown remaining vs 750 µs monotonic budget must classify as waitable.
+        match rerun(now_ms + 1, Duration::from_micros(750), false, false) {
+            BundleStatus::Waitable {
+                error,
+                earliest_cooldown_until_ms,
+            } => {
+                assert_eq!(error.code(), "RESOURCE_COOLDOWN");
+                assert_eq!(earliest_cooldown_until_ms, Some(now_ms + 1));
+            }
+            _ => panic!("fractional remaining_wait must round up to admit 1ms cooldown"),
+        }
+        match rerun(now_ms + 1, Duration::from_millis(1), false, true) {
+            BundleStatus::Waitable { error, .. } => assert_eq!(error.code(), "RESOURCE_EXHAUSTED"),
+            _ => panic!("exact millisecond boundary must stay waitable"),
+        }
+        assert!(matches!(
+            rerun(now_ms + 1, Duration::ZERO, false, false),
+            BundleStatus::Fatal(err) if err.code() == "RESOURCE_COOLDOWN"
+        ));
+
+        // R4-M2 digest: after an admitted retry exhausts the budget, any still-live
+        // cooldown (even 1h) exits as timeout when waited_any && remaining_wait.is_zero().
+        let until_long = now_ms + 3_600_000;
+        let (error, earliest) =
+            match rerun(until_long, Duration::ZERO, true, false) {
+                BundleStatus::Waitable {
+                    error,
+                    earliest_cooldown_until_ms,
+                } => (error, earliest_cooldown_until_ms),
+                _ => panic!("zero-budget tie must classify live cooldown as waitable timeout"),
+            };
+        let mut waited_any = true;
+        let start = Instant::now();
+        let timeout_err = sleep_or_timeout(
+            &test_runner(120, 10),
+            start,
+            start,
+            error,
+            earliest,
+            &mut waited_any,
+        )
+        .expect_err("zero remaining budget returns timeout");
+        assert_eq!(timeout_err.code(), "RESOURCE_COOLDOWN");
+        let details = timeout_err.details().unwrap();
+        assert_eq!(details["wait_timed_out"], true);
+        assert!(details["waited_ms"].is_u64());
+        assert!(synthetic_pool(until_long).leases.is_empty());
+
+        // While remaining wait budget is positive, a long cooldown fails fast without wait_timed_out.
+        match rerun(until_long, Duration::from_millis(150), false, false) {
+            BundleStatus::Fatal(err) => {
+                assert_eq!(err.code(), "RESOURCE_COOLDOWN");
+                assert!(err.details().unwrap().get("wait_timed_out").is_none());
+            }
+            _ => panic!("long cooldown with positive budget must be fatal"),
+        }
+    }
+
+    #[test]
+    fn busy_timeout_reports_wait_fields_holders_and_zero_leases() {
+        let env = UnitEnv::new(&unit_policy());
+        let blocker = env.spawn(&env.root.clone(), "blocker");
+        let waiter = env.spawn(&env.root.clone(), "waiter");
+        env.acquire(&blocker, &["heavy-build"]).unwrap();
+
+        let err = acquire_wait(
+            env.state_dir(),
+            &env.root,
+            acquire_args(&waiter, &["heavy-build"]),
+            &test_runner(150, 20),
+        )
+        .expect_err("busy acquire times out");
+        assert_eq!(err.code(), "CAPACITY_EXHAUSTED");
+        let details = err.details().unwrap();
+        assert_eq!(details["wait_timed_out"], true);
+        assert!(details["waited_ms"].as_u64().unwrap() >= 150);
+        assert_eq!(details["holders"], json!([blocker]));
+        assert!(env.lease_rows(&waiter).is_empty());
+
+        // Escalate role still waits on transient capacity and reports timeout.
+        let waiter2 = env.spawn(&env.root.clone(), "waiter2");
+        env.acquire(&blocker, &["model-a"]).unwrap();
+        let err = select_wait(
+            env.state_dir(),
+            &env.root,
+            select_args("worker_escalate", &waiter2, &[]),
+            &test_runner(150, 20),
+        )
+        .expect_err("busy escalate select times out");
+        assert_eq!(err.code(), "RESOURCE_EXHAUSTED");
+        let details = err.details().unwrap();
+        assert_eq!(details["wait_timed_out"], true);
+        assert!(details["waited_ms"].as_u64().unwrap() >= 150);
+        assert_eq!(details["on_exhausted"], "escalate");
+        assert_eq!(details["holders"], json!([blocker]));
+        let skipped = details["skipped"].as_array().unwrap();
+        assert_eq!(skipped[0]["resource_id"], "model-a");
+        assert_eq!(skipped[0]["reason"], "capacity_exhausted");
+        assert_eq!(skipped[0]["holders"], json!([blocker]));
+        assert!(env.lease_rows(&waiter2).is_empty());
+    }
+
+    #[test]
+    fn probing_scope_holders_are_reported_across_sibling_resources() {
+        let env = UnitEnv::new(&unit_policy());
+        let blocker = env.spawn(&env.root.clone(), "blocker");
+        let waiter = env.spawn(&env.root.clone(), "waiter");
+        env.cooldown("provider-a", "30m");
+        env.expire_cooldowns();
+        env.acquire(&blocker, &["model-a"]).unwrap();
+
+        let err = acquire_wait(
+            env.state_dir(),
+            &env.root,
+            acquire_args(&waiter, &["model-a2"]),
+            &test_runner(150, 20),
+        )
+        .expect_err("sibling probing lease blocks acquire");
+        assert_eq!(err.code(), "CAPACITY_EXHAUSTED");
+        let details = err.details().unwrap();
+        assert_eq!(details["wait_timed_out"], true);
+        assert_eq!(details["holders"], json!([blocker]));
+        assert!(env.lease_rows(&waiter).is_empty());
+
+        let waiter2 = env.spawn(&env.root.clone(), "waiter2");
+        let err = select_wait(
+            env.state_dir(),
+            &env.root,
+            select_args("worker_a2", &waiter2, &[]),
+            &test_runner(150, 20),
+        )
+        .expect_err("sibling probing lease blocks select");
+        assert_eq!(err.code(), "RESOURCE_EXHAUSTED");
+        let details = err.details().unwrap();
+        assert_eq!(details["wait_timed_out"], true);
+        assert_eq!(details["holders"], json!([blocker]));
+        let skipped = details["skipped"].as_array().unwrap();
+        assert_eq!(skipped[0]["reason"], "probing_busy");
+        assert_eq!(skipped[0]["holders"], json!([blocker]));
+        assert!(env.lease_rows(&waiter2).is_empty());
+    }
+
+    #[test]
+    fn shared_probing_scope_bundle_fails_fast_and_falls_back() {
+        let env = UnitEnv::new(&unit_policy());
+        env.cooldown("provider-a", "30m");
+        env.expire_cooldowns();
+
+        // (i) primary a + distinct --also slot-a share the probing scope: fail fast,
+        // even with on_exhausted: escalate, and write zero leases.
+        let holder = env.spawn(&env.root.clone(), "holder");
+        let started = Instant::now();
+        let err = select_wait(
+            env.state_dir(),
+            &env.root,
+            select_args("worker_escalate", &holder, &["slot-a"]),
+            &test_runner(5000, 50),
+        )
+        .expect_err("shared probing scope bundle is fatal");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(err.code(), "RESOURCE_EXHAUSTED");
+        let details = err.details().unwrap();
+        assert!(details.get("wait_timed_out").is_none());
+        assert_eq!(details["scope_type"], "provider");
+        assert_eq!(details["scope_id"], "provider-a");
+        assert!(env.lease_rows(&holder).is_empty());
+
+        // (iii) same ID as primary and --also deduplicates and acquires one lease.
+        let dedup_holder = env.spawn(&env.root.clone(), "dedup holder");
+        let out = select_wait(
+            env.state_dir(),
+            &env.root,
+            select_args("worker", &dedup_holder, &["model-a"]),
+            &test_runner(5000, 50),
+        )
+        .expect("deduplicated primary+also succeeds");
+        assert_eq!(out.data["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(env.lease_rows(&dedup_holder), vec!["model-a".to_owned()]);
+        env.release(&dedup_holder, &["model-a"]);
+
+        // (ii) compatible alternative b selected/waited on [b, slot] when slot-a clears.
+        let slot_holder = env.spawn(&env.root.clone(), "slot holder");
+        let waiter = env.spawn(&env.root.clone(), "fallback waiter");
+        env.acquire(&slot_holder, &["slot-a"]).unwrap();
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(3000, 10);
+        runner.seams.before_sleep = Some(hook);
+        let handle = spawn_select_wait(
+            &env,
+            "worker_fallback",
+            waiter.clone(),
+            &["slot-a"],
+            runner,
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("compatible fallback waits on slot-a");
+        assert!(env.lease_rows(&waiter).is_empty());
+        env.release(&slot_holder, &["slot-a"]);
+        proceed_tx.send(()).unwrap();
+
+        let out = handle.join().unwrap().expect("fallback acquires [b, slot]");
+        assert_eq!(out.data["selected"]["resource_id"], "model-b");
+        assert_eq!(out.data["leases"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            env.lease_rows(&waiter),
+            vec!["model-b".to_owned(), "slot-a".to_owned()]
+        );
+    }
+
+    #[test]
+    fn short_cooldown_expiry_acquires_in_probing_after_blocked_probe() {
+        let env = UnitEnv::new(&unit_policy());
+        let waiter = env.spawn(&env.root.clone(), "waiter");
+        env.cooldown("model-a", "500ms");
+
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(3000, 10);
+        runner.seams.before_sleep = Some(hook);
+        let handle = spawn_acquire_wait(
+            &env,
+            waiter.clone(),
+            vec!["model-a".into()],
+            None,
+            runner,
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cooldown observed as waitable preflight");
+        assert!(env.lease_rows(&waiter).is_empty());
+        thread::sleep(Duration::from_millis(600));
+        proceed_tx.send(()).unwrap();
+
+        let out = handle.join().unwrap().expect("acquires once cooldown expires");
+        assert_eq!(out.data["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(env.lease_rows(&waiter), vec!["model-a".to_owned()]);
+        assert_eq!(env.cooldown_health_state(), vec!["probing".to_owned()]);
+    }
 
     #[test]
     fn glob_matching_handles_wildcards() {

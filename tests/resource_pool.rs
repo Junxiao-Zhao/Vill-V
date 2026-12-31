@@ -1,7 +1,9 @@
 use std::{
     io::Write,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use rusqlite::{params, Connection};
@@ -46,6 +48,30 @@ impl Cli {
         let value: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
             panic!(
                 "invalid json (exit {code}) for {args:?}: {e}\nstdout: {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (code, value)
+    }
+
+    fn spawn_async(&self, args: &[&str]) -> Child {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vlv"));
+        cmd.arg("--state")
+            .arg(self.dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.spawn().unwrap()
+    }
+
+    fn finish_async(&self, child: Child) -> (i32, Value) {
+        let output = child.wait_with_output().unwrap();
+        let code = output.status.code().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let value: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid json (exit {code}): {e}\nstdout: {stdout}\nstderr: {}",
                 String::from_utf8_lossy(&output.stderr)
             )
         });
@@ -1185,4 +1211,277 @@ fn resource_pool_edge_case_regressions() {
     ]);
     let tr_f6 = c.ok(&["trace", "--run", "run1"]);
     assert_eq!(tr_f6["summary"]["resources"]["unleased_claimed_leaves"], 1);
+}
+
+fn wait_test_policy() -> Value {
+    json!({
+        "providers": { "p": {} },
+        "resources": {
+            "heavy-build": { "capacity": 1 },
+            "slot": { "provider": "p", "capacity": 1 },
+            "busy": { "capacity": 1 },
+            "cooled": { "capacity": 1 },
+            "primary": { "provider": "p", "model": "m", "tier": "strong", "capacity": 1 }
+        },
+        "roles": {
+            "worker": { "min_tier": "strong", "prefer": ["primary"], "on_exhausted": "pause_wait" },
+            "worker_escalate": { "min_tier": "strong", "prefer": ["primary"], "on_exhausted": "escalate" }
+        }
+    })
+}
+
+#[test]
+fn resource_wait_subprocess_smoke_acquire_and_select_also() {
+    let c = Cli::new();
+    let (_run, root) = c.init();
+    c.ok_stdin(
+        &["resource", "set", "--file", "-", "--as", &root],
+        &wait_test_policy().to_string(),
+    );
+    let holder_a = c.ok(&["spawn", &root, "--goal", "a", "--as", &root])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let holder_b = c.ok(&["spawn", &root, "--goal", "b", "--as", &root])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // acquire --wait succeeds with waited_ms after another process releases the slot.
+    c.ok(&[
+        "resource", "acquire", "heavy-build", "--for", &holder_a, "--as", &root,
+    ]);
+    let waiter = c.spawn_async(&[
+        "resource", "acquire", "heavy-build", "--for", &holder_b, "--wait", "--as", &root,
+    ]);
+    thread::sleep(Duration::from_millis(350));
+    c.ok(&[
+        "resource", "release", "heavy-build", "--for", &holder_a, "--as", &root,
+    ]);
+    let (code, env) = c.finish_async(waiter);
+    assert_eq!(code, 0, "acquire --wait failed: {env}");
+    assert_eq!(env["ok"], true);
+    assert!(env["data"]["waited_ms"].is_u64());
+    assert_eq!(env["data"]["holder_node_id"], holder_b);
+    let leases = env["data"]["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["resource_id"], "heavy-build");
+
+    // select --acquire --also --wait stays blocked while --also is busy and then
+    // acquires both atomically with waited_ms.
+    c.ok(&[
+        "resource", "acquire", "primary", "slot", "--for", &holder_a, "--as", &root,
+    ]);
+    let mut waiter = c.spawn_async(&[
+        "resource", "select", "--role", "worker", "--acquire", "--for", &holder_b, "--also", "slot",
+        "--wait", "--as", &root,
+    ]);
+    thread::sleep(Duration::from_millis(350));
+    c.ok(&[
+        "resource", "release", "primary", "--for", &holder_a, "--as", &root,
+    ]);
+    thread::sleep(Duration::from_millis(350));
+    assert!(
+        waiter.try_wait().unwrap().is_none(),
+        "select waiter must remain blocked while --also slot is held"
+    );
+    c.ok(&["resource", "release", "slot", "--for", &holder_a, "--as", &root]);
+    let (code, env) = c.finish_async(waiter);
+    assert_eq!(code, 0, "select --wait failed: {env}");
+    assert_eq!(env["ok"], true);
+    assert!(env["data"]["waited_ms"].is_u64());
+    assert_eq!(env["data"]["selected"]["resource_id"], "primary");
+    assert_eq!(env["data"]["leases"].as_array().unwrap().len(), 2);
+    let status = c.ok(&["resource", "status", "--node", &holder_b]);
+    let leased: Vec<&str> = status["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["resource_id"].as_str().unwrap())
+        .collect();
+    assert!(leased.contains(&"primary") && leased.contains(&"slot"));
+}
+
+#[test]
+fn resource_wait_fail_fast_subprocess_controls() {
+    let c = Cli::new();
+    let (_run, root) = c.init();
+    c.ok_stdin(
+        &["resource", "set", "--file", "-", "--as", &root],
+        &wait_test_policy().to_string(),
+    );
+    let busy_holder = c.ok(&["spawn", &root, "--goal", "busy", "--as", &root])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let waiter = c.ok(&["spawn", &root, "--goal", "waiter", "--as", &root])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.ok(&["resource", "acquire", "busy", "--for", &busy_holder, "--as", &root]);
+    c.ok(&[
+        "resource", "cooldown", "cooled", "--for", "1h", "--reason", "long", "--as", &root,
+    ]);
+
+    // Long cooldown on acquire fails fast without wait_timed_out.
+    let started = Instant::now();
+    let err = c.err(
+        &[
+            "resource", "acquire", "cooled", "--for", &waiter, "--wait", "--as", &root,
+        ],
+        3,
+        "RESOURCE_COOLDOWN",
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(err["details"].get("wait_timed_out").is_none());
+    assert!(c.ok(&["resource", "status", "--node", &waiter])["resources"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Long cooldown on select with on_exhausted: escalate also fails fast.
+    c.ok(&[
+        "resource", "cooldown", "primary", "--for", "1h", "--reason", "long", "--as", &root,
+    ]);
+    let started = Instant::now();
+    let err = c.err(
+        &[
+            "resource", "select", "--role", "worker_escalate", "--acquire", "--for", &waiter,
+            "--wait", "--as", &root,
+        ],
+        3,
+        "RESOURCE_EXHAUSTED",
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(err["details"].get("wait_timed_out").is_none());
+    assert_eq!(err["details"]["on_exhausted"], "escalate");
+    assert_eq!(err["details"]["skipped"][0]["reason"], "cooldown");
+    assert!(c.ok(&["resource", "status", "--node", &waiter])["resources"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Mixed batch: busy + missing fails with NOT_FOUND immediately.
+    let err = c.err(
+        &[
+            "resource", "acquire", "busy", "missing", "--for", &waiter, "--wait", "--as", &root,
+        ],
+        4,
+        "NOT_FOUND",
+    );
+    assert!(err["details"].get("wait_timed_out").is_none());
+    // Mixed batch: busy + long cooldown fails with RESOURCE_COOLDOWN immediately.
+    let started = Instant::now();
+    let err = c.err(
+        &[
+            "resource", "acquire", "busy", "cooled", "--for", &waiter, "--wait", "--as", &root,
+        ],
+        3,
+        "RESOURCE_COOLDOWN",
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(err["details"].get("wait_timed_out").is_none());
+    assert!(c.ok(&["resource", "status", "--node", &waiter])["resources"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // --run scope mismatch fails fast with GUARDRAIL_VIOLATION.
+    let err = c.err(
+        &[
+            "resource", "select", "--role", "worker", "--acquire", "--run", "run-other", "--for",
+            &waiter, "--wait", "--as", &root,
+        ],
+        3,
+        "GUARDRAIL_VIOLATION",
+    );
+    assert!(err["details"].get("wait_timed_out").is_none());
+
+    // select --wait without --acquire is a clap usage error (exit 2).
+    c.err(
+        &["resource", "select", "--role", "worker", "--wait", "--as", &root],
+        2,
+        "USAGE_ERROR",
+    );
+}
+
+#[test]
+fn resource_non_wait_legacy_regressions() {
+    let c = Cli::new();
+    let (_run, root) = c.init();
+    c.ok_stdin(
+        &["resource", "set", "--file", "-", "--as", &root],
+        &wait_test_policy().to_string(),
+    );
+    let holder_a = c.ok(&["spawn", &root, "--goal", "a", "--as", &root])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let holder_b = c.ok(&["spawn", &root, "--goal", "b", "--as", &root])["node_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Legacy direct acquire success shape has no waited_ms.
+    let acq = c.ok(&["resource", "acquire", "busy", "--for", &holder_a, "--as", &root]);
+    assert!(acq.get("waited_ms").is_none());
+    // Legacy direct acquire exhaustion detail fields remain unchanged.
+    let err = c.err(
+        &["resource", "acquire", "busy", "--for", &holder_b, "--as", &root],
+        3,
+        "CAPACITY_EXHAUSTED",
+    );
+    assert_eq!(err["details"]["resource_id"], "busy");
+    assert_eq!(err["details"]["effective_capacity"], 1);
+    assert_eq!(err["details"]["active_leases"], 1);
+    assert_eq!(err["details"]["holders"], json!([holder_a]));
+    assert!(err["details"].get("wait_timed_out").is_none());
+
+    // Legacy select --acquire primary exhaustion fields (no holders enrichment).
+    c.ok(&["resource", "acquire", "primary", "--for", &holder_a, "--as", &root]);
+    let err = c.err(
+        &[
+            "resource", "select", "--role", "worker", "--acquire", "--for", &holder_b, "--as",
+            &root,
+        ],
+        3,
+        "RESOURCE_EXHAUSTED",
+    );
+    assert_eq!(err["details"]["role"], "worker");
+    assert_eq!(err["details"]["on_exhausted"], "pause_wait");
+    assert!(err["details"]["next_cooldown_expiry"].is_null());
+    assert_eq!(err["details"]["skipped"][0]["resource_id"], "primary");
+    assert_eq!(err["details"]["skipped"][0]["reason"], "capacity_exhausted");
+    assert!(err["details"]["skipped"][0].get("holders").is_none());
+    assert!(err["details"].get("wait_timed_out").is_none());
+
+    // Legacy select --acquire --also busy-slot exhaustion fields.
+    c.ok(&["resource", "release", "primary", "--for", &holder_a, "--as", &root]);
+    c.ok(&["resource", "acquire", "slot", "--for", &holder_a, "--as", &root]);
+    let err = c.err(
+        &[
+            "resource", "select", "--role", "worker", "--acquire", "--for", &holder_b, "--also",
+            "slot", "--as", &root,
+        ],
+        3,
+        "RESOURCE_EXHAUSTED",
+    );
+    assert_eq!(err["details"]["blocked_by"], "slot");
+    assert_eq!(err["details"]["reason"], "capacity_exhausted");
+    assert_eq!(err["details"]["effective_capacity"], 1);
+    assert_eq!(err["details"]["holders"], json!([holder_a]));
+    assert_eq!(err["details"]["role"], "worker");
+    assert_eq!(err["details"]["on_exhausted"], "pause_wait");
+    assert!(err["details"]["next_cooldown_expiry"].is_null());
+    assert_eq!(err["details"]["skipped"], json!([]));
+    assert!(err["details"].get("wait_timed_out").is_none());
+
+    // Legacy select --acquire success shape has no waited_ms.
+    c.ok(&["resource", "release", "slot", "--for", &holder_a, "--as", &root]);
+    let sel = c.ok(&[
+        "resource", "select", "--role", "worker", "--acquire", "--for", &holder_b, "--as", &root,
+    ]);
+    assert_eq!(sel["acquired"], true);
+    assert_eq!(sel["leases"].as_array().unwrap().len(), 1);
+    assert!(sel.get("waited_ms").is_none());
 }
