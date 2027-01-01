@@ -14,12 +14,12 @@ while IFS=' ' read -r -d '' _ mode _ blob _ && IFS= read -r -d '' path; do
         exit 1
     fi
 
-    # Leave any unstaged edits in place, even in the same file.
-    if git --literal-pathspecs diff --quiet -- "$path"; then
-        git update-index --cacheinfo "$mode,$formatted,$path"
-        git checkout-index -f -- "$path"
+    git update-index --cacheinfo "$mode,$formatted,$path"
+
+    # Git's stat cache can hide edits. Only format a matching working file in place.
+    if [[ -f $path && ! -L $path && $(git hash-object -- "$path") == "$blob" ]]; then
+        rustfmt --edition 2021 --config skip_children=true "./$path"
     else
-        git update-index --cacheinfo "$mode,$formatted,$path"
         printf 'Formatted staged %s. Unstaged edits kept in the working tree.\n' "$path" >&2
     fi
 done
