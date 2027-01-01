@@ -2,11 +2,17 @@
 set -euo pipefail
 
 # Format only the blobs selected for this commit, including partial stages.
-git diff --cached --raw --no-abbrev --no-renames --diff-filter=AM -z -- '*.rs' |
+git diff --cached --raw --no-abbrev --no-renames --diff-filter=AMT -z -- '*.rs' |
 while IFS=' ' read -r -d '' _ mode _ blob _ && IFS= read -r -d '' path; do
     [[ $mode == 100644 || $mode == 100755 ]] || continue
     formatted=$(git cat-file blob "$blob" | rustfmt --edition 2021 | git hash-object -w --stdin)
     [[ $formatted != "$blob" ]] || continue
+
+    # A path-limited commit uses a second index that Git discards after committing.
+    if [[ ${GIT_INDEX_FILE:-} == *next-index-*.lock ]]; then
+        printf 'Run cargo fmt --all before retrying this path-limited commit (%s needs formatting).\n' "$path" >&2
+        exit 1
+    fi
 
     # Leave any unstaged edits in place, even in the same file.
     if git --literal-pathspecs diff --quiet -- "$path"; then

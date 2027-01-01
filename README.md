@@ -197,7 +197,9 @@ Built-in `vlv trace --run <run_id> [--html <file>]` replaces the retired standal
 
 ## Development
 
-Enable automatic formatting once per clone with `git config --local core.hooksPath .githooks` (Bash and `rustfmt` required). The hook formats staged Rust files and keeps unstaged edits out of the commit. For a partially staged file it leaves the working copy untouched. GitHub Actions runs `cargo fmt --all -- --check` and `cargo test --locked` on pushes and pull requests.
+Enable automatic formatting once per clone with `git config --local core.hooksPath .githooks` (Bash and `rustfmt` required). The hook formats staged Rust files and keeps unstaged edits out of the commit. For a partially staged file it leaves the working copy untouched. For path-limited commits such as `git commit -- src/lib.rs`, run `cargo fmt --all` first. The hook stops if a selected file still needs formatting.
+
+GitHub Actions runs `cargo fmt --all -- --check` and `cargo test --locked` on pushes and pull requests.
 
 Pushing a tag matching the CLI version (for example, `v0.1.0-beta.6`) also builds and checks all six binaries before publishing a [GitHub Release](https://github.com/Junxiao-Zhao/Vill-V/releases). Tags with a prerelease suffix create prereleases.
 
