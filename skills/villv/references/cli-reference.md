@@ -1,6 +1,6 @@
 # Vill-V CLI & Protocol Reference
 
-Reference for `vlv` (`0.1.0-beta.5`, SQLite `user_version = 4`, additive envelope `vlv_schema: "vlv/v0.1.0-beta.1"`). Exact flags and JSON input schemas live in `vlv <command> --help` — this file documents only launcher/version compatibility, non-obvious semantics, write-fence axioms, scheduling predicates, and error reactions. Entry: [../SKILL.md](../SKILL.md); execution loop: [execution.md](execution.md); topology & Flows A–D: [../adapters.md](../adapters.md).
+Reference for `vlv` (`0.1.0-beta.6`, SQLite `user_version = 4`, additive envelope `vlv_schema: "vlv/v0.1.0-beta.1"`). Exact flags and JSON input schemas live in `vlv <command> --help` — this file documents only launcher/version compatibility, non-obvious semantics, write-fence axioms, scheduling predicates, and error reactions. Entry: [../SKILL.md](../SKILL.md); execution loop: [execution.md](execution.md); topology & Flows A–D: [../adapters.md](../adapters.md).
 
 ## 1. Version, Launcher & Environment Variables
 
@@ -13,6 +13,7 @@ Reference for `vlv` (`0.1.0-beta.5`, SQLite `user_version = 4`, additive envelop
 | `0.1.0-beta.3` | `3` | `vlv/v0.1.0-beta.1` | Adds `show --brief`; continues under Beta.2–Beta.4 pairs. |
 | `0.1.0-beta.4` | `3` | `vlv/v0.1.0-beta.1` | Adds built-in `trace` (JSON & `--html`); writes against v3 runs stay on Beta.4 pair. |
 | `0.1.0-beta.5` | `4` | `vlv/v0.1.0-beta.1` | New runs use v4 (`vlv resource`, `run_active_nodes`, trace resource summaries). Reads v3 DBs read-only without migrating; rejects v2 / unknown schemas. |
+| `0.1.0-beta.6` | `4` | `vlv/v0.1.0-beta.1` | Adds opt-in `--wait` to `resource acquire` and `resource select --acquire`. Same database compatibility as Beta.5. |
 
 - **Continuing existing runs**: Keep existing runs in their original `--state <dir>` with the paired launcher + binary (`VLV_BIN` if pointing to a preserved binary). If a `pending` node's saved brief points to an old launcher after switching pairs, recover read-only via `show <id> --brief`, verify initial-dispatch preconditions, and forward verbatim.
 - **Launcher (`bin/vlv`, `bin/vlv.ps1`)**: Require exact version match, export `VLV_LAUNCHER`, and resolve in order: (1) `VLV_BIN` (fails fast on mismatch), (2) `PATH` (skips mismatches), (3) local `<repo>/target/{release,debug}/vlv` & `${CARGO_HOME:-$HOME/.cargo}/bin/vlv`, (4) stderr build/install hint (exit `1`). Launcher version failure exits `1` on stderr; incompatible DB schema returns JSON `UNSUPPORTED_SCHEMA_VERSION` (exit `3`).

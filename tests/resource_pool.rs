@@ -1197,7 +1197,7 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
 
 #[cfg(unix)]
 #[test]
-fn launcher_accepts_beta5_and_rejects_beta4() {
+fn launcher_accepts_current_version_and_rejects_beta5() {
     use std::os::unix::fs::PermissionsExt;
 
     let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/villv/bin/vlv");
@@ -1208,22 +1208,22 @@ fn launcher_accepts_beta5_and_rejects_beta4() {
         .unwrap();
     assert!(
         ok.status.success(),
-        "launcher rejected beta.5 binary: {}",
+        "launcher rejected current binary: {}",
         String::from_utf8_lossy(&ok.stderr)
     );
-    assert!(String::from_utf8_lossy(&ok.stdout).contains("0.1.0-beta.5"));
+    assert!(String::from_utf8_lossy(&ok.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     let tmp = TempDir::new().unwrap();
-    let fake_beta4 = tmp.path().join("vlv-beta4");
-    std::fs::write(&fake_beta4, "#!/bin/sh\necho 'vlv 0.1.0-beta.4'\n").unwrap();
-    std::fs::set_permissions(&fake_beta4, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_beta5 = tmp.path().join("vlv-beta5");
+    std::fs::write(&fake_beta5, "#!/bin/sh\necho 'vlv 0.1.0-beta.5'\n").unwrap();
+    std::fs::set_permissions(&fake_beta5, std::fs::Permissions::from_mode(0o755)).unwrap();
     let bad = Command::new(&launcher)
-        .env("VLV_BIN", &fake_beta4)
+        .env("VLV_BIN", &fake_beta5)
         .arg("--version")
         .output()
         .unwrap();
     assert_eq!(bad.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("0.1.0-beta.5"));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains(env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
