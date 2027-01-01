@@ -1,43 +1,40 @@
 ---
 name: villv
-description: Entry point for the Vill-V multi-agent orchestration family and dispatched vlv worker briefs (Load skill villv.). Combine parallel-work, pipeline, review-loop, best-of-n, hypothesis-testing, research-loop and stewardship for durable state, dependencies, independent checks or ongoing coordination. Reflexivity is for explicit run-record review. Skip init for simple single-agent tasks.
+description: Entry point for the Vill-V multi-agent orchestration family and dispatched vlv worker briefs (Load skill villv.). Combine the four topology modes in references/topologies.md with review-loop, research-loop, and stewardship for durable state, dependencies, independent checks, or ongoing coordination. Reflexivity is for explicit user-selected run-record review. Skip init for simple single-agent tasks.
 ---
 
 # Vill-V — Multi-Agent Orchestration Family
 
 `villv` is the family entry point; `vlv` owns durable task state and agents drive the host.
 
-## 1. Entry Routing (Dispatched Nodes vs. Fresh Root Start)
+## Four-Step Self-Routing
 
-- **Already-dispatched node (first check)**: If dispatched via a `vlv spawn` brief (`Load skill villv.` with node ID and `--attempt`), continuing an `active` node in place, a script-held claim, or compaction recovery (`[villv recovery]`): **do NOT call `vlv init` or re-route into pattern selection.** Go to [`references/execution.md` §§1–2](references/execution.md#1-launcher--entry-routing); routine leaves stop after §2, parents also read [§3](references/execution.md#3-parent--root-scheduling-loop) and [`adapters.md`](adapters.md).
+1. **Dispatched node, continuation, or recovery (first check)**: If dispatched via a `vlv spawn` brief (`Load skill villv.` with node ID and `--attempt`), continuing an `active` node in place, running under a script-held claim, or performing compaction recovery (`[villv recovery]`): **do NOT call `vlv init` or re-route into pattern selection.** Go to [`references/execution.md` §§1–2](references/execution.md#1-launcher--entry-routing); routine leaves stop after §2, parents also read [§3](references/execution.md#3-parent--root-scheduling-loop) and [`adapters.md`](adapters.md).
+2. **External/domain skill priority, human-led scoping & simple work**: If a local, domain, or external skill already covers the task, load it first and defer to its triggers, gates, records, and acceptance; Vill-V supplies only orchestration, review, governance, or recovery where needed (see [External-Skill Handoff](references/execution.md#5-universal-external-skill-handoff)). If the user is in a human-led design or scoping interview, stay in that interview and do **not** call `vlv init`, spawn, or force a topology until decisions settle. For simple work one agent can finish directly without durable tracking or multi-round gates, work in place with **zero `vlv init`**.
+3. **Mandate alignment & mode selection**: If permissions or goals are ambiguous or need alignment, apply the [5-item Mandate Alignment checklist](references/governance.md#mandate-alignment) and stop for confirmation where required. Otherwise pick or combine the outcome shape from [`references/topologies.md`](references/topologies.md) (four modes, not separate directories) and/or companion skills below in **one** shared `vlv` run/`--state` without re-selecting through `villv`. Check whether zero selections satisfy delivery (`research-loop` when a justified negative result is valid, vs. `best-of-n`/`hypothesis-testing` when delivery needs validated winner(s)). A finding alone does not authorize a fix; external-skill rules keep precedence.
+4. **Delayed `vlv init` & phase-gated loading**: Call `vlv init` only **after** Step 2 handoff/settled decisions, Step 3 mandate alignment, simple-work bypass, and mode selection; size `--max-depth` for the deepest planned chain (`root` at 0) and set WIP/budget limits. Load references strictly by phase from the table below; never preload all references.
 
-- **Fresh `root` start**:
-  1. **Simple work stays in place**: One agent finishes directly without durable tracking or multi-round gates -> **zero `vlv init`**.
-  2. **Domain skills take priority**: Follow their entry/precedence rules; for multi-batch or workflow goals use [stewardship](../stewardship/SKILL.md) while each domain keeps its gates.
-  3. **Select or combine family skills**: Pick a sibling below, or combine several in **one** shared `vlv` run/`--state` without re-selecting via `villv`.
-  4. **Agree on the [mandate](references/execution.md#mandate-and-decisions)** before delegating; assign only direct reports. Role overlap or replacement follows its ownership rules.
+## Family Skills & Topology Modes
 
-## 2. Skill Family Routing
-
-Check whether zero selections satisfy delivery: [`research-loop`](../research-loop/SKILL.md) when a justified negative result is valid and evidence steers the next step or stop, vs. [`best-of-n`](../best-of-n/SKILL.md)/[`hypothesis-testing`](../hypothesis-testing/SKILL.md) when delivery needs a winning/validated solution.
+Topology modes live in [`references/topologies.md`](references/topologies.md): [`parallel-work`](references/topologies.md#parallel-work) (disjoint slices synthesized by one owner), [`pipeline`](references/topologies.md#pipeline) (ordered `--after` handoffs/gates), [`best-of-n`](references/topologies.md#best-of-n) (independent candidates scored to pick a winner; zero-qualifying fails), and [`hypothesis-testing`](references/topologies.md#hypothesis-testing) (shared dead-end search for up to `k` validated winners; zero-qualifying fails).
 
 | Skill | Choose When | Not For |
 | :--- | :--- | :--- |
-| [`parallel-work`](../parallel-work/SKILL.md) | Independent disjoint slices synthesized by one owner | Ordered `--after` handoffs or competing candidates |
-| [`pipeline`](../pipeline/SKILL.md) | Ordered handoffs linked by input, dependency or acceptance gates (`--after`) | Independent slices with no stage dependencies |
-| [`review-loop`](../review-loop/SKILL.md) | One object under independent review, revision and bounded re-verification | Open-ended exploration or independent option scoring |
-| [`best-of-n`](../best-of-n/SKILL.md) | Independent candidates scored on one rubric to pick a winner (zero-qualifying fails) | Shared dead-end boards or valid negative exits |
-| [`hypothesis-testing`](../hypothesis-testing/SKILL.md) | Competing hypotheses sharing findings and pruning dead ends when delivery needs validated solution(s) | Independent scoring or valid zero-selection exits |
+| [`review-loop`](../review-loop/SKILL.md) | One target under independent review, revision, and bounded re-verification | Open-ended exploration or independent option scoring |
 | [`research-loop`](../research-loop/SKILL.md) | Evidence steers the next round or stop; a justified zero-selection/negative result satisfies `done` | Work requiring a winning candidate to succeed |
-| [`stewardship`](../stewardship/SKILL.md) | Goals outlast batches; coordinator revisits priorities, permissions and paused work | One fixed split, known sequence or single research question |
-| [`reflexivity`](../reflexivity/SKILL.md) | Explicit request only: review selected Vill-V run records, falsify assumptions, distill or revise domain skills | Live orchestration, unrequested history scans or implicit invocation |
+| [`stewardship`](../stewardship/SKILL.md) | Goals outlast batches; coordinator revisits priorities, permissions, and paused work | One fixed split, known sequence, or single research question |
+| [`reflexivity`](../reflexivity/SKILL.md) | Explicit request only: review user-selected Vill-V run records, falsify assumptions, distill or revise domain skills | Live orchestration, unrequested history scans, or implicit invocation |
 
-## 3. Shared Protocol & Reference Routing (Load on Demand)
+## Phase-Gated Reference Loading (Load on Demand)
 
-Execution §§1–2 and own-ledger [review-loop](../review-loop/SKILL.md) updates need no CLI reference.
-
-| Role / Trigger | Load |
+| Phase / Role | Load Only |
 | :--- | :--- |
-| Routine leaf worker | [`references/execution.md` §§1–2](references/execution.md#1-launcher--entry-routing) (stop at §2) |
-| `root` / parent (topology, host map, callbacks, crash, prune) | [`references/execution.md` §§1–3](references/execution.md#1-launcher--entry-routing) and [`adapters.md`](adapters.md) |
-| Version/schema matrix, CLI commands, `show --full`/`--brief`, `trace`, `resource`, notes, axioms, errors | [`references/cli-reference.md`](references/cli-reference.md) |
+| Route, simple work, external-skill or human-led interview | `SKILL.md` only |
+| Fresh `root` pre-init, mandate alignment, ownership/takeover, hardening approval, human gates | [`references/governance.md`](references/governance.md) (+ [`adapters.md` §1](adapters.md#1-topology-contract) only if host depth/nesting is unknown) |
+| Topology selection, dispatch, parent scheduling | [`references/topologies.md`](references/topologies.md), [`references/execution.md` §§1–3](references/execution.md#1-launcher--entry-routing), [`adapters.md`](adapters.md) |
+| Routine leaf execution | [`references/execution.md` §§1–2](references/execution.md#1-launcher--entry-routing) (stop at §2) |
+| Review loop, sealing, review adjudication | [`../review-loop/SKILL.md`](../review-loop/SKILL.md), [`references/governance.md`](references/governance.md#breakers-audit-and-rulings) as needed |
+| Evidence-steered investigation | [`../research-loop/SKILL.md`](../research-loop/SKILL.md) (+ governance/topologies as needed) |
+| Rolling multi-goal coordination | [`../stewardship/SKILL.md`](../stewardship/SKILL.md) (+ governance/topologies) |
+| Explicit retrospective on user-selected records | [`../reflexivity/SKILL.md`](../reflexivity/SKILL.md) |
+| Version/schema matrix, CLI flags/schemas, `show --full`/`--brief`, `trace`, `resource`, notes, axioms, errors | [`references/cli-reference.md`](references/cli-reference.md) on demand |

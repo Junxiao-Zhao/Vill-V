@@ -15,7 +15,7 @@ After [installation](#installation), give your agent a task in plain language. I
 > Audit these eight modules independently. Group duplicate findings by root cause.
 > Have a fresh reviewer challenge the evidence before you send me the final report.
 
-With `parallel-work`, one lead assigns non-overlapping groups of modules, checks coverage, and merges duplicate findings. The lead can then use `review-loop` in the same run to check the report, resolve objections, and verify revisions.
+With the [`parallel-work`](skills/villv/references/topologies.md#parallel-work) topology mode, one lead assigns non-overlapping groups of modules, checks coverage, and merges duplicate findings. The lead can then use [review-loop](skills/review-loop/SKILL.md) in the same run to check the report, resolve objections, and verify revisions.
 
 ### Investigate an idea that might fail
 
@@ -42,13 +42,13 @@ Suppose data preparation started after the build in all three runs. Did it have 
 
 ## Skill Family
 
-[villv](skills/villv/SKILL.md) helps an agent choose or combine the seven collaboration skills. You can also invoke a skill directly. If a domain skill already covers the task, it takes priority and can reuse these skills.
+[villv](skills/villv/SKILL.md) helps an agent choose or combine the four companion skills and the four [topology modes](skills/villv/references/topologies.md). You can also invoke a skill directly. If a domain skill already covers the task, it takes priority and can reuse these skills.
 
 ```mermaid
 flowchart TB
-    entry["villv"] -->|Coordinate work| work["parallel-work<br/>pipeline<br/>stewardship"]
-    entry -->|Evaluate results| assess["review-loop<br/>best-of-n"]
-    entry -->|Investigate| explore["hypothesis-testing<br/>research-loop"]
+    entry["villv"] -->|Coordinate work| work["stewardship<br/>topologies: parallel-work, pipeline"]
+    entry -->|Evaluate results| assess["review-loop<br/>topologies: best-of-n"]
+    entry -->|Investigate| explore["research-loop<br/>topologies: hypothesis-testing"]
     work --> state[("vlv · Shared run state")]
     assess --> state
     explore --> state
@@ -59,14 +59,19 @@ flowchart TB
 | Skill | Use it when |
 | :--- | :--- |
 | [villv](skills/villv/SKILL.md) | You need help choosing a workflow, or a dispatched worker needs to claim its assignment. |
-| [parallel-work](skills/parallel-work/SKILL.md) | Independent tasks contribute to one deliverable that a single owner integrates. |
-| [pipeline](skills/pipeline/SKILL.md) | A step needs a specific input or approval from an earlier step. |
 | [review-loop](skills/review-loop/SKILL.md) | One draft or change needs independent review and a limited number of revisions. |
-| [best-of-n](skills/best-of-n/SKILL.md) | You need one winner from independent candidates judged by the same criteria. |
-| [hypothesis-testing](skills/hypothesis-testing/SKILL.md) | You need a verified solution and investigators can share clues to rule out competing explanations. |
 | [research-loop](skills/research-loop/SKILL.md) | Evidence guides the next round and a negative result is a valid outcome. |
 | [stewardship](skills/stewardship/SKILL.md) | Ongoing goals need coordination as findings, approvals or available resources change the plan. |
 | [reflexivity](skills/reflexivity/SKILL.md) | You explicitly ask to extract or revise a workflow from selected runs. |
+
+The four topology modes live in [skills/villv/references/topologies.md](skills/villv/references/topologies.md) (not separate skill directories):
+
+| Topology mode | Use it when |
+| :--- | :--- |
+| [parallel-work](skills/villv/references/topologies.md#parallel-work) | Independent tasks contribute to one deliverable that a single owner integrates. |
+| [pipeline](skills/villv/references/topologies.md#pipeline) | A step needs a specific input or approval from an earlier step. |
+| [best-of-n](skills/villv/references/topologies.md#best-of-n) | You need one winner from independent candidates judged by the same criteria. |
+| [hypothesis-testing](skills/villv/references/topologies.md#hypothesis-testing) | You need a verified solution and investigators can share clues to rule out competing explanations. |
 
 ### How the team works
 
@@ -103,7 +108,7 @@ Confirm `--version` prints `0.1.0-beta.7`, `show --help` lists `--brief`, `trace
 
 To make the family available to your agent, complete both steps.
 
-1. Copy or symlink all nine directories inside [`skills/`](skills/) side by side into your host's skills directory. The family shares the launcher and execution protocol in `villv/`. Keep the directory names intact so relative links resolve.
+1. Copy or symlink all five directories inside [`skills/`](skills/) side by side into your host's skills directory. The family shares the launcher, execution protocol, governance, and topology modes in `villv/`. Keep the directory names intact so relative links resolve.
 2. Make the matching `vlv` binary available on the host's `PATH` or set `VLV_BIN` in the host's environment. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for lookup order and compatibility.
 
 Skill discovery varies by host. To check for a suitable workflow at the start of every session, you can add that instruction to your host's startup guidance. Vill-V leaves host settings and hooks untouched. `reflexivity` requires an explicit request (`allow_implicit_invocation: false`).
@@ -192,6 +197,8 @@ Built-in `vlv trace --run <run_id> [--html <file>]` replaces the retired standal
 
 - [skills/villv/SKILL.md](skills/villv/SKILL.md) — Sole family entry point, entry routing, and skill selection index.
 - [skills/villv/references/execution.md](skills/villv/references/execution.md) — Shared `vlv` execution protocol: launcher, entry/claim/recovery, worker loop, and parent scheduling loop.
+- [skills/villv/references/governance.md](skills/villv/references/governance.md) — Shared governance: mandate, alignment checklist, ownership, in-run hardening, `breaker:` → audit → `ruling:` protocol, and human escalation.
+- [skills/villv/references/topologies.md](skills/villv/references/topologies.md) — Topology modes (`parallel-work`, `pipeline`, `best-of-n`, `hypothesis-testing`).
 - [skills/villv/adapters.md](skills/villv/adapters.md) — Harness mappings, topology contract, and Flows A–D.
 - [skills/villv/references/cli-reference.md](skills/villv/references/cli-reference.md) — [Versions & launcher (§1)](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables), [commands & semantics (§2)](skills/villv/references/cli-reference.md#2-commands--non-obvious-semantics), [resource pools (`vlv resource`)](skills/villv/references/cli-reference.md#resource-pool-commands-vlv-resource), [budgets & predicates (§4)](skills/villv/references/cli-reference.md#4-budgets--scheduling-predicates), and [envelopes, warnings & errors (§5)](skills/villv/references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
 
@@ -201,7 +208,7 @@ Enable automatic formatting once per clone with `git config --local core.hooksPa
 
 GitHub Actions runs `cargo fmt --all -- --check` and `cargo test --locked` on pushes and pull requests.
 
-Pushing a tag matching the CLI version (for example, `v0.1.0-beta.6`) also builds and checks all six binaries before publishing a [GitHub Release](https://github.com/Junxiao-Zhao/Vill-V/releases). Tags with a prerelease suffix create prereleases.
+Pushing a tag matching the CLI version (for example, `v0.1.0-beta.7`) also builds and checks all six binaries before publishing a [GitHub Release](https://github.com/Junxiao-Zhao/Vill-V/releases). Tags with a prerelease suffix create prereleases.
 
 ## License
 
