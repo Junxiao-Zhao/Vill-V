@@ -102,7 +102,9 @@ pub fn authorize_write(
         AmendNode => "the direct parent or the root node",
         Answer(_) | ResourceSet => "the root node",
         NoteAdd => "the target node itself or the root node",
-        ResourceAcquire | ResourceRelease => "the holder node itself, its direct parent, or the root node",
+        ResourceAcquire | ResourceRelease => {
+            "the holder node itself, its direct parent, or the root node"
+        }
         ResourceCooldown | ResourceRecover => "any active node in the run",
     };
     let role_guidance = || match action {
@@ -263,8 +265,7 @@ pub fn authorize_write(
     }
 
     let check_asks = action == SpawnChild
-        || (action == ResourceAcquire
-            && target_node.is_some_and(|node| node.status == Pending))
+        || (action == ResourceAcquire && target_node.is_some_and(|node| node.status == Pending))
         || (!is_root
             && !matches!(
                 action,

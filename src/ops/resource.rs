@@ -716,7 +716,9 @@ fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, Vlv
         if let Some(eff) = &role.recommended_effort {
             if eff.trim().is_empty() {
                 return Err(VlvError::usage(
-                    format!("role {role_name:?} recommended_effort must be non-blank when specified"),
+                    format!(
+                        "role {role_name:?} recommended_effort must be non-blank when specified"
+                    ),
                     json!({"role_name": role_name, "field": "recommended_effort"}),
                 ));
             }
@@ -751,26 +753,32 @@ fn expand_role_prefer(pool: &PoolState, role: &RoleRow, now_ms: i64) -> Vec<Stri
             }
             continue;
         }
-        let mut matched: Vec<(i32, std::cmp::Reverse<usize>, usize, std::cmp::Reverse<u32>, &str)> =
-            pool.resources
-                .values()
-                .filter(|r| r.model.as_deref() == Some(pref.as_str()))
-                .map(|r| {
-                    let prio = r
-                        .provider_id
-                        .as_deref()
-                        .and_then(|pid| pool.providers.get(pid))
-                        .map_or(DEFAULT_PROVIDER_PRIORITY, |p| p.priority);
-                    let eff = evaluate_resource(pool, r, now_ms);
-                    (
-                        prio,
-                        std::cmp::Reverse(eff.available_slots),
-                        eff.active_leases,
-                        std::cmp::Reverse(r.capacity),
-                        r.resource_id.as_str(),
-                    )
-                })
-                .collect();
+        let mut matched: Vec<(
+            i32,
+            std::cmp::Reverse<usize>,
+            usize,
+            std::cmp::Reverse<u32>,
+            &str,
+        )> = pool
+            .resources
+            .values()
+            .filter(|r| r.model.as_deref() == Some(pref.as_str()))
+            .map(|r| {
+                let prio = r
+                    .provider_id
+                    .as_deref()
+                    .and_then(|pid| pool.providers.get(pid))
+                    .map_or(DEFAULT_PROVIDER_PRIORITY, |p| p.priority);
+                let eff = evaluate_resource(pool, r, now_ms);
+                (
+                    prio,
+                    std::cmp::Reverse(eff.available_slots),
+                    eff.active_leases,
+                    std::cmp::Reverse(r.capacity),
+                    r.resource_id.as_str(),
+                )
+            })
+            .collect();
         if matched.is_empty() {
             if seen.insert(pref.clone()) {
                 expanded.push(pref.clone());
@@ -851,7 +859,10 @@ pub fn cmd_set(
             params![json!(tier_order).to_string(), run.id],
         )?;
 
-        tx.execute("DELETE FROM resource_providers WHERE run_id = ?1", [&run.id])?;
+        tx.execute(
+            "DELETE FROM resource_providers WHERE run_id = ?1",
+            [&run.id],
+        )?;
         for (pid, p) in &policy.providers {
             let (mode, patterns) = if let Some(list) = &p.allowlist {
                 (ResourceFilterMode::Allowlist, list.as_slice())
@@ -951,8 +962,8 @@ pub fn cmd_set(
         )?;
         let mut cleared_cooldowns = 0usize;
         for (scope_type, scope_id, cooldown_until) in &existing_cds {
-            let should_clear = args.reset_health
-                || !policy_retains_cooldown_scope(&policy, scope_type, scope_id);
+            let should_clear =
+                args.reset_health || !policy_retains_cooldown_scope(&policy, scope_type, scope_id);
             if !should_clear {
                 continue;
             }
@@ -960,8 +971,8 @@ pub fn cmd_set(
                 "DELETE FROM resource_cooldowns WHERE run_id = ?1 AND scope_type = ?2 AND scope_id = ?3",
                 params![run.id, scope_type, scope_id],
             )?;
-            let is_unexpired = db::parse_rfc3339_epoch_ms(cooldown_until)
-                .is_ok_and(|until_ms| now_ms < until_ms);
+            let is_unexpired =
+                db::parse_rfc3339_epoch_ms(cooldown_until).is_ok_and(|until_ms| now_ms < until_ms);
             let cleared_from = if is_unexpired { "cooldown" } else { "probing" };
             let reason = if args.reset_health {
                 "reset_health"
@@ -1155,7 +1166,11 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
         args.node.as_deref(),
     );
     let mut provider_list: Vec<&ProviderRow> = pool.providers.values().collect();
-    provider_list.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.provider_id.cmp(&b.provider_id)));
+    provider_list.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.provider_id.cmp(&b.provider_id))
+    });
     let providers: Vec<Value> = provider_list
         .into_iter()
         .map(|p| {
@@ -1379,12 +1394,7 @@ fn role_not_configured_error(state_dir: &Path, run_id: &str, role_name: &str) ->
     )
 }
 
-fn holder_conflict_error(
-    holder_id: &str,
-    actor_id: &str,
-    rid: &str,
-    lease_id: &str,
-) -> VlvError {
+fn holder_conflict_error(holder_id: &str, actor_id: &str, rid: &str, lease_id: &str) -> VlvError {
     VlvError::conflict(
         format!(
             "node {holder_id} already holds lease {lease_id} on resource {rid:?} (no new leases were acquired); retry without that resource for any remaining resources, or release the existing lease via resource release (--for {holder_id} --as {actor_id}, plus --attempt <n> for non-root) first"
@@ -1445,11 +1455,7 @@ fn blocking_holders(pool: &PoolState, res: &ResourceRow, eff: &EffectiveResource
     holders
 }
 
-fn cooldown_blocked_error(
-    res: &ResourceRow,
-    eff: &EffectiveResource,
-    is_select: bool,
-) -> VlvError {
+fn cooldown_blocked_error(res: &ResourceRow, eff: &EffectiveResource, is_select: bool) -> VlvError {
     if is_select {
         VlvError::rule_rejected(
             RuleCode::ResourceExhausted,
@@ -1610,14 +1616,7 @@ fn capacity_blocker(
     BundleBlocker {
         cause,
         resource_id: res.resource_id.clone(),
-        error: capacity_blocked_error(
-            state_dir,
-            run_id,
-            res,
-            eff,
-            holders.clone(),
-            is_select,
-        ),
+        error: capacity_blocked_error(state_dir, run_id, res, eff, holders.clone(), is_select),
         holders,
         cooldown_until: None,
         remaining_ms: None,
@@ -1645,8 +1644,8 @@ fn evaluate_bundle(
             deduped_ids.push(id.clone());
         }
     }
-    let rem_ceil_ms = remaining_wait.as_millis()
-        + u128::from(remaining_wait.subsec_nanos() % 1_000_000 > 0);
+    let rem_ceil_ms =
+        remaining_wait.as_millis() + u128::from(remaining_wait.subsec_nanos() % 1_000_000 > 0);
 
     for rid in &deduped_ids {
         if !pool.resources.contains_key(rid) {
@@ -1683,8 +1682,8 @@ fn evaluate_bundle(
         if eff.health != ResourceHealth::Cooldown {
             continue;
         }
-        let within_budget = (eff.remaining_ms as u128) <= rem_ceil_ms
-            || (waited_any && remaining_wait.is_zero());
+        let within_budget =
+            (eff.remaining_ms as u128) <= rem_ceil_ms || (waited_any && remaining_wait.is_zero());
         if !within_budget {
             fatal_cooldowns.push(cooldown_blocker(res, eff, is_select));
         }
@@ -1722,7 +1721,9 @@ fn evaluate_bundle(
             continue;
         }
         if eff.available_slots == 0 {
-            blockers.push(capacity_blocker(state_dir, pool, run_id, res, eff, is_select));
+            blockers.push(capacity_blocker(
+                state_dir, pool, run_id, res, eff, is_select,
+            ));
             continue;
         }
         for scope in &eff.probing_scopes {
@@ -1971,7 +1972,15 @@ fn evaluate_select<'a>(
     exclude: &[String],
     exclude_model: &[String],
     now_ms: i64,
-) -> Result<(Option<&'a ResourceRow>, Vec<Value>, Option<String>, OnExhausted), VlvError> {
+) -> Result<
+    (
+        Option<&'a ResourceRow>,
+        Vec<Value>,
+        Option<String>,
+        OnExhausted,
+    ),
+    VlvError,
+> {
     let Some(role) = pool.roles.get(role_name) else {
         return Err(role_not_configured_error(state_dir, run_id, role_name));
     };
@@ -1986,15 +1995,9 @@ fn evaluate_select<'a>(
             skipped.push(json!({"resource_id": pref_id, "reason": "not_found"}));
             continue;
         };
-        if let Some(reason) = candidate_filter_reason(
-            pool,
-            role,
-            role_name,
-            min_rank,
-            res,
-            exclude,
-            exclude_model,
-        ) {
+        if let Some(reason) =
+            candidate_filter_reason(pool, role, role_name, min_rank, res, exclude, exclude_model)
+        {
             skipped.push(json!({"resource_id": pref_id, "reason": reason}));
             continue;
         }
@@ -2604,12 +2607,7 @@ fn acquire_wait(
                     runner.before_write();
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     let write_eval = eval_acquire_wait_tx(
-                        &tx,
-                        state_dir,
-                        actor_id,
-                        &args,
-                        deadline,
-                        waited_any,
+                        &tx, state_dir, actor_id, &args, deadline, waited_any,
                     )?;
                     match write_eval.decision {
                         BundleStatus::Ready {
@@ -2751,14 +2749,8 @@ fn select_wait(
                 SelectOutcome::Ready(_) => {
                     runner.before_write();
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    let write_eval = eval_select_wait_tx(
-                        &tx,
-                        state_dir,
-                        actor_id,
-                        &args,
-                        deadline,
-                        waited_any,
-                    )?;
+                    let write_eval =
+                        eval_select_wait_tx(&tx, state_dir, actor_id, &args, deadline, waited_any)?;
                     match write_eval.outcome {
                         SelectOutcome::Ready(ready) => {
                             let now_str = db::format_epoch_ms_rfc3339(write_eval.now_ms);
@@ -3301,9 +3293,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::model::{
-        AskArgs, CancelArgs, InitArgs, ResumeArgs, SpawnArgs,
-    };
+    use crate::model::{AskArgs, CancelArgs, InitArgs, ResumeArgs, SpawnArgs};
 
     struct UnitEnv {
         dir: tempfile::TempDir,
@@ -3682,7 +3672,10 @@ mod tests {
         env.release(&blocker, &["heavy-build"]);
         proceed_tx.send(()).unwrap();
 
-        let out = handle.join().unwrap().expect("waiter acquires after release");
+        let out = handle
+            .join()
+            .unwrap()
+            .expect("waiter acquires after release");
         assert_eq!(out.command, "resource acquire");
         assert_eq!(out.data["holder_node_id"], waiter);
         assert_eq!(out.data["leases"].as_array().unwrap().len(), 1);
@@ -3876,7 +3869,10 @@ mod tests {
         )
         .unwrap();
         proceed_tx.send(()).unwrap();
-        let err = handle.join().unwrap().expect_err("reclaimed attempt conflicts");
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("reclaimed attempt conflicts");
         assert_eq!(err.code(), "CONFLICT");
         assert!(env.lease_rows(&reclaimed).is_empty());
 
@@ -3904,7 +3900,10 @@ mod tests {
         )
         .unwrap();
         proceed_tx.send(()).unwrap();
-        let err = handle.join().unwrap().expect_err("cancelled holder rejected");
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("cancelled holder rejected");
         assert_eq!(err.code(), "INVALID_STATUS");
         assert!(env.lease_rows(&cancelled).is_empty());
     }
@@ -4005,13 +4004,7 @@ mod tests {
         let mut runner = test_runner(timeout_ms, 10);
         runner.seams.before_sleep = Some(sleep_hook);
         runner.seams.before_write = Some(write_hook);
-        let handle = spawn_acquire_wait(
-            &env,
-            waiter.clone(),
-            vec!["model-a".into()],
-            None,
-            runner,
-        );
+        let handle = spawn_acquire_wait(&env, waiter.clone(), vec!["model-a".into()], None, runner);
 
         sleep_entered_rx
             .recv_timeout(Duration::from_secs(5))
@@ -4336,13 +4329,8 @@ mod tests {
         let (entered_rx, proceed_tx, hook) = controllable_hook();
         let mut runner = test_runner(3000, 10);
         runner.seams.before_sleep = Some(hook);
-        let handle = spawn_select_wait(
-            &env,
-            "worker_fallback",
-            waiter.clone(),
-            &["slot-a"],
-            runner,
-        );
+        let handle =
+            spawn_select_wait(&env, "worker_fallback", waiter.clone(), &["slot-a"], runner);
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("compatible fallback waits on slot-a");
@@ -4373,13 +4361,7 @@ mod tests {
         let (entered_rx, proceed_tx, hook) = controllable_hook();
         let mut runner = test_runner(4000, 10);
         runner.seams.before_sleep = Some(hook);
-        let handle = spawn_acquire_wait(
-            &env,
-            waiter.clone(),
-            vec!["model-a".into()],
-            None,
-            runner,
-        );
+        let handle = spawn_acquire_wait(&env, waiter.clone(), vec!["model-a".into()], None, runner);
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("cooldown observed as waitable preflight");
@@ -4387,7 +4369,10 @@ mod tests {
         env.expire_cooldowns();
         proceed_tx.send(()).unwrap();
 
-        let out = handle.join().unwrap().expect("acquires once cooldown expires");
+        let out = handle
+            .join()
+            .unwrap()
+            .expect("acquires once cooldown expires");
         assert_eq!(out.data["leases"].as_array().unwrap().len(), 1);
         assert_eq!(env.lease_rows(&waiter), vec!["model-a".to_owned()]);
         assert_eq!(env.cooldown_health_state(), vec!["probing".to_owned()]);
@@ -4407,7 +4392,10 @@ mod tests {
     fn duration_parser_validates_composite_and_rejects_bad_inputs() {
         assert_eq!(parse_duration_ms("90s").unwrap(), 90_000);
         assert_eq!(parse_duration_ms("30m").unwrap(), 1_800_000);
-        assert_eq!(parse_duration_ms("2h22m").unwrap(), (2 * 3600 + 22 * 60) * 1000);
+        assert_eq!(
+            parse_duration_ms("2h22m").unwrap(),
+            (2 * 3600 + 22 * 60) * 1000
+        );
         assert_eq!(parse_duration_ms("1d12h").unwrap(), 36 * 3_600_000);
         for bad in ["", "0s", "-5m", "1h2h", "abc", "10", "10x", " 5m"] {
             assert_eq!(

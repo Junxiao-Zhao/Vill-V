@@ -756,7 +756,9 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
                             .and_then(Value::as_str)
                             .or(top_holder)
                         {
-                            *active_leases_by_holder.entry(holder.to_owned()).or_default() += 1;
+                            *active_leases_by_holder
+                                .entry(holder.to_owned())
+                                .or_default() += 1;
                             if open_claim_nodes.contains(holder) {
                                 leased_holders.insert(holder.to_owned());
                             }
@@ -778,7 +780,9 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
                 if let Some(leases) = e.data.get("leases").and_then(Value::as_array) {
                     for l in leases {
                         if let Some(holder) = l.get("holder_node_id").and_then(Value::as_str) {
-                            let cur = active_leases_by_holder.entry(holder.to_owned()).or_default();
+                            let cur = active_leases_by_holder
+                                .entry(holder.to_owned())
+                                .or_default();
                             *cur = cur.saturating_sub(1);
                         }
                         if let Some(rid) = l.get("resource_id").and_then(Value::as_str) {

@@ -167,10 +167,16 @@ impl Command {
             } => ("resource select", resource::cmd_select(state, actor, args)),
             Self::Resource {
                 command: ResourceCommand::Acquire(args),
-            } => ("resource acquire", resource::cmd_acquire(state, actor, args)),
+            } => (
+                "resource acquire",
+                resource::cmd_acquire(state, actor, args),
+            ),
             Self::Resource {
                 command: ResourceCommand::Release(args),
-            } => ("resource release", resource::cmd_release(state, actor, args)),
+            } => (
+                "resource release",
+                resource::cmd_release(state, actor, args),
+            ),
             Self::Resource {
                 command: ResourceCommand::Cooldown(args),
             } => (
@@ -179,7 +185,10 @@ impl Command {
             ),
             Self::Resource {
                 command: ResourceCommand::Recover(args),
-            } => ("resource recover", resource::cmd_recover(state, actor, args)),
+            } => (
+                "resource recover",
+                resource::cmd_recover(state, actor, args),
+            ),
         }
     }
 }

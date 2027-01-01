@@ -226,7 +226,16 @@ fn policy_validation_root_gate_and_active_lease_protection() {
 
     // Non-root cannot set policy
     c.err_stdin(
-        &["resource", "set", "--file", "-", "--as", &child, "--attempt", &attempt],
+        &[
+            "resource",
+            "set",
+            "--file",
+            "-",
+            "--as",
+            &child,
+            "--attempt",
+            &attempt,
+        ],
         &sample_policy().to_string(),
         3,
         "GUARDRAIL_VIOLATION",
@@ -275,7 +284,9 @@ fn policy_validation_root_gate_and_active_lease_protection() {
     assert_eq!(set["role_count"], 2);
 
     // Acquire lease on mr-slot
-    c.ok(&["resource", "acquire", "mr-slot", "--for", &child, "--as", &root]);
+    c.ok(&[
+        "resource", "acquire", "mr-slot", "--for", &child, "--as", &root,
+    ]);
 
     // Attempting to remove mr-slot while leased fails with CONFLICT (exit 5)
     let without_mr = json!({
@@ -308,7 +319,15 @@ fn policy_validation_root_gate_and_active_lease_protection() {
     assert_eq!(st["resources"][0]["health"], "cooldown");
 
     let reset = c.ok_stdin(
-        &["resource", "set", "--file", "-", "--reset-health", "--as", &root],
+        &[
+            "resource",
+            "set",
+            "--file",
+            "-",
+            "--reset-health",
+            "--as",
+            &root,
+        ],
         &sample_policy().to_string(),
     );
     assert_eq!(reset["cleared_cooldowns"], 1);
@@ -342,33 +361,80 @@ fn scenario_1_cross_subtree_global_wip_cap_and_run_active_nodes() {
         .unwrap()
         .to_string();
 
-    let w1 = c.ok(&["spawn", &lead_a, "--goal", "w1", "--as", &lead_a, "--attempt", &att_a])
-        ["node_id"]
+    let w1 = c.ok(&[
+        "spawn",
+        &lead_a,
+        "--goal",
+        "w1",
+        "--as",
+        &lead_a,
+        "--attempt",
+        &att_a,
+    ])["node_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let w2 = c.ok(&["spawn", &lead_b, "--goal", "w2", "--as", &lead_b, "--attempt", &att_b])
-        ["node_id"]
+    let w2 = c.ok(&[
+        "spawn",
+        &lead_b,
+        "--goal",
+        "w2",
+        "--as",
+        &lead_b,
+        "--attempt",
+        &att_b,
+    ])["node_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let w3 = c.ok(&["spawn", &lead_b, "--goal", "w3", "--as", &lead_b, "--attempt", &att_b])
-        ["node_id"]
+    let w3 = c.ok(&[
+        "spawn",
+        &lead_b,
+        "--goal",
+        "w3",
+        "--as",
+        &lead_b,
+        "--attempt",
+        &att_b,
+    ])["node_id"]
         .as_str()
         .unwrap()
         .to_owned();
 
     // Pre-dispatch acquisition from sibling subtrees against shared global-worker (capacity 2)
     c.ok(&[
-        "resource", "acquire", "global-worker", "--for", &w1, "--as", &lead_a, "--attempt", &att_a,
+        "resource",
+        "acquire",
+        "global-worker",
+        "--for",
+        &w1,
+        "--as",
+        &lead_a,
+        "--attempt",
+        &att_a,
     ]);
     c.ok(&[
-        "resource", "acquire", "global-worker", "--for", &w2, "--as", &lead_b, "--attempt", &att_b,
+        "resource",
+        "acquire",
+        "global-worker",
+        "--for",
+        &w2,
+        "--as",
+        &lead_b,
+        "--attempt",
+        &att_b,
     ]);
     // 3rd worker across subtrees hits CAPACITY_EXHAUSTED
     let err = c.err(
         &[
-            "resource", "acquire", "global-worker", "--for", &w3, "--as", &lead_b, "--attempt",
+            "resource",
+            "acquire",
+            "global-worker",
+            "--for",
+            &w3,
+            "--as",
+            &lead_b,
+            "--attempt",
             &att_b,
         ],
         3,
@@ -411,39 +477,100 @@ fn scenario_2_quota_group_cooldown_and_probing_cap_one_anti_thundering_herd() {
 
     // Strict duration / timestamp validation
     c.err(
-        &["resource", "cooldown", "fast-worker", "--for", "0s", "--reason", "bad", "--as", &w1, "--attempt", &att1],
+        &[
+            "resource",
+            "cooldown",
+            "fast-worker",
+            "--for",
+            "0s",
+            "--reason",
+            "bad",
+            "--as",
+            &w1,
+            "--attempt",
+            &att1,
+        ],
         2,
         "USAGE_ERROR",
     );
     c.err(
-        &["resource", "cooldown", "fast-worker", "--until", "2020-01-01T00:00:00Z", "--reason", "past", "--as", &w1, "--attempt", &att1],
+        &[
+            "resource",
+            "cooldown",
+            "fast-worker",
+            "--until",
+            "2020-01-01T00:00:00Z",
+            "--reason",
+            "past",
+            "--as",
+            &w1,
+            "--attempt",
+            &att1,
+        ],
         2,
         "USAGE_ERROR",
     );
     c.err(
-        &["resource", "cooldown", "fast-worker", "--reason", "missing time", "--as", &w1, "--attempt", &att1],
+        &[
+            "resource",
+            "cooldown",
+            "fast-worker",
+            "--reason",
+            "missing time",
+            "--as",
+            &w1,
+            "--attempt",
+            &att1,
+        ],
         2,
         "USAGE_ERROR",
     );
 
     // Cooldown fast-worker with --scope auto -> cools shared quota_group "family-a" (both fast-worker and strong-a)
     let cd = c.ok(&[
-        "resource", "cooldown", "fast-worker", "--for", "2h22m", "--reason", "429 quota", "--as",
-        &w1, "--attempt", &att1,
+        "resource",
+        "cooldown",
+        "fast-worker",
+        "--for",
+        "2h22m",
+        "--reason",
+        "429 quota",
+        "--as",
+        &w1,
+        "--attempt",
+        &att1,
     ]);
     assert_eq!(cd["scope_type"], "quota_group");
     assert_eq!(cd["scope_id"], "family-a");
 
     // Both fast-worker and strong-a are in cooldown
     c.err(
-        &["resource", "acquire", "strong-a", "--as", &w2, "--attempt", &att2],
+        &[
+            "resource",
+            "acquire",
+            "strong-a",
+            "--as",
+            &w2,
+            "--attempt",
+            &att2,
+        ],
         3,
         "RESOURCE_COOLDOWN",
     );
 
     // Non-root cannot recover unexpired cooldown
     c.err(
-        &["resource", "recover", "family-a", "--scope", "quota-group", "--as", &w1, "--attempt", &att1],
+        &[
+            "resource",
+            "recover",
+            "family-a",
+            "--scope",
+            "quota-group",
+            "--as",
+            &w1,
+            "--attempt",
+            &att1,
+        ],
         3,
         "GUARDRAIL_VIOLATION",
     );
@@ -477,29 +604,69 @@ fn scenario_2_quota_group_cooldown_and_probing_cap_one_anti_thundering_herd() {
     assert_eq!(strong["effective_capacity"], 1);
 
     // Worker 1 acquires 1 probe lease on fast-worker -> succeeds
-    c.ok(&["resource", "acquire", "fast-worker", "--as", &w1, "--attempt", &att1]);
+    c.ok(&[
+        "resource",
+        "acquire",
+        "fast-worker",
+        "--as",
+        &w1,
+        "--attempt",
+        &att1,
+    ]);
     // Worker 2 tries strong-a in the SAME probing quota_group -> blocked (cap=1 across scope!)
     c.err(
-        &["resource", "acquire", "strong-a", "--as", &w2, "--attempt", &att2],
+        &[
+            "resource",
+            "acquire",
+            "strong-a",
+            "--as",
+            &w2,
+            "--attempt",
+            &att2,
+        ],
         3,
         "CAPACITY_EXHAUSTED",
     );
 
     // Non-root CAN recover once in probing state!
     let rec = c.ok(&[
-        "resource", "recover", "fast-worker", "--reason", "probe succeeded", "--as", &w1,
-        "--attempt", &att1,
+        "resource",
+        "recover",
+        "fast-worker",
+        "--reason",
+        "probe succeeded",
+        "--as",
+        &w1,
+        "--attempt",
+        &att1,
     ]);
     assert_eq!(rec["cleared_from"], "probing");
     assert_eq!(rec["health_state"], "available");
 
     // Full capacity restored -> Worker 2 can now acquire strong-a
-    c.ok(&["resource", "acquire", "strong-a", "--as", &w2, "--attempt", &att2]);
+    c.ok(&[
+        "resource",
+        "acquire",
+        "strong-a",
+        "--as",
+        &w2,
+        "--attempt",
+        &att2,
+    ]);
 
     // Regression M1: explicit --scope resource cooldown on a resource with quota_group is cleared by default --scope auto recover
     c.ok(&[
-        "resource", "cooldown", "fast-worker", "--scope", "resource", "--for", "1h", "--reason",
-        "single resource limit", "--as", &root,
+        "resource",
+        "cooldown",
+        "fast-worker",
+        "--scope",
+        "resource",
+        "--for",
+        "1h",
+        "--reason",
+        "single resource limit",
+        "--as",
+        &root,
     ]);
     let rec_m1 = c.ok(&["resource", "recover", "fast-worker", "--as", &root]);
     assert_eq!(rec_m1["scope_type"], "resource");
@@ -510,11 +677,28 @@ fn scenario_2_quota_group_cooldown_and_probing_cap_one_anti_thundering_herd() {
 
     // Regression M2: resource set --reset-health emits resource_recovered so trace closes cooldown_intervals
     c.ok(&[
-        "resource", "cooldown", "strong-b", "--scope", "resource", "--for", "1h", "--reason",
-        "reset test", "--as", &root,
+        "resource",
+        "cooldown",
+        "strong-b",
+        "--scope",
+        "resource",
+        "--for",
+        "1h",
+        "--reason",
+        "reset test",
+        "--as",
+        &root,
     ]);
     c.ok_stdin(
-        &["resource", "set", "--file", "-", "--reset-health", "--as", &root],
+        &[
+            "resource",
+            "set",
+            "--file",
+            "-",
+            "--reset-health",
+            "--as",
+            &root,
+        ],
         &sample_policy().to_string(),
     );
     let tr_m2 = c.ok(&["trace", "--run", &run]);
@@ -552,8 +736,17 @@ fn scenario_3_atomic_select_also_and_terminal_auto_release() {
 
     // Atomic select --acquire --also mr-slot for pending child n_done
     let sel = c.ok(&[
-        "resource", "select", "--role", "implementer", "--acquire", "--for", &n_done, "--also",
-        "mr-slot", "--as", &root,
+        "resource",
+        "select",
+        "--role",
+        "implementer",
+        "--acquire",
+        "--for",
+        &n_done,
+        "--also",
+        "mr-slot",
+        "--as",
+        &root,
     ]);
     assert_eq!(sel["selected"]["resource_id"], "fast-worker");
     assert_eq!(sel["leases"].as_array().unwrap().len(), 2);
@@ -561,8 +754,17 @@ fn scenario_3_atomic_select_also_and_terminal_auto_release() {
     // Second child requesting --also mr-slot fails atomically (zero leases written for n_fail!)
     c.err(
         &[
-            "resource", "select", "--role", "implementer", "--acquire", "--for", &n_fail, "--also",
-            "mr-slot", "--as", &root,
+            "resource",
+            "select",
+            "--role",
+            "implementer",
+            "--acquire",
+            "--for",
+            &n_fail,
+            "--also",
+            "mr-slot",
+            "--as",
+            &root,
         ],
         3,
         "RESOURCE_EXHAUSTED",
@@ -576,23 +778,50 @@ fn scenario_3_atomic_select_also_and_terminal_auto_release() {
         .unwrap()
         .to_string();
     let rep = c.ok(&[
-        "report", &n_done, "--status", "done", "--summary", "finished", "--attempt", &att_done,
-        "--contract-version", "1", "--as", &n_done,
+        "report",
+        &n_done,
+        "--status",
+        "done",
+        "--summary",
+        "finished",
+        "--attempt",
+        &att_done,
+        "--contract-version",
+        "1",
+        "--as",
+        &n_done,
     ]);
     assert_eq!(rep["released_leases"].as_array().unwrap().len(), 2);
 
     // Now n_fail can acquire mr-slot + heavy-build, explicitly release heavy-build, then fail -> mr-slot auto-released!
     c.ok(&[
-        "resource", "acquire", "mr-slot", "heavy-build", "--for", &n_fail, "--as", &root,
+        "resource",
+        "acquire",
+        "mr-slot",
+        "heavy-build",
+        "--for",
+        &n_fail,
+        "--as",
+        &root,
     ]);
-    let rel = c.ok(&["resource", "release", "heavy-build", "--for", &n_fail, "--as", &root]);
+    let rel = c.ok(&[
+        "resource",
+        "release",
+        "heavy-build",
+        "--for",
+        &n_fail,
+        "--as",
+        &root,
+    ]);
     assert_eq!(rel["released_leases"].as_array().unwrap().len(), 1);
 
     let failed = c.ok(&["fail", &n_fail, "--reason", "crashed", "--as", &root]);
     assert_eq!(failed["released_leases"].as_array().unwrap().len(), 1);
 
     // n_cancel acquires mr-slot, then root cancels -> auto-released!
-    c.ok(&["resource", "acquire", "mr-slot", "--for", &n_cancel, "--as", &root]);
+    c.ok(&[
+        "resource", "acquire", "mr-slot", "--for", &n_cancel, "--as", &root,
+    ]);
     let cancelled = c.ok(&["cancel", &n_cancel, "--reason", "aborted", "--as", &root]);
     assert_eq!(cancelled["released_leases"].as_array().unwrap().len(), 1);
 
@@ -623,7 +852,11 @@ fn scenario_4_role_capability_floor_and_heterogeneous_exclusion() {
         .collect();
     assert_eq!(
         skipped1,
-        vec!["provider_disabled", "provider_denylist", "scarce_disallowed"]
+        vec![
+            "provider_disabled",
+            "provider_denylist",
+            "scarce_disallowed"
+        ]
     );
 
     // Exclude strong-a's model for heterogeneous review -> selects strong-b
@@ -690,8 +923,7 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         &["resource", "set", "--file", "-", "--as", &root4],
         &sample_policy().to_string(),
     );
-    let leased_leaf = c4.ok(&["spawn", &root4, "--goal", "leased leaf", "--as", &root4])
-        ["node_id"]
+    let leased_leaf = c4.ok(&["spawn", &root4, "--goal", "leased leaf", "--as", &root4])["node_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -702,25 +934,64 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         .to_owned();
 
     c4.ok(&[
-        "resource", "acquire", "mr-slot", "--for", &leased_leaf, "--as", &root4,
+        "resource",
+        "acquire",
+        "mr-slot",
+        "--for",
+        &leased_leaf,
+        "--as",
+        &root4,
     ]);
-    let att_l = c4.ok(&["resume", &leased_leaf, "--attempt", "0", "--as", &leased_leaf])["attempt"]
+    let att_l = c4.ok(&[
+        "resume",
+        &leased_leaf,
+        "--attempt",
+        "0",
+        "--as",
+        &leased_leaf,
+    ])["attempt"]
         .as_u64()
         .unwrap()
         .to_string();
     c4.ok(&[
-        "report", &leased_leaf, "--status", "done", "--summary", "ok", "--attempt", &att_l,
-        "--contract-version", "1", "--as", &leased_leaf,
+        "report",
+        &leased_leaf,
+        "--status",
+        "done",
+        "--summary",
+        "ok",
+        "--attempt",
+        &att_l,
+        "--contract-version",
+        "1",
+        "--as",
+        &leased_leaf,
     ]);
 
-    let att_u = c4.ok(&["resume", &unleased_leaf, "--attempt", "0", "--as", &unleased_leaf])
-        ["attempt"]
+    let att_u = c4.ok(&[
+        "resume",
+        &unleased_leaf,
+        "--attempt",
+        "0",
+        "--as",
+        &unleased_leaf,
+    ])["attempt"]
         .as_u64()
         .unwrap()
         .to_string();
     c4.ok(&[
-        "report", &unleased_leaf, "--status", "done", "--summary", "ok", "--attempt", &att_u,
-        "--contract-version", "1", "--as", &unleased_leaf,
+        "report",
+        &unleased_leaf,
+        "--status",
+        "done",
+        "--summary",
+        "ok",
+        "--attempt",
+        &att_u,
+        "--contract-version",
+        "1",
+        "--as",
+        &unleased_leaf,
     ]);
 
     c4.ok(&[
@@ -751,7 +1022,13 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     assert_eq!(mr_stats["cooldown_count"], 1);
 
     let html_path = c4.dir.path().join("trace.html");
-    c4.ok(&["trace", "--run", &run4, "--html", html_path.to_str().unwrap()]);
+    c4.ok(&[
+        "trace",
+        "--run",
+        &run4,
+        "--html",
+        html_path.to_str().unwrap(),
+    ]);
     let html = std::fs::read_to_string(&html_path).unwrap();
     assert!(html.contains("Resource Pools"));
 
@@ -779,21 +1056,29 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     c3.ok(&["next"]);
     let st3 = c3.ok(&["resource", "status"]);
     assert_eq!(st3["resources"].as_array().unwrap().len(), 0);
-    c3.err(&["resource", "status", "--resource", "missing"], 4, "NOT_FOUND");
+    c3.err(
+        &["resource", "status", "--resource", "missing"],
+        4,
+        "NOT_FOUND",
+    );
     let (code3, env3) = c3.run(&["trace", "--run", "run1"], None);
     assert_eq!(code3, 0);
     assert_eq!(env3["data"]["source"]["schema_version"], 3);
     assert_eq!(env3["data"]["resources"].as_array().unwrap().len(), 0);
     // Writes against v3 are still rejected
-    c3.err(&["spawn", "n1", "--goal", "nope", "--as", "n1"], 3, "UNSUPPORTED_SCHEMA_VERSION");
+    c3.err(
+        &["spawn", "n1", "--goal", "nope", "--as", "n1"],
+        3,
+        "UNSUPPORTED_SCHEMA_VERSION",
+    );
 
     // 3. Verify reflexivity compare.py handles both v3 and v4 traces cleanly
     let trace3_path = c4.dir.path().join("trace_v3.json");
     let trace4_path = c4.dir.path().join("trace_v4.json");
     std::fs::write(&trace3_path, serde_json::to_vec(&env3).unwrap()).unwrap();
     std::fs::write(&trace4_path, serde_json::to_vec(&env4).unwrap()).unwrap();
-    let compare_script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("skills/reflexivity/scripts/compare.py");
+    let compare_script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/reflexivity/scripts/compare.py");
     let py = Command::new("python3")
         .arg(&compare_script)
         .arg(&trace3_path)
@@ -809,8 +1094,8 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     assert_eq!(compared.as_array().unwrap().len(), 2);
 
     // 4. Verify reflexivity dfg.py handles v3/v4 trace JSONs, --html non-overwrite, P90, and malformed inputs
-    let dfg_script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("skills/reflexivity/scripts/dfg.py");
+    let dfg_script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/reflexivity/scripts/dfg.py");
     let dfg_json = Command::new("python3")
         .arg(&dfg_script)
         .arg(&trace3_path)
@@ -826,8 +1111,18 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     assert_eq!(dfg_val["meta"]["source_count"], 2);
     assert_eq!(dfg_val["meta"]["v3_sources"], 1);
     assert_eq!(dfg_val["meta"]["v4_sources"], 1);
-    assert!(dfg_val["cohorts"]["all"]["node"]["event_count"].as_u64().unwrap() > 0);
-    assert!(dfg_val["cohorts"]["v4"]["actor"]["event_count"].as_u64().unwrap() > 0);
+    assert!(
+        dfg_val["cohorts"]["all"]["node"]["event_count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        dfg_val["cohorts"]["v4"]["actor"]["event_count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
 
     let dfg_html = c4.dir.path().join("dfg.html");
     let html_out = Command::new("python3")
@@ -853,7 +1148,10 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         .arg(&dfg_html)
         .output()
         .unwrap();
-    assert!(!html_dup.status.success(), "dfg.py --html must refuse to overwrite existing files");
+    assert!(
+        !html_dup.status.success(),
+        "dfg.py --html must refuse to overwrite existing files"
+    );
 
     // Nearest-rank P90 on 2-sample [1s, 31s] + malformed event/ID boundary validation
     let p90_trace = c4.dir.path().join("p90_trace.json");
@@ -867,8 +1165,16 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         ]}}"#,
     )
     .unwrap();
-    let p90_out = Command::new("python3").arg(&dfg_script).arg(&p90_trace).output().unwrap();
-    assert!(p90_out.status.success(), "dfg.py p90 failed: {}", String::from_utf8_lossy(&p90_out.stderr));
+    let p90_out = Command::new("python3")
+        .arg(&dfg_script)
+        .arg(&p90_trace)
+        .output()
+        .unwrap();
+    assert!(
+        p90_out.status.success(),
+        "dfg.py p90 failed: {}",
+        String::from_utf8_lossy(&p90_out.stderr)
+    );
     let p90_val: Value = serde_json::from_slice(&p90_out.stdout).unwrap();
     let e = &p90_val["cohorts"]["all"]["node"]["edges"][0];
     assert_eq!(e["median_s"], 16.0);
@@ -876,10 +1182,17 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
 
     let bad_trace = c4.dir.path().join("bad_trace.json");
     std::fs::write(&bad_trace, r#"{"command":"trace","ok":true,"data":{"source":{"schema_version":4},"events":[{"event_seq":1,"node_id":["bad"],"event_type":"node_spawned","created_at":"2026-12-23T00:00:00Z"}]}}"#).unwrap();
-    let bad_out = Command::new("python3").arg(&dfg_script).arg(&bad_trace).output().unwrap();
+    let bad_out = Command::new("python3")
+        .arg(&dfg_script)
+        .arg(&bad_trace)
+        .output()
+        .unwrap();
     assert!(!bad_out.status.success());
     let bad_err = String::from_utf8_lossy(&bad_out.stderr);
-    assert!(bad_err.contains("malformed event at index 0"), "unexpected stderr: {bad_err}");
+    assert!(
+        bad_err.contains("malformed event at index 0"),
+        "unexpected stderr: {bad_err}"
+    );
 }
 
 #[cfg(unix)]
@@ -961,7 +1274,12 @@ fn orthogonal_model_and_provider_priority_expansion() {
     let providers = st["providers"].as_array().unwrap();
     let prios: Vec<(&str, i64)> = providers
         .iter()
-        .map(|p| (p["provider_id"].as_str().unwrap(), p["priority"].as_i64().unwrap()))
+        .map(|p| {
+            (
+                p["provider_id"].as_str().unwrap(),
+                p["priority"].as_i64().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(
         prios,
@@ -1000,11 +1318,27 @@ fn orthogonal_model_and_provider_priority_expansion() {
 
     // Equal-priority peers (prov-tie-a == prov-tie-b == 15) balance dynamically by headroom / active leases
     let t1 = c.ok(&[
-        "resource", "select", "--role", "tie_only", "--acquire", "--for", &n2, "--as", "n1",
+        "resource",
+        "select",
+        "--role",
+        "tie_only",
+        "--acquire",
+        "--for",
+        &n2,
+        "--as",
+        "n1",
     ]);
     assert_eq!(t1["selected"]["resource_id"], "tie-a-m2");
     let t2 = c.ok(&[
-        "resource", "select", "--role", "tie_only", "--acquire", "--for", &n3, "--as", "n1",
+        "resource",
+        "select",
+        "--role",
+        "tie_only",
+        "--acquire",
+        "--for",
+        &n3,
+        "--as",
+        "n1",
     ]);
     assert_eq!(t2["selected"]["resource_id"], "tie-b-m2");
     c.ok(&["resource", "release", "--all", "--for", &n2, "--as", "n1"]);
@@ -1012,12 +1346,28 @@ fn orthogonal_model_and_provider_priority_expansion() {
 
     // Strictly higher-priority provider (10 < 20) still wins even when partially loaded
     let h1 = c.ok(&[
-        "resource", "select", "--role", "review", "--acquire", "--for", &n2, "--as", "n1",
+        "resource",
+        "select",
+        "--role",
+        "review",
+        "--acquire",
+        "--for",
+        &n2,
+        "--as",
+        "n1",
     ]);
     assert_eq!(h1["selected"]["resource_id"], "high-m1");
     assert_eq!(h1["recommended_effort"], json!("medium"));
     let h2 = c.ok(&[
-        "resource", "select", "--role", "review", "--acquire", "--for", &n3, "--as", "n1",
+        "resource",
+        "select",
+        "--role",
+        "review",
+        "--acquire",
+        "--for",
+        &n3,
+        "--as",
+        "n1",
     ]);
     assert_eq!(h2["selected"]["resource_id"], "high-m1");
     c.ok(&["resource", "release", "--all", "--for", &n2, "--as", "n1"]);
@@ -1025,8 +1375,17 @@ fn orthogonal_model_and_provider_priority_expansion() {
 
     // Cooling down prov-high automatically fails over to low-m1 (same model!)
     c.ok(&[
-        "resource", "cooldown", "prov-high", "--scope", "provider",
-        "--for", "30m", "--reason", "quota", "--as", "n1",
+        "resource",
+        "cooldown",
+        "prov-high",
+        "--scope",
+        "provider",
+        "--for",
+        "30m",
+        "--reason",
+        "quota",
+        "--as",
+        "n1",
     ]);
     let s2 = c.ok(&["resource", "select", "--role", "review"]);
     assert_eq!(s2["selected"]["resource_id"], "low-m1");
@@ -1037,7 +1396,15 @@ fn orthogonal_model_and_provider_priority_expansion() {
     flipped["providers"]["prov-high"]["priority"] = json!(30);
     flipped["providers"]["prov-low"]["priority"] = json!(5);
     c.ok_stdin(
-        &["resource", "set", "--file", "-", "--reset-health", "--as", "n1"],
+        &[
+            "resource",
+            "set",
+            "--file",
+            "-",
+            "--reset-health",
+            "--as",
+            "n1",
+        ],
         &serde_json::to_string(&flipped).unwrap(),
     );
     let s3 = c.ok(&["resource", "select", "--role", "review"]);
@@ -1101,14 +1468,23 @@ fn resource_pool_edge_case_regressions() {
 
     // F1: Cooldown timestamps past year 9999 are rejected with USAGE_ERROR (never brick DB)
     c.err(
-        &["resource", "cooldown", "r1", "--for", "9999999d", "--reason", "too far", "--as", "n1"],
+        &[
+            "resource", "cooldown", "r1", "--for", "9999999d", "--reason", "too far", "--as", "n1",
+        ],
         2,
         "USAGE_ERROR",
     );
     c.err(
         &[
-            "resource", "cooldown", "r1", "--until", "9999-12-31T23:59:59.999-12:00",
-            "--reason", "tz overflow", "--as", "n1",
+            "resource",
+            "cooldown",
+            "r1",
+            "--until",
+            "9999-12-31T23:59:59.999-12:00",
+            "--reason",
+            "tz overflow",
+            "--as",
+            "n1",
         ],
         2,
         "USAGE_ERROR",
@@ -1117,8 +1493,17 @@ fn resource_pool_edge_case_regressions() {
 
     // F2a: Provider-scoped cooldown can be recovered via resource ID with --scope auto
     c.ok(&[
-        "resource", "cooldown", "prov-a", "--scope", "provider",
-        "--for", "30m", "--reason", "prov limit", "--as", "n1",
+        "resource",
+        "cooldown",
+        "prov-a",
+        "--scope",
+        "provider",
+        "--for",
+        "30m",
+        "--reason",
+        "prov limit",
+        "--as",
+        "n1",
     ]);
     let rec_prov = c.ok(&["resource", "recover", "r1", "--as", "n1"]);
     assert_eq!(rec_prov["scope_type"], "provider");
@@ -1131,11 +1516,19 @@ fn resource_pool_edge_case_regressions() {
 
     // F2b: Existing resource-scoped cooldown does NOT hijack --scope auto cooldown away from quota_group
     c.ok(&[
-        "resource", "cooldown", "r1", "--scope", "resource",
-        "--for", "5m", "--reason", "single", "--as", "n1",
+        "resource", "cooldown", "r1", "--scope", "resource", "--for", "5m", "--reason", "single",
+        "--as", "n1",
     ]);
     let cd_qg = c.ok(&[
-        "resource", "cooldown", "r1", "--for", "20m", "--reason", "shared 429", "--as", "n1",
+        "resource",
+        "cooldown",
+        "r1",
+        "--for",
+        "20m",
+        "--reason",
+        "shared 429",
+        "--as",
+        "n1",
     ]);
     assert_eq!(cd_qg["scope_type"], "quota_group");
     assert_eq!(cd_qg["scope_id"], "qg-a");
@@ -1143,22 +1536,53 @@ fn resource_pool_edge_case_regressions() {
         c.ok(&["resource", "status", "--resource", "r2"])["resources"][0]["health"],
         "cooldown"
     );
-    c.ok(&["resource", "recover", "r1", "--scope", "resource", "--as", "n1"]);
-    c.ok(&["resource", "recover", "qg-a", "--scope", "quota-group", "--as", "n1"]);
+    c.ok(&[
+        "resource", "recover", "r1", "--scope", "resource", "--as", "n1",
+    ]);
+    c.ok(&[
+        "resource",
+        "recover",
+        "qg-a",
+        "--scope",
+        "quota-group",
+        "--as",
+        "n1",
+    ]);
 
     // F4: select --acquire --also <cooled_slot> reports the blocking slot's cooldown_until as next_cooldown_expiry
     let slot_cd = c.ok(&[
-        "resource", "cooldown", "slot", "--for", "30m", "--reason", "slot busy", "--as", "n1",
+        "resource",
+        "cooldown",
+        "slot",
+        "--for",
+        "30m",
+        "--reason",
+        "slot busy",
+        "--as",
+        "n1",
     ]);
     let slot_until = slot_cd["cooldown_until"].as_str().unwrap().to_owned();
     let (sel_code, sel_env) = c.run(
-        &["resource", "select", "--role", "worker", "--acquire", "--also", "slot", "--as", "n1"],
+        &[
+            "resource",
+            "select",
+            "--role",
+            "worker",
+            "--acquire",
+            "--also",
+            "slot",
+            "--as",
+            "n1",
+        ],
         None,
     );
     assert_eq!(sel_code, 3);
     assert_eq!(sel_env["error"]["code"], "RESOURCE_EXHAUSTED");
     assert_eq!(sel_env["error"]["details"]["blocked_by"], "slot");
-    assert_eq!(sel_env["error"]["details"]["next_cooldown_expiry"], slot_until);
+    assert_eq!(
+        sel_env["error"]["details"]["next_cooldown_expiry"],
+        slot_until
+    );
     c.ok(&["resource", "recover", "slot", "--as", "n1"]);
 
     // F3: Removing a cooled resource/quota_group via resource set (without --reset-health) prunes orphaned cooldowns
@@ -1166,13 +1590,22 @@ fn resource_pool_edge_case_regressions() {
         "resource", "cooldown", "r-old", "--for", "30m", "--reason", "old qg", "--as", "n1",
     ]);
     let mut trimmed = policy.clone();
-    trimmed["resources"].as_object_mut().unwrap().remove("r-old");
+    trimmed["resources"]
+        .as_object_mut()
+        .unwrap()
+        .remove("r-old");
     let set_out = c.ok_stdin(
         &["resource", "set", "--file", "-", "--as", "n1"],
         &serde_json::to_string(&trimmed).unwrap(),
     );
     assert_eq!(set_out["cleared_cooldowns"], 1);
-    assert_eq!(c.ok(&["resource", "status"])["cooldowns"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        c.ok(&["resource", "status"])["cooldowns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     let tr_f3 = c.ok(&["trace", "--run", "run1"]);
     assert_eq!(tr_f3["summary"]["resources"]["active_cooldowns"], 0);
     assert!(tr_f3["summary"]["resources"]["cooldown_intervals"]
@@ -1183,17 +1616,29 @@ fn resource_pool_edge_case_regressions() {
 
     // F5: trace evaluates data.resources[] at snapshot cutoff (deterministic even after cooldown wall-clock expiry)
     c.ok(&[
-        "resource", "cooldown", "r1", "--scope", "resource",
-        "--for", "60ms", "--reason", "short", "--as", "n1",
+        "resource", "cooldown", "r1", "--scope", "resource", "--for", "60ms", "--reason", "short",
+        "--as", "n1",
     ]);
     std::thread::sleep(std::time::Duration::from_millis(90));
     let tr_a = c.ok(&["trace", "--run", "run1"]);
     let tr_b = c.ok(&["trace", "--run", "run1"]);
-    let res_a = tr_a["resources"].as_array().unwrap().iter().find(|r| r["resource_id"] == "r1").unwrap();
-    let res_b = tr_b["resources"].as_array().unwrap().iter().find(|r| r["resource_id"] == "r1").unwrap();
+    let res_a = tr_a["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resource_id"] == "r1")
+        .unwrap();
+    let res_b = tr_b["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resource_id"] == "r1")
+        .unwrap();
     assert_eq!(res_a["health"], "cooldown");
     assert_eq!(res_a, res_b);
-    c.ok(&["resource", "recover", "r1", "--scope", "resource", "--as", "n1"]);
+    c.ok(&[
+        "resource", "recover", "r1", "--scope", "resource", "--as", "n1",
+    ]);
 
     // F6: Pre-dispatch acquire -> rollback release -> later unleased claim counts as unleased_claimed_leaves
     let n2 = c.ok(&["spawn", "n1", "--goal", "rolled back leaf", "--as", "n1"])["node_id"]
@@ -1206,8 +1651,18 @@ fn resource_pool_edge_case_regressions() {
     let att_n2 = res_n2["attempt"].as_u64().unwrap().to_string();
     let cv_n2 = res_n2["contract_version"].as_u64().unwrap().to_string();
     c.ok(&[
-        "report", &n2, "--status", "done", "--summary", "done unleased",
-        "--attempt", &att_n2, "--contract-version", &cv_n2, "--as", &n2,
+        "report",
+        &n2,
+        "--status",
+        "done",
+        "--summary",
+        "done unleased",
+        "--attempt",
+        &att_n2,
+        "--contract-version",
+        &cv_n2,
+        "--as",
+        &n2,
     ]);
     let tr_f6 = c.ok(&["trace", "--run", "run1"]);
     assert_eq!(tr_f6["summary"]["resources"]["unleased_claimed_leaves"], 1);
@@ -1249,14 +1704,33 @@ fn resource_wait_subprocess_smoke_acquire_and_select_also() {
 
     // acquire --wait succeeds with waited_ms after another process releases the slot.
     c.ok(&[
-        "resource", "acquire", "heavy-build", "--for", &holder_a, "--as", &root,
+        "resource",
+        "acquire",
+        "heavy-build",
+        "--for",
+        &holder_a,
+        "--as",
+        &root,
     ]);
     let waiter = c.spawn_async(&[
-        "resource", "acquire", "heavy-build", "--for", &holder_b, "--wait", "--as", &root,
+        "resource",
+        "acquire",
+        "heavy-build",
+        "--for",
+        &holder_b,
+        "--wait",
+        "--as",
+        &root,
     ]);
     thread::sleep(Duration::from_millis(150));
     c.ok(&[
-        "resource", "release", "heavy-build", "--for", &holder_a, "--as", &root,
+        "resource",
+        "release",
+        "heavy-build",
+        "--for",
+        &holder_a,
+        "--as",
+        &root,
     ]);
     let (code, env) = c.finish_async(waiter);
     assert_eq!(code, 0, "acquire --wait failed: {env}");
@@ -1273,8 +1747,18 @@ fn resource_wait_subprocess_smoke_acquire_and_select_also() {
         "resource", "acquire", "primary", "slot", "--for", &holder_a, "--as", &root,
     ]);
     let waiter = c.spawn_async(&[
-        "resource", "select", "--role", "worker", "--acquire", "--for", &holder_b, "--also", "slot",
-        "--wait", "--as", &root,
+        "resource",
+        "select",
+        "--role",
+        "worker",
+        "--acquire",
+        "--for",
+        &holder_b,
+        "--also",
+        "slot",
+        "--wait",
+        "--as",
+        &root,
     ]);
     thread::sleep(Duration::from_millis(150));
     c.ok(&[
@@ -1312,7 +1796,15 @@ fn resource_wait_fail_fast_subprocess_controls() {
         .as_str()
         .unwrap()
         .to_owned();
-    c.ok(&["resource", "acquire", "busy", "--for", &busy_holder, "--as", &root]);
+    c.ok(&[
+        "resource",
+        "acquire",
+        "busy",
+        "--for",
+        &busy_holder,
+        "--as",
+        &root,
+    ]);
     c.ok(&[
         "resource", "cooldown", "cooled", "--for", "1h", "--reason", "long", "--as", &root,
     ]);
@@ -1328,10 +1820,12 @@ fn resource_wait_fail_fast_subprocess_controls() {
     );
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(err["details"].get("wait_timed_out").is_none());
-    assert!(c.ok(&["resource", "status", "--node", &waiter])["resources"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        c.ok(&["resource", "status", "--node", &waiter])["resources"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Long cooldown on select with on_exhausted: escalate also fails fast.
     c.ok(&[
@@ -1340,8 +1834,16 @@ fn resource_wait_fail_fast_subprocess_controls() {
     let started = Instant::now();
     let err = c.err(
         &[
-            "resource", "select", "--role", "worker_escalate", "--acquire", "--for", &waiter,
-            "--wait", "--as", &root,
+            "resource",
+            "select",
+            "--role",
+            "worker_escalate",
+            "--acquire",
+            "--for",
+            &waiter,
+            "--wait",
+            "--as",
+            &root,
         ],
         3,
         "RESOURCE_EXHAUSTED",
@@ -1350,10 +1852,12 @@ fn resource_wait_fail_fast_subprocess_controls() {
     assert!(err["details"].get("wait_timed_out").is_none());
     assert_eq!(err["details"]["on_exhausted"], "escalate");
     assert_eq!(err["details"]["skipped"][0]["reason"], "cooldown");
-    assert!(c.ok(&["resource", "status", "--node", &waiter])["resources"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        c.ok(&["resource", "status", "--node", &waiter])["resources"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Mixed batch: busy + missing fails with NOT_FOUND immediately.
     let err = c.err(
@@ -1375,16 +1879,28 @@ fn resource_wait_fail_fast_subprocess_controls() {
     );
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(err["details"].get("wait_timed_out").is_none());
-    assert!(c.ok(&["resource", "status", "--node", &waiter])["resources"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        c.ok(&["resource", "status", "--node", &waiter])["resources"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // --run scope mismatch fails fast with GUARDRAIL_VIOLATION.
     let err = c.err(
         &[
-            "resource", "select", "--role", "worker", "--acquire", "--run", "run-other", "--for",
-            &waiter, "--wait", "--as", &root,
+            "resource",
+            "select",
+            "--role",
+            "worker",
+            "--acquire",
+            "--run",
+            "run-other",
+            "--for",
+            &waiter,
+            "--wait",
+            "--as",
+            &root,
         ],
         3,
         "GUARDRAIL_VIOLATION",
@@ -1399,8 +1915,18 @@ fn resource_wait_fail_fast_subprocess_controls() {
     ]);
     let err = c.err(
         &[
-            "resource", "select", "--role", "worker", "--acquire", "--for", &waiter, "--also",
-            "cooled", "--wait", "--as", &root,
+            "resource",
+            "select",
+            "--role",
+            "worker",
+            "--acquire",
+            "--for",
+            &waiter,
+            "--also",
+            "cooled",
+            "--wait",
+            "--as",
+            &root,
         ],
         3,
         "RESOURCE_EXHAUSTED",
@@ -1411,8 +1937,18 @@ fn resource_wait_fail_fast_subprocess_controls() {
     // R1-M1 control (b): held primary + available --also stays CONFLICT (exit 5).
     let err = c.err(
         &[
-            "resource", "select", "--role", "worker", "--acquire", "--for", &waiter, "--also",
-            "slot", "--wait", "--as", &root,
+            "resource",
+            "select",
+            "--role",
+            "worker",
+            "--acquire",
+            "--for",
+            &waiter,
+            "--also",
+            "slot",
+            "--wait",
+            "--as",
+            &root,
         ],
         5,
         "CONFLICT",
@@ -1421,13 +1957,30 @@ fn resource_wait_fail_fast_subprocess_controls() {
 
     // R2-M1: simultaneous fatal cooldowns on primary and --also fail fast while
     // preserving the primary in skipped[] and the --also identity/expiry at top level.
-    c.ok(&["resource", "release", "primary", "--for", &waiter, "--as", &root]);
+    c.ok(&[
+        "resource", "release", "primary", "--for", &waiter, "--as", &root,
+    ]);
     let primary_cd = c.ok(&[
-        "resource", "cooldown", "primary", "--for", "2h", "--reason", "primary long", "--as",
+        "resource",
+        "cooldown",
+        "primary",
+        "--for",
+        "2h",
+        "--reason",
+        "primary long",
+        "--as",
         &root,
     ]);
     let slot_cd = c.ok(&[
-        "resource", "cooldown", "slot", "--for", "1h", "--reason", "slot long", "--as", &root,
+        "resource",
+        "cooldown",
+        "slot",
+        "--for",
+        "1h",
+        "--reason",
+        "slot long",
+        "--as",
+        &root,
     ]);
     let waiter_two = c.ok(&["spawn", &root, "--goal", "waiter two", "--as", &root])["node_id"]
         .as_str()
@@ -1435,8 +1988,18 @@ fn resource_wait_fail_fast_subprocess_controls() {
         .to_owned();
     let err = c.err(
         &[
-            "resource", "select", "--role", "worker", "--acquire", "--for", &waiter_two, "--also",
-            "slot", "--wait", "--as", &root,
+            "resource",
+            "select",
+            "--role",
+            "worker",
+            "--acquire",
+            "--for",
+            &waiter_two,
+            "--also",
+            "slot",
+            "--wait",
+            "--as",
+            &root,
         ],
         3,
         "RESOURCE_EXHAUSTED",
@@ -1444,7 +2007,10 @@ fn resource_wait_fail_fast_subprocess_controls() {
     assert!(err["details"].get("wait_timed_out").is_none());
     assert_eq!(err["details"]["blocked_by"], "slot");
     assert_eq!(err["details"]["cooldown_until"], slot_cd["cooldown_until"]);
-    assert_eq!(err["details"]["next_cooldown_expiry"], slot_cd["cooldown_until"]);
+    assert_eq!(
+        err["details"]["next_cooldown_expiry"],
+        slot_cd["cooldown_until"]
+    );
     assert!(err["details"].get("also_blockers").is_none());
     let skipped = err["details"]["skipped"].as_array().unwrap();
     assert_eq!(skipped.len(), 1);
@@ -1452,14 +2018,18 @@ fn resource_wait_fail_fast_subprocess_controls() {
     assert_eq!(skipped[0]["reason"], "cooldown");
     assert_eq!(skipped[0]["cooldown_until"], primary_cd["cooldown_until"]);
     assert_ne!(skipped[0]["cooldown_until"], slot_cd["cooldown_until"]);
-    assert!(c.ok(&["resource", "status", "--node", &waiter_two])["resources"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        c.ok(&["resource", "status", "--node", &waiter_two])["resources"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // select --wait without --acquire is a clap usage error (exit 2).
     c.err(
-        &["resource", "select", "--role", "worker", "--wait", "--as", &root],
+        &[
+            "resource", "select", "--role", "worker", "--wait", "--as", &root,
+        ],
         2,
         "USAGE_ERROR",
     );
@@ -1483,11 +2053,15 @@ fn resource_non_wait_legacy_regressions() {
         .to_owned();
 
     // Legacy direct acquire success shape has no waited_ms.
-    let acq = c.ok(&["resource", "acquire", "busy", "--for", &holder_a, "--as", &root]);
+    let acq = c.ok(&[
+        "resource", "acquire", "busy", "--for", &holder_a, "--as", &root,
+    ]);
     assert!(acq.get("waited_ms").is_none());
     // Legacy direct acquire exhaustion detail fields remain unchanged.
     let err = c.err(
-        &["resource", "acquire", "busy", "--for", &holder_b, "--as", &root],
+        &[
+            "resource", "acquire", "busy", "--for", &holder_b, "--as", &root,
+        ],
         3,
         "CAPACITY_EXHAUSTED",
     );
@@ -1498,10 +2072,19 @@ fn resource_non_wait_legacy_regressions() {
     assert!(err["details"].get("wait_timed_out").is_none());
 
     // Legacy select --acquire primary exhaustion fields (no holders enrichment).
-    c.ok(&["resource", "acquire", "primary", "--for", &holder_a, "--as", &root]);
+    c.ok(&[
+        "resource", "acquire", "primary", "--for", &holder_a, "--as", &root,
+    ]);
     let err = c.err(
         &[
-            "resource", "select", "--role", "worker", "--acquire", "--for", &holder_b, "--as",
+            "resource",
+            "select",
+            "--role",
+            "worker",
+            "--acquire",
+            "--for",
+            &holder_b,
+            "--as",
             &root,
         ],
         3,
@@ -1516,12 +2099,25 @@ fn resource_non_wait_legacy_regressions() {
     assert!(err["details"].get("wait_timed_out").is_none());
 
     // Legacy select --acquire --also busy-slot exhaustion fields.
-    c.ok(&["resource", "release", "primary", "--for", &holder_a, "--as", &root]);
-    c.ok(&["resource", "acquire", "slot", "--for", &holder_a, "--as", &root]);
+    c.ok(&[
+        "resource", "release", "primary", "--for", &holder_a, "--as", &root,
+    ]);
+    c.ok(&[
+        "resource", "acquire", "slot", "--for", &holder_a, "--as", &root,
+    ]);
     let err = c.err(
         &[
-            "resource", "select", "--role", "worker", "--acquire", "--for", &holder_b, "--also",
-            "slot", "--as", &root,
+            "resource",
+            "select",
+            "--role",
+            "worker",
+            "--acquire",
+            "--for",
+            &holder_b,
+            "--also",
+            "slot",
+            "--as",
+            &root,
         ],
         3,
         "RESOURCE_EXHAUSTED",
@@ -1537,9 +2133,19 @@ fn resource_non_wait_legacy_regressions() {
     assert!(err["details"].get("wait_timed_out").is_none());
 
     // Legacy select --acquire success shape has no waited_ms.
-    c.ok(&["resource", "release", "slot", "--for", &holder_a, "--as", &root]);
+    c.ok(&[
+        "resource", "release", "slot", "--for", &holder_a, "--as", &root,
+    ]);
     let sel = c.ok(&[
-        "resource", "select", "--role", "worker", "--acquire", "--for", &holder_b, "--as", &root,
+        "resource",
+        "select",
+        "--role",
+        "worker",
+        "--acquire",
+        "--for",
+        &holder_b,
+        "--as",
+        &root,
     ]);
     assert_eq!(sel["acquired"], true);
     assert_eq!(sel["leases"].as_array().unwrap().len(), 1);

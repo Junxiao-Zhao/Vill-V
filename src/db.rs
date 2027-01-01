@@ -502,9 +502,9 @@ pub fn parse_rfc3339_epoch_ms(s: &str) -> Result<i64, String> {
     let mp = month + if month > 2 { -3 } else { 9 };
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let utc_ms =
-        (((era * 146_097 + doe - 719_468) * 24 + hour) * 60 * 60 + minute * 60 + second) * 1000
-            + ms;
+    let utc_ms = (((era * 146_097 + doe - 719_468) * 24 + hour) * 60 * 60 + minute * 60 + second)
+        * 1000
+        + ms;
     Ok(utc_ms - offset_ms)
 }
 pub fn with_write_tx<T, F>(conn: &mut Connection, f: F) -> Result<T, VlvError>
@@ -1311,7 +1311,10 @@ pub(crate) fn cancel_open_asks(conn: &Connection, open_ask_ids: &[String]) -> Re
     Ok(())
 }
 
-pub(crate) fn run_active_non_root_nodes(conn: &Connection, run_id: &str) -> Result<usize, VlvError> {
+pub(crate) fn run_active_non_root_nodes(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<usize, VlvError> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM nodes WHERE run_id = ?1 AND parent_id IS NOT NULL AND status = 'active'",
         [run_id],
