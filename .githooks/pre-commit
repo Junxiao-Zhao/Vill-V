@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Format only the blobs selected for this commit, including partial stages.
+git diff --cached --raw --no-abbrev --no-renames --diff-filter=AM -z -- '*.rs' |
+while IFS=' ' read -r -d '' _ mode _ blob _ && IFS= read -r -d '' path; do
+    [[ $mode == 100644 || $mode == 100755 ]] || continue
+    formatted=$(git cat-file blob "$blob" | rustfmt --edition 2021 | git hash-object -w --stdin)
+    [[ $formatted != "$blob" ]] || continue
+
+    # Leave any unstaged edits in place, even in the same file.
+    if git --literal-pathspecs diff --quiet -- "$path"; then
+        git update-index --cacheinfo "$mode,$formatted,$path"
+        git checkout-index -f -- "$path"
+    else
+        git update-index --cacheinfo "$mode,$formatted,$path"
+        printf 'Formatted staged %s. Unstaged edits kept in the working tree.\n' "$path" >&2
+    fi
+done

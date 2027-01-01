@@ -192,6 +192,12 @@ Built-in `vlv trace --run <run_id> [--html <file>]` replaces the retired standal
 - [skills/villv/adapters.md](skills/villv/adapters.md) — Harness mappings, topology contract, and Flows A–D.
 - [skills/villv/references/cli-reference.md](skills/villv/references/cli-reference.md) — [Versions & launcher (§1)](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables), [commands & semantics (§2)](skills/villv/references/cli-reference.md#2-commands--non-obvious-semantics), [resource pools (`vlv resource`)](skills/villv/references/cli-reference.md#resource-pool-commands-vlv-resource), [budgets & predicates (§4)](skills/villv/references/cli-reference.md#4-budgets--scheduling-predicates), and [envelopes, warnings & errors (§5)](skills/villv/references/cli-reference.md#5-json-envelopes-warnings-error-codes--exit-codes).
 
+## Development
+
+Enable automatic formatting once per clone with `git config --local core.hooksPath .githooks` (Bash and `rustfmt` required). The hook formats staged Rust files and keeps unstaged edits out of the commit. For a partially staged file it leaves the working copy untouched. GitHub Actions runs `cargo fmt --all -- --check` and `cargo test --locked` on pushes and pull requests.
+
+Pushing a tag matching the CLI version (for example, `v0.1.0-beta.6`) also builds and checks all six binaries before publishing a [GitHub Release](https://github.com/Junxiao-Zhao/Vill-V/releases). Tags with a prerelease suffix create prereleases.
+
 ## License
 
 Licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`). See [`LICENSE`](LICENSE) for full terms.
