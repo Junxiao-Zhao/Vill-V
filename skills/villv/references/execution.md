@@ -47,7 +47,7 @@ Reconcile live host units with `vlv next` every turn (`resumable` alone never di
 ## 4. Pre-build & Acceptance Guardrails
 
 - **Probe & reuse**: Settle the riskiest assumption via independent evidence or smallest authorized probe (clean leftovers). Reuse existing capability; skip speculative layers/checks and drop unjustified ones.
-- **Mandate & tests**: Complete [`governance.md` mandate alignment](governance.md#mandate-alignment) before `init`/dispatch/edits. Define positive and single-variable negative controls first; revise expectations only on independent evidence, never weakening assertions.
+- **Mandate & tests**: Verify the grant, scope and acceptance evidence before acting. Follow [mandate alignment](governance.md#mandate-alignment) when triggered. Define positive and single-variable negative controls first. Revise checks only with independent evidence and preserve coverage.
 - **Gates & convergence**: Seal required independent review and verify final integrated behavior. Keep attempt-scoped evidence outside worktrees, run shared generators/build/tests once at convergence, and stop on missing authority or failing gates instead of degrading checks.
 
 ## 5. Universal External-Skill Handoff
