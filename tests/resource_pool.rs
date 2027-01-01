@@ -196,15 +196,14 @@ fn sample_policy() -> Value {
         "roles": {
             "implementer": {
                 "min_tier": "light",
-                "prefer": ["fast-worker", "strong-a"],
+                "prefer": [["fast-worker"], ["strong-a"]],
                 "allow_scarce": false,
                 "on_exhausted": "pause_wait"
             },
             "code_review": {
                 "min_tier": "strong",
-                "prefer": ["disabled-prov-res", "blocked-preview", "scarce-strong", "strong-a", "strong-b", "fast-worker"],
+                "prefer": [["disabled-prov-res"], ["blocked-preview"], ["scarce-strong"], ["strong-a"], ["strong-b"], ["fast-worker"]],
                 "allow_scarce": false,
-                "heterogeneous": true,
                 "on_exhausted": "pause_wait"
             }
         }
@@ -915,34 +914,34 @@ fn scenario_4_role_capability_floor_and_heterogeneous_exclusion() {
 }
 
 #[test]
-fn trace_resources_v3_readonly_compat_and_compare_py() {
-    // 1. v4 run with resource leases, cooldowns, recovery, and 1 unleased claimed leaf
-    let c4 = Cli::new();
-    let (run4, root4) = c4.init();
-    c4.ok_stdin(
-        &["resource", "set", "--file", "-", "--as", &root4],
+fn trace_resources_and_v3_v4_readonly_compatibility() {
+    // 1. v5 run with resource leases, cooldowns, recovery, and 1 unleased claimed leaf
+    let c5 = Cli::new();
+    let (run5, root5) = c5.init();
+    c5.ok_stdin(
+        &["resource", "set", "--file", "-", "--as", &root5],
         &sample_policy().to_string(),
     );
-    let leased_leaf = c4.ok(&["spawn", &root4, "--goal", "leased leaf", "--as", &root4])["node_id"]
+    let leased_leaf = c5.ok(&["spawn", &root5, "--goal", "leased leaf", "--as", &root5])["node_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let unleased_leaf = c4.ok(&["spawn", &root4, "--goal", "unleased leaf", "--as", &root4])
+    let unleased_leaf = c5.ok(&["spawn", &root5, "--goal", "unleased leaf", "--as", &root5])
         ["node_id"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    c4.ok(&[
+    c5.ok(&[
         "resource",
         "acquire",
         "mr-slot",
         "--for",
         &leased_leaf,
         "--as",
-        &root4,
+        &root5,
     ]);
-    let att_l = c4.ok(&[
+    let att_l = c5.ok(&[
         "resume",
         &leased_leaf,
         "--attempt",
@@ -953,7 +952,7 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         .as_u64()
         .unwrap()
         .to_string();
-    c4.ok(&[
+    c5.ok(&[
         "report",
         &leased_leaf,
         "--status",
@@ -968,7 +967,7 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         &leased_leaf,
     ]);
 
-    let att_u = c4.ok(&[
+    let att_u = c5.ok(&[
         "resume",
         &unleased_leaf,
         "--attempt",
@@ -979,7 +978,7 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         .as_u64()
         .unwrap()
         .to_string();
-    c4.ok(&[
+    c5.ok(&[
         "report",
         &unleased_leaf,
         "--status",
@@ -994,24 +993,24 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         &unleased_leaf,
     ]);
 
-    c4.ok(&[
-        "resource", "cooldown", "mr-slot", "--for", "10m", "--reason", "test cd", "--as", &root4,
+    c5.ok(&[
+        "resource", "cooldown", "mr-slot", "--for", "10m", "--reason", "test cd", "--as", &root5,
     ]);
-    c4.ok(&["resource", "recover", "mr-slot", "--as", &root4]);
+    c5.ok(&["resource", "recover", "mr-slot", "--as", &root5]);
 
-    let (code4, env4) = c4.run(&["trace", "--run", &run4], None);
+    let (code4, env5) = c5.run(&["trace", "--run", &run5], None);
     assert_eq!(code4, 0);
-    let tr4 = &env4["data"];
-    assert_eq!(tr4["source"]["schema_version"], 4);
-    assert_eq!(tr4["summary"]["resources"]["unleased_claimed_leaves"], 1);
+    let tr5 = &env5["data"];
+    assert_eq!(tr5["source"]["schema_version"], 5);
+    assert_eq!(tr5["summary"]["resources"]["unleased_claimed_leaves"], 1);
     assert_eq!(
-        tr4["summary"]["resources"]["cooldown_intervals"]
+        tr5["summary"]["resources"]["cooldown_intervals"]
             .as_array()
             .unwrap()
             .len(),
         1
     );
-    let mr_stats = tr4["summary"]["resources"]["per_resource"]
+    let mr_stats = tr5["summary"]["resources"]["per_resource"]
         .as_array()
         .unwrap()
         .iter()
@@ -1021,11 +1020,11 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     assert_eq!(mr_stats["total_acquisitions"], 1);
     assert_eq!(mr_stats["cooldown_count"], 1);
 
-    let html_path = c4.dir.path().join("trace.html");
-    c4.ok(&[
+    let html_path = c5.dir.path().join("trace.html");
+    c5.ok(&[
         "trace",
         "--run",
-        &run4,
+        &run5,
         "--html",
         html_path.to_str().unwrap(),
     ]);
@@ -1054,8 +1053,10 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     c3.ok(&["show", "n1"]);
     c3.ok(&["tree"]);
     c3.ok(&["next"]);
+    c3.ok(&["note", "list", "--node", "n1"]);
     let st3 = c3.ok(&["resource", "status"]);
-    assert_eq!(st3["resources"].as_array().unwrap().len(), 0);
+    assert_eq!(st3["resources"], json!([]));
+    assert_eq!(st3["quota_groups"], json!({}));
     c3.err(
         &["resource", "status", "--resource", "missing"],
         4,
@@ -1072,17 +1073,114 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         "UNSUPPORTED_SCHEMA_VERSION",
     );
 
-    // 3. Verify reflexivity compare.py handles both v3 and v4 traces cleanly
-    let trace3_path = c4.dir.path().join("trace_v3.json");
-    let trace4_path = c4.dir.path().join("trace_v4.json");
+    // 3. Extend the legacy fixture with the actual v4 resource columns and flat policy.
+    let c4 = Cli::new();
+    let db_name = "villv.db";
+    std::fs::copy(c3.dir.path().join(db_name), c4.dir.path().join(db_name)).unwrap();
+    let db4 = c4.db();
+    db4.execute_batch(
+        r#"
+        ALTER TABLE runs ADD COLUMN tier_order_json TEXT;
+        CREATE TABLE resource_providers (
+            run_id TEXT, provider_id TEXT, disabled INTEGER, priority INTEGER,
+            filter_mode TEXT, patterns_json TEXT, updated_at TEXT
+        );
+        CREATE TABLE resources (
+            run_id TEXT, resource_id TEXT, provider_id TEXT, model TEXT, quota_group TEXT,
+            tier TEXT, quota_class TEXT, capacity INTEGER, role_filter_mode TEXT,
+            role_patterns_json TEXT, options_json TEXT, updated_at TEXT
+        );
+        CREATE TABLE resource_cooldowns (
+            run_id TEXT, scope_type TEXT, scope_id TEXT, health_state TEXT, cooldown_until TEXT,
+            reason TEXT, evidence TEXT, actor_node_id TEXT, updated_at TEXT
+        );
+        CREATE TABLE resource_roles (
+            run_id TEXT, role_name TEXT, min_tier TEXT, prefer_json TEXT, recommended_effort TEXT,
+            allow_scarce INTEGER, heterogeneous INTEGER, on_exhausted TEXT, updated_at TEXT
+        );
+        CREATE TABLE resource_leases (
+            lease_id TEXT, run_id TEXT, resource_id TEXT, holder_node_id TEXT, holder_attempt INTEGER,
+            acquired_by_node_id TEXT, acquired_at TEXT
+        );
+        INSERT INTO resource_providers VALUES
+            ('run1', 'legacy-provider', 0, 30, 'none', '[]', '2026-12-23T00:00:00.000Z');
+        INSERT INTO resources VALUES
+            ('run1', 'legacy-slot', 'legacy-provider', 'legacy-model', NULL, NULL, NULL, 1,
+             'none', '[]', '{}', '2026-12-23T00:00:00.000Z');
+        INSERT INTO resource_roles VALUES
+            ('run1', 'legacy-role', NULL, '["legacy-slot","legacy-model","legacy-slot"]', 'high', 0, 1,
+             'pause_wait', '2026-12-23T00:00:00.000Z');
+        INSERT INTO events(run_id, node_id, event_type, actor_node_id, data_json, created_at)
+            VALUES ('run1', 'n1', 'resource_policy_set', 'n1', '{}', '2026-12-23T00:00:01.000Z');
+        PRAGMA user_version = 4;
+        "#,
+    )
+    .unwrap();
+    drop(db4);
+
+    let original_bytes = std::fs::read(c4.dir.path().join(db_name)).unwrap();
+    c4.ok(&["show", "n1"]);
+    c4.ok(&["tree"]);
+    c4.ok(&["note", "list", "--node", "n1"]);
+    let st4 = c4.ok(&["resource", "status"]);
+    assert_eq!(st4["quota_groups"], json!({}));
+    assert_eq!(st4["resources"][0]["model_id"], "legacy-model");
+    assert_eq!(st4["resources"][0]["cost_factor"], 1.0);
+    assert_eq!(
+        st4["roles"][0]["prefer"],
+        json!([["legacy-slot"], ["legacy-model"], ["legacy-slot"]])
+    );
+    assert_eq!(st4["roles"][0]["effort_overrides"], json!({}));
+    assert!(st4["roles"][0].get("heterogeneous").is_none());
+    assert!(st4["providers"][0].get("priority").is_none());
+    let preview = c4.ok(&["resource", "select", "--role", "legacy-role"]);
+    assert_eq!(preview["selected"]["resource_id"], "legacy-slot");
+    let excluded = c4.err(
+        &[
+            "resource",
+            "select",
+            "--role",
+            "legacy-role",
+            "--exclude",
+            "legacy-slot",
+        ],
+        3,
+        "RESOURCE_EXHAUSTED",
+    );
+    assert_eq!(
+        excluded["details"]["skipped"],
+        json!([
+            {"resource_id": "legacy-slot", "reason": "excluded_resource"},
+            {"resource_id": "legacy-model", "reason": "not_found"}
+        ])
+    );
+    let (code4, env4) = c4.run(&["trace", "--run", "run1"], None);
+    assert_eq!(code4, 0, "{env4}");
+    assert_eq!(env4["data"]["source"]["schema_version"], 4);
+    c4.err(
+        &["spawn", "n1", "--goal", "nope", "--as", "n1"],
+        3,
+        "UNSUPPORTED_SCHEMA_VERSION",
+    );
+    assert_eq!(
+        std::fs::read(c4.dir.path().join(db_name)).unwrap(),
+        original_bytes
+    );
+
+    // 4. Feed trace JSON from all three schemas to both analysis scripts.
+    let trace3_path = c5.dir.path().join("trace_v3.json");
+    let trace4_path = c5.dir.path().join("trace_v4.json");
+    let trace5_path = c5.dir.path().join("trace_v5.json");
     std::fs::write(&trace3_path, serde_json::to_vec(&env3).unwrap()).unwrap();
     std::fs::write(&trace4_path, serde_json::to_vec(&env4).unwrap()).unwrap();
+    std::fs::write(&trace5_path, serde_json::to_vec(&env5).unwrap()).unwrap();
     let compare_script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/reflexivity/scripts/compare.py");
     let py = Command::new("python3")
         .arg(&compare_script)
         .arg(&trace3_path)
         .arg(&trace4_path)
+        .arg(&trace5_path)
         .output()
         .unwrap();
     assert!(
@@ -1091,15 +1189,15 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         String::from_utf8_lossy(&py.stderr)
     );
     let compared: Value = serde_json::from_slice(&py.stdout).unwrap();
-    assert_eq!(compared.as_array().unwrap().len(), 2);
+    assert_eq!(compared.as_array().unwrap().len(), 3);
 
-    // 4. Verify reflexivity dfg.py handles v3/v4 trace JSONs, --html non-overwrite, P90, and malformed inputs
     let dfg_script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/reflexivity/scripts/dfg.py");
     let dfg_json = Command::new("python3")
         .arg(&dfg_script)
         .arg(&trace3_path)
         .arg(&trace4_path)
+        .arg(&trace5_path)
         .output()
         .unwrap();
     assert!(
@@ -1108,9 +1206,20 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
         String::from_utf8_lossy(&dfg_json.stderr)
     );
     let dfg_val: Value = serde_json::from_slice(&dfg_json.stdout).unwrap();
-    assert_eq!(dfg_val["meta"]["source_count"], 2);
+    assert_eq!(dfg_val["meta"]["source_count"], 3);
     assert_eq!(dfg_val["meta"]["v3_sources"], 1);
     assert_eq!(dfg_val["meta"]["v4_sources"], 1);
+    assert_eq!(dfg_val["meta"]["v5_sources"], 1);
+    assert!(dfg_val["cohorts"]["v3"]["node"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|node| !node["id"].as_str().unwrap().starts_with("resource_")));
+    assert!(dfg_val["cohorts"]["v5"]["actor"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|node| node["id"] == "resource_acquired" && node["count"] == 1));
     assert!(
         dfg_val["cohorts"]["all"]["node"]["event_count"]
             .as_u64()
@@ -1124,11 +1233,12 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
             > 0
     );
 
-    let dfg_html = c4.dir.path().join("dfg.html");
+    let dfg_html = c5.dir.path().join("dfg.html");
     let html_out = Command::new("python3")
         .arg(&dfg_script)
         .arg(&trace3_path)
         .arg(&trace4_path)
+        .arg(&trace5_path)
         .arg("--html")
         .arg(&dfg_html)
         .output()
@@ -1143,7 +1253,7 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     assert!(!html_body.contains("__VLV_DFG_JSON__"));
     let html_dup = Command::new("python3")
         .arg(&dfg_script)
-        .arg(&trace4_path)
+        .arg(&trace5_path)
         .arg("--html")
         .arg(&dfg_html)
         .output()
@@ -1154,10 +1264,10 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     );
 
     // Nearest-rank P90 on 2-sample [1s, 31s] + malformed event/ID boundary validation
-    let p90_trace = c4.dir.path().join("p90_trace.json");
+    let p90_trace = c5.dir.path().join("p90_trace.json");
     std::fs::write(
         &p90_trace,
-        r#"{"command":"trace","ok":true,"data":{"source":{"schema_version":4},"run":{"run_id":"run1"},"nodes":[],"events":[
+        r#"{"command":"trace","ok":true,"data":{"source":{"schema_version":8},"run":{"run_id":"run1"},"nodes":[],"events":[
             {"event_seq":1,"run_id":"run1","node_id":"n1","event_type":"node_spawned","actor_node_id":"n1","created_at":"2026-12-23T00:00:00Z","data":{}},
             {"event_seq":2,"run_id":"run1","node_id":"n1","event_type":"node_resumed","actor_node_id":"n1","created_at":"2026-12-23T00:00:01Z","data":{}},
             {"event_seq":3,"run_id":"run1","node_id":"n2","event_type":"node_spawned","actor_node_id":"n2","created_at":"2026-12-23T00:00:00Z","data":{}},
@@ -1180,7 +1290,7 @@ fn trace_resources_v3_readonly_compat_and_compare_py() {
     assert_eq!(e["median_s"], 16.0);
     assert_eq!(e["p90_s"], 31.0);
 
-    let bad_trace = c4.dir.path().join("bad_trace.json");
+    let bad_trace = c5.dir.path().join("bad_trace.json");
     std::fs::write(&bad_trace, r#"{"command":"trace","ok":true,"data":{"source":{"schema_version":4},"events":[{"event_seq":1,"node_id":["bad"],"event_type":"node_spawned","created_at":"2026-12-23T00:00:00Z"}]}}"#).unwrap();
     let bad_out = Command::new("python3")
         .arg(&dfg_script)
@@ -1227,208 +1337,187 @@ fn launcher_accepts_current_version_and_rejects_beta5() {
 }
 
 #[test]
-fn orthogonal_model_and_provider_priority_expansion() {
+fn grouped_preference_uses_eligible_representatives_and_logical_ids() {
     let c = Cli::new();
-    c.ok(&["init", "--goal", "orthogonal routing", "--max-depth", "2"]);
-
-    // Define providers with separate priorities, and roles referencing model names directly
+    let (_, root) = c.init();
     let policy = json!({
-        "providers": {
-            "prov-high": { "priority": 10 },
-            "prov-low":  { "priority": 20 },
-            "prov-tie-a": { "priority": 15 },
-            "prov-tie-b": { "priority": 15 }
-        },
+        "quota_groups": {"shared": {"weight": 3}},
+        "providers": {"z": {}, "a": {}},
         "resources": {
-            "low-m1":   { "provider": "prov-low",   "model": "model-1", "tier": "strong", "capacity": 2 },
-            "high-m1":  { "provider": "prov-high",  "model": "model-1", "tier": "strong", "capacity": 2 },
-            "tie-a-m2": { "provider": "prov-tie-a", "model": "model-2", "tier": "strong", "capacity": 2 },
-            "tie-b-m2": { "provider": "prov-tie-b", "model": "model-2", "tier": "strong", "capacity": 2 }
+            "first": {"provider": "z", "model": "dispatch-z", "model_id": "logical",
+                      "quota_group": "shared", "cost_factor": 2, "capacity": 1},
+            "second": {"provider": "a", "model": "dispatch-a", "model_id": "logical",
+                       "quota_group": "shared", "capacity": 1},
+            "fallback": {"model": "dispatch-fallback", "capacity": 1}
         },
         "roles": {
-            "review": {
-                "min_tier": "strong",
-                "prefer": ["model-1", "model-2"],
-                "recommended_effort": "medium",
-                "on_exhausted": "pause_wait"
-            },
-            "tie_only": {
-                "min_tier": "strong",
-                "prefer": ["model-2"],
-                "on_exhausted": "pause_wait"
-            },
-            "pinned": {
-                "min_tier": "strong",
-                "prefer": ["low-m1", "model-1"],
-                "on_exhausted": "pause_wait"
-            }
+            "review": {"prefer": [["first", "second"], ["fallback"]],
+                       "recommended_effort": "medium",
+                       "effort_overrides": {"second": "high"}}
         }
     });
     c.ok_stdin(
-        &["resource", "set", "--file", "-", "--as", "n1"],
-        &serde_json::to_string(&policy).unwrap(),
+        &["resource", "set", "--file", "-", "--as", &root],
+        &policy.to_string(),
     );
 
-    // Provider priority is persisted and exposed in resource status
-    let st = c.ok(&["resource", "status"]);
-    let providers = st["providers"].as_array().unwrap();
-    let prios: Vec<(&str, i64)> = providers
-        .iter()
-        .map(|p| {
-            (
-                p["provider_id"].as_str().unwrap(),
-                p["priority"].as_i64().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        prios,
-        vec![
-            ("prov-high", 10),
-            ("prov-tie-a", 15),
-            ("prov-tie-b", 15),
-            ("prov-low", 20),
-        ]
-    );
+    let status = c.ok(&["resource", "status"]);
+    assert_eq!(status["quota_groups"], json!({"shared": {"weight": 3.0}}));
+    assert_eq!(status["providers"][0]["provider_id"], "a");
+    assert_eq!(status["providers"][1]["provider_id"], "z");
+    assert!(status["providers"][0].get("priority").is_none());
+    let role = &status["roles"][0];
+    assert_eq!(role["prefer"], policy["roles"]["review"]["prefer"]);
+    assert_eq!(role["effort_overrides"], json!({"second": "high"}));
+    assert!(role.get("heterogeneous").is_none());
+    assert!(role.get("resolved_prefer").is_none());
+    let first = c.ok(&["resource", "status", "--resource", "first"]);
+    assert_eq!(first["resources"][0]["cost_factor"], 2.0);
+    assert_eq!(first["resources"][0]["model_id"], "logical");
 
-    // Roles preserve raw declared prefer AND expose live resolved_prefer
-    let roles = st["roles"].as_array().unwrap();
-    let review = roles.iter().find(|r| r["role_name"] == "review").unwrap();
-    assert_eq!(review["prefer"], json!(["model-1", "model-2"]));
-    assert_eq!(review["recommended_effort"], json!("medium"));
-    assert_eq!(
-        review["resolved_prefer"],
-        json!(["high-m1", "low-m1", "tie-a-m2", "tie-b-m2"])
-    );
-    // Pinned exact resource_id takes precedence and deduplicates against subsequent model expansion
-    let pinned = roles.iter().find(|r| r["role_name"] == "pinned").unwrap();
-    assert_eq!(pinned["prefer"], json!(["low-m1", "model-1"]));
-    assert_eq!(pinned["recommended_effort"], json!(null));
-    assert_eq!(pinned["resolved_prefer"], json!(["low-m1", "high-m1"]));
-
-    // Spawn two worker nodes to test runtime load-balancing across equal-priority peers vs strict priority ordering
-    let n2 = c.ok(&["spawn", "n1", "--goal", "w1", "--as", "n1"])["node_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let n3 = c.ok(&["spawn", "n1", "--goal", "w2", "--as", "n1"])["node_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // Equal-priority peers (prov-tie-a == prov-tie-b == 15) balance dynamically by headroom / active leases
-    let t1 = c.ok(&[
-        "resource",
-        "select",
-        "--role",
-        "tie_only",
-        "--acquire",
-        "--for",
-        &n2,
-        "--as",
-        "n1",
-    ]);
-    assert_eq!(t1["selected"]["resource_id"], "tie-a-m2");
-    let t2 = c.ok(&[
-        "resource",
-        "select",
-        "--role",
-        "tie_only",
-        "--acquire",
-        "--for",
-        &n3,
-        "--as",
-        "n1",
-    ]);
-    assert_eq!(t2["selected"]["resource_id"], "tie-b-m2");
-    c.ok(&["resource", "release", "--all", "--for", &n2, "--as", "n1"]);
-    c.ok(&["resource", "release", "--all", "--for", &n3, "--as", "n1"]);
-
-    // Strictly higher-priority provider (10 < 20) still wins even when partially loaded
-    let h1 = c.ok(&[
+    // Both resources are eligible. The first declared representative is used, even
+    // though its provider sorts later and its cost is higher than its pool peer.
+    let choice = c.ok(&[
         "resource",
         "select",
         "--role",
         "review",
+        "--exclude-model",
+        "dispatch-z",
         "--acquire",
-        "--for",
-        &n2,
         "--as",
-        "n1",
+        &root,
     ]);
-    assert_eq!(h1["selected"]["resource_id"], "high-m1");
-    assert_eq!(h1["recommended_effort"], json!("medium"));
-    let h2 = c.ok(&[
+    assert_eq!(choice["selected"]["resource_id"], "first");
+    assert_eq!(choice["selected"]["model"], "dispatch-z");
+    assert_eq!(choice["selected"]["model_id"], "logical");
+    assert_eq!(choice["recommended_effort"], "medium");
+    assert_eq!(choice["skipped"], json!([]));
+
+    // An ineligible first entry must not hide an eligible peer in the same pool.
+    let choice = c.ok(&["resource", "select", "--role", "review"]);
+    assert_eq!(choice["selected"]["resource_id"], "second");
+    assert_eq!(choice["recommended_effort"], "high");
+    assert_eq!(choice["skipped"][0]["resource_id"], "first");
+
+    // A logical exclusion skips both provider-specific aliases at once.
+    let choice = c.ok(&[
         "resource",
         "select",
         "--role",
         "review",
-        "--acquire",
-        "--for",
-        &n3,
-        "--as",
-        "n1",
+        "--exclude-model",
+        "logical",
     ]);
-    assert_eq!(h2["selected"]["resource_id"], "high-m1");
-    c.ok(&["resource", "release", "--all", "--for", &n2, "--as", "n1"]);
-    c.ok(&["resource", "release", "--all", "--for", &n3, "--as", "n1"]);
+    assert_eq!(choice["selected"]["resource_id"], "fallback");
+    assert_eq!(choice["selected"]["model_id"], "dispatch-fallback");
+    assert_eq!(choice["recommended_effort"], "medium");
+    assert_eq!(
+        choice["skipped"],
+        json!([
+            {"resource_id": "first", "reason": "excluded_model"},
+            {"resource_id": "second", "reason": "excluded_model"}
+        ])
+    );
+}
 
-    // Cooling down prov-high automatically fails over to low-m1 (same model!)
-    c.ok(&[
-        "resource",
-        "cooldown",
-        "prov-high",
-        "--scope",
-        "provider",
-        "--for",
-        "30m",
-        "--reason",
-        "quota",
-        "--as",
-        "n1",
-    ]);
-    let s2 = c.ok(&["resource", "select", "--role", "review"]);
-    assert_eq!(s2["selected"]["resource_id"], "low-m1");
-    assert_eq!(s2["recommended_effort"], json!("medium"));
+#[test]
+fn v5_policy_rejects_legacy_fields_and_invalid_routing_values() {
+    let c = Cli::new();
+    let (_, root) = c.init();
+    let base = json!({
+        "resources": {"r1": {"model": "dispatch", "capacity": 1}},
+        "roles": {"worker": {"prefer": [["r1"]]}}
+    });
+    let mut cases = Vec::new();
+    for prefer in [
+        json!(["r1"]),
+        json!([["dispatch"]]),
+        json!([["r1"], ["r1"]]),
+        json!([["r1", "r1"]]),
+    ] {
+        let mut policy = base.clone();
+        policy["roles"]["worker"]["prefer"] = prefer;
+        cases.push(policy);
+    }
 
-    // Flipping provider priorities without touching roles flips selection order
-    let mut flipped = policy.clone();
-    flipped["providers"]["prov-high"]["priority"] = json!(30);
-    flipped["providers"]["prov-low"]["priority"] = json!(5);
+    for (path, value) in [
+        ("/roles/worker/recommended_effort", json!("   ")),
+        ("/roles/worker/heterogeneous", json!(true)),
+        ("/roles/worker/effort_overrides", json!({"missing": "high"})),
+        ("/roles/worker/effort_overrides", json!({"r1": "  "})),
+        ("/resources/r1/model_id", json!("   ")),
+        ("/resources/r1/cost_factor", json!(0)),
+        ("/resources/r1/cost_factor", json!(-2.5)),
+        ("/resources/r1/cost_factor", Value::Null),
+    ] {
+        let (object, key) = path.rsplit_once('/').unwrap();
+        let mut policy = base.clone();
+        policy.pointer_mut(object).unwrap()[key] = value;
+        cases.push(policy);
+    }
+
+    cases.push(json!({"providers": {"p": {"priority": 10}}}));
+    cases.push(json!({"quota_groups": {"g": {"weight": -1}}}));
+    cases.push(json!({"quota_groups": {"g": {}}}));
+    cases.push(json!({"quota_groups": {"g": {"weight": 1, "extra": 1}}}));
+    cases.push(json!({"quota_groups": {"  ": {"weight": 1}}}));
+    for policy in cases {
+        c.err_stdin(
+            &["resource", "set", "--file", "-", "--as", &root],
+            &policy.to_string(),
+            2,
+            "USAGE_ERROR",
+        );
+    }
+}
+
+#[test]
+fn select_skips_a_representative_whose_bundle_cannot_be_acquired() {
+    let c = Cli::new();
+    let (_, root) = c.init();
+    let policy = json!({
+        "resources": {
+            "held": {"capacity": 2, "quota_group": "shared"},
+            "peer": {"capacity": 1, "quota_group": "shared"},
+            "slot": {"capacity": 1}
+        },
+        "roles": {"worker": {"prefer": [["held", "peer"]],
+                              "effort_overrides": {"peer": "high"}}}
+    });
     c.ok_stdin(
-        &[
+        &["resource", "set", "--file", "-", "--as", &root],
+        &policy.to_string(),
+    );
+    c.ok(&["resource", "acquire", "held", "--as", &root]);
+
+    for wait in [false, true] {
+        let mut args = vec![
             "resource",
-            "set",
-            "--file",
-            "-",
-            "--reset-health",
+            "select",
+            "--role",
+            "worker",
+            "--acquire",
+            "--also",
+            "slot",
             "--as",
-            "n1",
-        ],
-        &serde_json::to_string(&flipped).unwrap(),
-    );
-    let s3 = c.ok(&["resource", "select", "--role", "review"]);
-    assert_eq!(s3["selected"]["resource_id"], "low-m1");
-
-    // Unknown model/resource in prefer is still rejected with USAGE_ERROR
-    let mut bad = policy.clone();
-    bad["roles"]["review"]["prefer"] = json!(["nonexistent-model"]);
-    c.err_stdin(
-        &["resource", "set", "--file", "-", "--as", "n1"],
-        &serde_json::to_string(&bad).unwrap(),
-        2,
-        "USAGE_ERROR",
-    );
-
-    // Blank recommended_effort is rejected with USAGE_ERROR
-    let mut blank_eff = policy;
-    blank_eff["roles"]["review"]["recommended_effort"] = json!("   ");
-    c.err_stdin(
-        &["resource", "set", "--file", "-", "--as", "n1"],
-        &serde_json::to_string(&blank_eff).unwrap(),
-        2,
-        "USAGE_ERROR",
-    );
+            &root,
+        ];
+        if wait {
+            args.push("--wait");
+        }
+        let selected = c.ok(&args);
+        assert_eq!(selected["selected"]["resource_id"], "peer");
+        assert_eq!(selected["recommended_effort"], "high");
+        assert_eq!(selected["skipped"][0]["resource_id"], "held");
+        assert_eq!(selected["skipped"][0]["reason"], "holder_lease");
+        let leases = selected["leases"].as_array().unwrap();
+        assert_eq!(leases.len(), 2);
+        assert_eq!(leases[0]["resource_id"], "peer");
+        assert_eq!(leases[1]["resource_id"], "slot");
+        assert_eq!(selected.get("waited_ms").is_some(), wait);
+        c.ok(&["resource", "release", "peer", "slot", "--as", &root]);
+    }
 }
 
 #[test]
@@ -1458,7 +1547,7 @@ fn resource_pool_edge_case_regressions() {
             "r-old": { "provider": "prov-a", "model": "m3", "quota_group": "qg-old", "tier": "light", "capacity": 1 }
         },
         "roles": {
-            "worker": { "prefer": ["r1", "r2"], "on_exhausted": "pause_wait" }
+            "worker": { "prefer": [["r1"], ["r2"]], "on_exhausted": "pause_wait" }
         }
     });
     c.ok_stdin(
@@ -1679,8 +1768,8 @@ fn wait_test_policy() -> Value {
             "primary": { "provider": "p", "model": "m", "tier": "strong", "capacity": 1 }
         },
         "roles": {
-            "worker": { "min_tier": "strong", "prefer": ["primary"], "on_exhausted": "pause_wait" },
-            "worker_escalate": { "min_tier": "strong", "prefer": ["primary"], "on_exhausted": "escalate" }
+            "worker": { "min_tier": "strong", "prefer": [["primary"]], "on_exhausted": "pause_wait" },
+            "worker_escalate": { "min_tier": "strong", "prefer": [["primary"]], "on_exhausted": "escalate" }
         }
     })
 }

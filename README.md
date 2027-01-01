@@ -76,9 +76,9 @@ flowchart TB
 
 ## Installation
 
-Current paired release: **`0.1.0-beta.6`** (`vlv` binary + `skills/` family, SQLite `user_version = 4`).
+Current paired release: **`0.1.0-beta.7`** (`vlv` binary + `skills/` family, SQLite `user_version = 5`).
 
-> **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. New runs start on schema v4 (`vlv resource` pools/cooldowns/leases, `run_active_nodes` in `next`, and trace resource summaries). `0.1.0-beta.6` reads v3 runs (`0.1.0-beta.2`–`0.1.0-beta.4`) read-only (`show`, `tree`, `trace`, `next`, `note list`, `resource status`, read-only `resource select`) without mutating them; writes against v3 continue under paired `0.1.0-beta.4` binaries. `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
+> **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. New runs start on schema v5 with grouped resource preferences and cost-adjusted selection. Beta.7 reads v3 and v4 runs without migrating them. For writes, use the paired Beta.4 binaries for v3 and Beta.5 or Beta.6 binaries for v4. `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
 
 Download the standalone CLI from [Releases](https://github.com/Junxiao-Zhao/Vill-V/releases). Choose Linux, macOS or Windows and `amd64` (x86-64) or `arm64` (AArch64). Rename it to `vlv` (`vlv.exe` on Windows). On Linux and macOS run `chmod +x vlv`. For agent integration, get the matching `skills/` directory separately from the same tag.
 
@@ -99,7 +99,7 @@ export VLV="$PWD/skills/villv/bin/vlv"
 "$VLV" resource acquire --help
 ```
 
-Confirm `--version` prints `0.1.0-beta.6`, `show --help` lists `--brief`, `trace --help` lists `--run` and `--html`, `resource acquire --help` lists `--wait`, and `resource --help` lists `set`, `status`, `select`, `acquire`, `release`, `cooldown`, and `recover`. After exporting `VLV_BIN` and `VLV` above, you can run the [CLI quick start](#cli-quick-start) from any directory in the same shell.
+Confirm `--version` prints `0.1.0-beta.7`, `show --help` lists `--brief`, `trace --help` lists `--run` and `--html`, `resource acquire --help` lists `--wait`, and `resource --help` lists `set`, `status`, `select`, `acquire`, `release`, `cooldown`, and `recover`. After exporting `VLV_BIN` and `VLV` above, you can run the [CLI quick start](#cli-quick-start) from any directory in the same shell.
 
 To make the family available to your agent, complete both steps.
 

@@ -488,14 +488,14 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
     fs::write(
         &policy_path,
         r#"{
-            "providers": { "p1": { "priority": 10 } },
+            "providers": { "p1": {} },
             "resources": {
                 "r1": { "provider": "p1", "model": "m1", "tier": "strong", "capacity": 1 },
                 "pa": { "provider": "p1", "model": "m1", "quota_group": "g", "tier": "strong", "capacity": 2 },
                 "pb": { "provider": "p1", "model": "m1", "quota_group": "g", "tier": "strong", "capacity": 2 }
             },
             "roles": {
-                "coder": { "prefer": ["r1"], "min_tier": "strong", "on_exhausted": "pause_wait" }
+                "coder": { "prefer": [["r1"]], "min_tier": "strong", "on_exhausted": "pause_wait" }
             }
         }"#,
     )

@@ -491,20 +491,20 @@ fn default_empty_object() -> Value {
     json!({})
 }
 
-fn default_on_exhausted() -> OnExhausted {
-    OnExhausted::PauseWait
+fn default_cost_factor() -> f64 {
+    1.0
 }
 
-pub const DEFAULT_PROVIDER_PRIORITY: i32 = 100;
-
-fn default_provider_priority() -> i32 {
-    DEFAULT_PROVIDER_PRIORITY
+fn default_on_exhausted() -> OnExhausted {
+    OnExhausted::PauseWait
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourcePolicyInput {
     pub tier_order: Option<Vec<String>>,
+    #[serde(default)]
+    pub quota_groups: BTreeMap<String, QuotaGroupInput>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderPolicyInput>,
     #[serde(default)]
@@ -515,11 +515,15 @@ pub struct ResourcePolicyInput {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct QuotaGroupInput {
+    pub weight: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderPolicyInput {
     #[serde(default)]
     pub disabled: bool,
-    #[serde(default = "default_provider_priority")]
-    pub priority: i32,
     pub allowlist: Option<Vec<String>>,
     pub denylist: Option<Vec<String>>,
 }
@@ -529,6 +533,9 @@ pub struct ProviderPolicyInput {
 pub struct ResourceDefInput {
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub model_id: Option<String>,
+    #[serde(default = "default_cost_factor")]
+    pub cost_factor: f64,
     pub quota_group: Option<String>,
     pub tier: Option<String>,
     pub quota_class: Option<String>,
@@ -544,12 +551,12 @@ pub struct ResourceDefInput {
 pub struct RolePolicyInput {
     pub min_tier: Option<String>,
     #[serde(default)]
-    pub prefer: Vec<String>,
+    pub prefer: Vec<Vec<String>>,
     pub recommended_effort: Option<String>,
     #[serde(default)]
     pub allow_scarce: bool,
     #[serde(default)]
-    pub heterogeneous: bool,
+    pub effort_overrides: BTreeMap<String, String>,
     #[serde(default = "default_on_exhausted")]
     pub on_exhausted: OnExhausted,
 }
@@ -591,7 +598,7 @@ pub struct ResourceSelectArgs {
     /// Exclude specific resource IDs (repeatable)
     #[arg(long)]
     pub exclude: Vec<String>,
-    /// Exclude resources matching specific model names (repeatable)
+    /// Exclude resources by logical model ID (model_id, defaulting to model) (repeatable)
     #[arg(long)]
     pub exclude_model: Vec<String>,
     /// Atomically acquire the selected resource (and any --also slots)

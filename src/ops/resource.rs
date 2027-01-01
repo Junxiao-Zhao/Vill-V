@@ -13,10 +13,10 @@ use crate::{
     error::{RuleCode, VlvError},
     guardrail::{authorize_write, require_status, WriteAction},
     model::{
-        CooldownScope, NodeStatus, OnExhausted, ResourceAcquireArgs, ResourceCooldownArgs,
-        ResourceFilterMode, ResourceHealth, ResourcePolicyInput, ResourceRecoverArgs,
-        ResourceReleaseArgs, ResourceSelectArgs, ResourceSetArgs, ResourceStatusArgs,
-        DEFAULT_PROVIDER_PRIORITY,
+        CooldownScope, NodeStatus, OnExhausted, QuotaGroupInput, ResourceAcquireArgs,
+        ResourceCooldownArgs, ResourceFilterMode, ResourceHealth, ResourcePolicyInput,
+        ResourceRecoverArgs, ResourceReleaseArgs, ResourceSelectArgs, ResourceSetArgs,
+        ResourceStatusArgs,
     },
     protocol::{format_command, CommandOutput},
 };
@@ -29,7 +29,6 @@ const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) struct ProviderRow {
     pub provider_id: String,
     pub disabled: bool,
-    pub priority: i32,
     pub filter_mode: ResourceFilterMode,
     pub patterns: Vec<String>,
     pub updated_at: String,
@@ -40,6 +39,9 @@ pub(crate) struct ResourceRow {
     pub resource_id: String,
     pub provider_id: Option<String>,
     pub model: Option<String>,
+    /// Logical model ID: the declared model_id, defaulting to model.
+    pub model_id: Option<String>,
+    pub cost_factor: f64,
     pub quota_group: Option<String>,
     pub tier: Option<String>,
     pub quota_class: Option<String>,
@@ -67,10 +69,10 @@ pub(crate) struct CooldownRow {
 pub(crate) struct RoleRow {
     pub role_name: String,
     pub min_tier: Option<String>,
-    pub prefer: Vec<String>,
+    pub prefer: Vec<Vec<String>>,
     pub recommended_effort: Option<String>,
     pub allow_scarce: bool,
-    pub heterogeneous: bool,
+    pub effort_overrides: BTreeMap<String, String>,
     pub on_exhausted: OnExhausted,
     pub updated_at: String,
 }
@@ -87,6 +89,7 @@ pub(crate) struct LeaseRow {
 
 pub(crate) struct PoolState {
     pub tier_order: Vec<String>,
+    pub quota_groups: BTreeMap<String, QuotaGroupInput>,
     pub providers: BTreeMap<String, ProviderRow>,
     pub resources: BTreeMap<String, ResourceRow>,
     pub cooldowns: Vec<CooldownRow>,
@@ -210,14 +213,26 @@ pub fn parse_duration_ms(input: &str) -> Result<i64, VlvError> {
 }
 
 pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolState, VlvError> {
-    let tier_order_raw: Option<String> = conn
-        .query_row(
-            "SELECT tier_order_json FROM runs WHERE id = ?1",
+    let version = db::db_schema_version(conn)?;
+    let (tier_order_raw, quota_groups_raw): (Option<String>, Option<String>) = if version >= 5 {
+        conn.query_row(
+            "SELECT tier_order_json, quota_groups_json FROM runs WHERE id = ?1",
             [run_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
-        .flatten();
+        .unwrap_or((None, None))
+    } else {
+        let tier_order_raw = conn
+            .query_row(
+                "SELECT tier_order_json FROM runs WHERE id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        (tier_order_raw, None)
+    };
     let tier_order = match tier_order_raw {
         Some(raw) => serde_json::from_str::<Vec<String>>(&raw).map_err(|err| {
             VlvError::rule_rejected(
@@ -228,18 +243,30 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
         })?,
         None => DEFAULT_TIER_ORDER.iter().map(|s| (*s).to_owned()).collect(),
     };
+    let quota_groups = match quota_groups_raw {
+        Some(raw) => {
+            serde_json::from_str::<BTreeMap<String, QuotaGroupInput>>(&raw).map_err(|err| {
+                VlvError::rule_rejected(
+                    RuleCode::DatabaseError,
+                    format!("corrupt quota_groups_json on run {run_id}: {err}"),
+                    json!({"run_id": run_id}),
+                )
+            })?
+        }
+        None => BTreeMap::new(),
+    };
 
     let mut providers = BTreeMap::new();
     for row in db::query(
         conn,
-        "SELECT provider_id, disabled, priority, filter_mode, patterns_json, updated_at
-         FROM resource_providers WHERE run_id = ?1 ORDER BY priority, provider_id",
+        "SELECT provider_id, disabled, filter_mode, patterns_json, updated_at
+         FROM resource_providers WHERE run_id = ?1 ORDER BY provider_id",
         [run_id],
         |r| {
             let mode_str: String = r.get("filter_mode")?;
             let filter_mode = mode_str.parse::<ResourceFilterMode>().map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
-                    3,
+                    2,
                     rusqlite::types::Type::Text,
                     Box::new(e),
                 )
@@ -247,7 +274,6 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
             Ok(ProviderRow {
                 provider_id: r.get("provider_id")?,
                 disabled: r.get::<_, i64>("disabled")? != 0,
-                priority: r.get("priority")?,
                 filter_mode,
                 patterns: db::json_column(r, "patterns_json")?,
                 updated_at: r.get("updated_at")?,
@@ -258,36 +284,51 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
     }
 
     let mut resources = BTreeMap::new();
-    for row in db::query(
-        conn,
+    let resource_sql = if version >= 5 {
+        "SELECT resource_id, provider_id, model, model_id, cost_factor, quota_group, tier, quota_class, capacity,
+                role_filter_mode, role_patterns_json, options_json, updated_at
+         FROM resources WHERE run_id = ?1 ORDER BY resource_id"
+    } else {
         "SELECT resource_id, provider_id, model, quota_group, tier, quota_class, capacity,
                 role_filter_mode, role_patterns_json, options_json, updated_at
-         FROM resources WHERE run_id = ?1 ORDER BY resource_id",
-        [run_id],
-        |r| {
-            let mode_str: String = r.get("role_filter_mode")?;
-            let role_filter_mode = mode_str.parse::<ResourceFilterMode>().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    7,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
-            Ok(ResourceRow {
-                resource_id: r.get("resource_id")?,
-                provider_id: r.get("provider_id")?,
-                model: r.get("model")?,
-                quota_group: r.get("quota_group")?,
-                tier: r.get("tier")?,
-                quota_class: r.get("quota_class")?,
-                capacity: r.get("capacity")?,
-                role_filter_mode,
-                role_patterns: db::json_column(r, "role_patterns_json")?,
-                options: db::json_column(r, "options_json")?,
-                updated_at: r.get("updated_at")?,
-            })
-        },
-    )? {
+         FROM resources WHERE run_id = ?1 ORDER BY resource_id"
+    };
+    for row in db::query(conn, resource_sql, [run_id], |r| {
+        let mode_str: String = r.get("role_filter_mode")?;
+        let mode_index = r.as_ref().column_index("role_filter_mode")?;
+        let role_filter_mode = mode_str.parse::<ResourceFilterMode>().map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                mode_index,
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            )
+        })?;
+        let model: Option<String> = r.get("model")?;
+        let (model_id, cost_factor) = if version >= 5 {
+            (
+                r.get::<_, Option<String>>("model_id")?
+                    .or_else(|| model.clone()),
+                r.get("cost_factor")?,
+            )
+        } else {
+            (model.clone(), 1.0)
+        };
+        Ok(ResourceRow {
+            resource_id: r.get("resource_id")?,
+            provider_id: r.get("provider_id")?,
+            model,
+            model_id,
+            cost_factor,
+            quota_group: r.get("quota_group")?,
+            tier: r.get("tier")?,
+            quota_class: r.get("quota_class")?,
+            capacity: r.get("capacity")?,
+            role_filter_mode,
+            role_patterns: db::json_column(r, "role_patterns_json")?,
+            options: db::json_column(r, "options_json")?,
+            updated_at: r.get("updated_at")?,
+        })
+    })? {
         resources.insert(row.resource_id.clone(), row);
     }
 
@@ -320,32 +361,48 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
     )?;
 
     let mut roles = BTreeMap::new();
-    for row in db::query(
-        conn,
-        "SELECT role_name, min_tier, prefer_json, recommended_effort, allow_scarce, heterogeneous, on_exhausted, updated_at
-         FROM resource_roles WHERE run_id = ?1 ORDER BY role_name",
-        [run_id],
-        |r| {
-            let on_ex_str: String = r.get("on_exhausted")?;
-            let on_exhausted = on_ex_str.parse::<OnExhausted>().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    6,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
-            Ok(RoleRow {
-                role_name: r.get("role_name")?,
-                min_tier: r.get("min_tier")?,
-                prefer: db::json_column(r, "prefer_json")?,
-                recommended_effort: r.get("recommended_effort")?,
-                allow_scarce: r.get::<_, i64>("allow_scarce")? != 0,
-                heterogeneous: r.get::<_, i64>("heterogeneous")? != 0,
-                on_exhausted,
-                updated_at: r.get("updated_at")?,
-            })
-        },
-    )? {
+    let role_sql = if version >= 5 {
+        "SELECT role_name, min_tier, prefer_json, recommended_effort, allow_scarce, effort_overrides_json, on_exhausted, updated_at
+         FROM resource_roles WHERE run_id = ?1 ORDER BY role_name"
+    } else {
+        "SELECT role_name, min_tier, prefer_json, recommended_effort, allow_scarce, on_exhausted, updated_at
+         FROM resource_roles WHERE run_id = ?1 ORDER BY role_name"
+    };
+    for row in db::query(conn, role_sql, [run_id], |r| {
+        let on_ex_str: String = r.get("on_exhausted")?;
+        let on_ex_index = r.as_ref().column_index("on_exhausted")?;
+        let on_exhausted = on_ex_str.parse::<OnExhausted>().map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                on_ex_index,
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            )
+        })?;
+        let (prefer, effort_overrides) = if version >= 5 {
+            (
+                db::json_column(r, "prefer_json")?,
+                db::json_column(r, "effort_overrides_json")?,
+            )
+        } else {
+            // Legacy flat preferences project to singleton groups, keeping model
+            // tokens visible; selection resolves exact resource IDs only.
+            let flat: Vec<String> = db::json_column(r, "prefer_json")?;
+            (
+                flat.into_iter().map(|entry| vec![entry]).collect(),
+                BTreeMap::new(),
+            )
+        };
+        Ok(RoleRow {
+            role_name: r.get("role_name")?,
+            min_tier: r.get("min_tier")?,
+            prefer,
+            recommended_effort: r.get("recommended_effort")?,
+            allow_scarce: r.get::<_, i64>("allow_scarce")? != 0,
+            effort_overrides,
+            on_exhausted,
+            updated_at: r.get("updated_at")?,
+        })
+    })? {
         roles.insert(row.role_name.clone(), row);
     }
 
@@ -368,6 +425,7 @@ pub(crate) fn load_pool_state(conn: &Connection, run_id: &str) -> Result<PoolSta
 
     Ok(PoolState {
         tier_order,
+        quota_groups,
         providers,
         resources,
         cooldowns,
@@ -627,6 +685,21 @@ fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, Vlv
         None => DEFAULT_TIER_ORDER.iter().map(|s| (*s).to_owned()).collect(),
     };
 
+    for (group, def) in &input.quota_groups {
+        if group.trim().is_empty() {
+            return Err(VlvError::usage(
+                "quota group name must be non-blank",
+                json!({"field": "quota_groups"}),
+            ));
+        }
+        if !def.weight.is_finite() || def.weight <= 0.0 {
+            return Err(VlvError::usage(
+                format!("quota group {group:?} weight must be a positive finite number"),
+                json!({"field": "quota_groups", "quota_group": group, "weight": def.weight}),
+            ));
+        }
+    }
+
     for (pid, p) in &input.providers {
         if pid.trim().is_empty() {
             return Err(VlvError::usage(
@@ -652,6 +725,7 @@ fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, Vlv
         for (field, val) in [
             ("provider", &r.provider),
             ("model", &r.model),
+            ("model_id", &r.model_id),
             ("quota_group", &r.quota_group),
             ("quota_class", &r.quota_class),
         ] {
@@ -663,6 +737,12 @@ fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, Vlv
                     ));
                 }
             }
+        }
+        if !r.cost_factor.is_finite() || r.cost_factor <= 0.0 {
+            return Err(VlvError::usage(
+                format!("resource {rid:?} cost_factor must be a positive finite number"),
+                json!({"resource_id": rid, "field": "cost_factor", "cost_factor": r.cost_factor}),
+            ));
         }
         if r.capacity < 1 {
             return Err(VlvError::usage(
@@ -723,76 +803,48 @@ fn validate_policy_input(input: &ResourcePolicyInput) -> Result<Vec<String>, Vlv
                 ));
             }
         }
-        for pref in &role.prefer {
-            let matches_resource = input.resources.contains_key(pref);
-            let matches_model = input
-                .resources
-                .values()
-                .any(|r| r.model.as_deref() == Some(pref.as_str()));
-            if !matches_resource && !matches_model {
+        let mut seen_prefer = HashSet::new();
+        for group in &role.prefer {
+            for pref in group {
+                if !input.resources.contains_key(pref) {
+                    return Err(VlvError::usage(
+                        format!(
+                            "role {role_name:?} prefer entry {pref:?} must be a declared resource ID"
+                        ),
+                        json!({"role_name": role_name, "resource_id": pref}),
+                    ));
+                }
+                if !seen_prefer.insert(pref.as_str()) {
+                    return Err(VlvError::usage(
+                        format!(
+                            "role {role_name:?} repeats resource {pref:?} in prefer; each resource ID may appear only once"
+                        ),
+                        json!({"role_name": role_name, "resource_id": pref}),
+                    ));
+                }
+            }
+        }
+        for (rid, effort) in &role.effort_overrides {
+            if !input.resources.contains_key(rid) {
                 return Err(VlvError::usage(
                     format!(
-                        "role {role_name:?} references unknown resource or model {pref:?} in prefer"
+                        "role {role_name:?} effort_overrides key {rid:?} must be a declared resource ID"
                     ),
-                    json!({"role_name": role_name, "resource_id": pref}),
+                    json!({"role_name": role_name, "resource_id": rid}),
+                ));
+            }
+            if effort.trim().is_empty() {
+                return Err(VlvError::usage(
+                    format!(
+                        "role {role_name:?} effort_overrides value for {rid:?} must be non-blank"
+                    ),
+                    json!({"role_name": role_name, "resource_id": rid, "field": "effort_overrides"}),
                 ));
             }
         }
     }
 
     Ok(tier_order)
-}
-
-fn expand_role_prefer(pool: &PoolState, role: &RoleRow, now_ms: i64) -> Vec<String> {
-    let mut expanded = Vec::new();
-    let mut seen = HashSet::new();
-    for pref in &role.prefer {
-        if pool.resources.contains_key(pref) {
-            if seen.insert(pref.clone()) {
-                expanded.push(pref.clone());
-            }
-            continue;
-        }
-        let mut matched: Vec<(
-            i32,
-            std::cmp::Reverse<usize>,
-            usize,
-            std::cmp::Reverse<u32>,
-            &str,
-        )> = pool
-            .resources
-            .values()
-            .filter(|r| r.model.as_deref() == Some(pref.as_str()))
-            .map(|r| {
-                let prio = r
-                    .provider_id
-                    .as_deref()
-                    .and_then(|pid| pool.providers.get(pid))
-                    .map_or(DEFAULT_PROVIDER_PRIORITY, |p| p.priority);
-                let eff = evaluate_resource(pool, r, now_ms);
-                (
-                    prio,
-                    std::cmp::Reverse(eff.available_slots),
-                    eff.active_leases,
-                    std::cmp::Reverse(r.capacity),
-                    r.resource_id.as_str(),
-                )
-            })
-            .collect();
-        if matched.is_empty() {
-            if seen.insert(pref.clone()) {
-                expanded.push(pref.clone());
-            }
-            continue;
-        }
-        matched.sort();
-        for (_, _, _, _, rid) in matched {
-            if seen.insert(rid.to_owned()) {
-                expanded.push(rid.to_owned());
-            }
-        }
-    }
-    expanded
 }
 
 pub fn cmd_set(
@@ -855,8 +907,12 @@ pub fn cmd_set(
         let now_ms = db::now_epoch_ms();
         let now = db::format_epoch_ms_rfc3339(now_ms);
         tx.execute(
-            "UPDATE runs SET tier_order_json = ?1 WHERE id = ?2",
-            params![json!(tier_order).to_string(), run.id],
+            "UPDATE runs SET tier_order_json = ?1, quota_groups_json = ?2 WHERE id = ?3",
+            params![
+                json!(tier_order).to_string(),
+                json!(policy.quota_groups).to_string(),
+                run.id
+            ],
         )?;
 
         tx.execute(
@@ -872,13 +928,12 @@ pub fn cmd_set(
                 (ResourceFilterMode::None, &[][..])
             };
             tx.execute(
-                "INSERT INTO resource_providers(run_id, provider_id, disabled, priority, filter_mode, patterns_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO resource_providers(run_id, provider_id, disabled, filter_mode, patterns_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     run.id,
                     pid,
                     i64::from(p.disabled),
-                    p.priority,
                     mode.as_str(),
                     json!(patterns).to_string(),
                     now
@@ -895,12 +950,14 @@ pub fn cmd_set(
                 (ResourceFilterMode::None, &[][..])
             };
             tx.execute(
-                "INSERT INTO resources(run_id, resource_id, provider_id, model, quota_group, tier, quota_class,
+                "INSERT INTO resources(run_id, resource_id, provider_id, model, model_id, cost_factor, quota_group, tier, quota_class,
                                        capacity, role_filter_mode, role_patterns_json, options_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(run_id, resource_id) DO UPDATE SET
                      provider_id = excluded.provider_id,
                      model = excluded.model,
+                     model_id = excluded.model_id,
+                     cost_factor = excluded.cost_factor,
                      quota_group = excluded.quota_group,
                      tier = excluded.tier,
                      quota_class = excluded.quota_class,
@@ -914,6 +971,8 @@ pub fn cmd_set(
                     rid,
                     r.provider,
                     r.model,
+                    r.model_id,
+                    r.cost_factor,
                     r.quota_group,
                     r.tier,
                     r.quota_class,
@@ -937,7 +996,7 @@ pub fn cmd_set(
         for (role_name, role) in &policy.roles {
             tx.execute(
                 "INSERT INTO resource_roles(run_id, role_name, min_tier, prefer_json, recommended_effort,
-                                            allow_scarce, heterogeneous, on_exhausted, updated_at)
+                                            allow_scarce, effort_overrides_json, on_exhausted, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     run.id,
@@ -946,7 +1005,7 @@ pub fn cmd_set(
                     json!(role.prefer).to_string(),
                     role.recommended_effort,
                     i64::from(role.allow_scarce),
-                    i64::from(role.heterogeneous),
+                    json!(role.effort_overrides).to_string(),
                     role.on_exhausted.as_str(),
                     now
                 ],
@@ -1085,6 +1144,8 @@ pub(crate) fn resource_snapshot_json(
             "resource_id": res.resource_id,
             "provider_id": res.provider_id,
             "model": res.model,
+            "model_id": res.model_id,
+            "cost_factor": res.cost_factor,
             "quota_group": res.quota_group,
             "tier": res.tier,
             "quota_class": res.quota_class,
@@ -1118,6 +1179,7 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
                 "run_id": null,
                 "run_active_nodes": 0,
                 "tier_order": DEFAULT_TIER_ORDER,
+                "quota_groups": {},
                 "providers": [],
                 "resources": [],
                 "cooldowns": [],
@@ -1140,6 +1202,7 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
                 "run_id": run_id,
                 "run_active_nodes": run_active_nodes,
                 "tier_order": DEFAULT_TIER_ORDER,
+                "quota_groups": {},
                 "providers": [],
                 "resources": [],
                 "cooldowns": [],
@@ -1165,19 +1228,13 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
         args.resource.as_deref(),
         args.node.as_deref(),
     );
-    let mut provider_list: Vec<&ProviderRow> = pool.providers.values().collect();
-    provider_list.sort_by(|a, b| {
-        a.priority
-            .cmp(&b.priority)
-            .then_with(|| a.provider_id.cmp(&b.provider_id))
-    });
-    let providers: Vec<Value> = provider_list
-        .into_iter()
+    let providers: Vec<Value> = pool
+        .providers
+        .values()
         .map(|p| {
             json!({
                 "provider_id": p.provider_id,
                 "disabled": p.disabled,
-                "priority": p.priority,
                 "filter_mode": p.filter_mode,
                 "patterns": p.patterns,
                 "updated_at": p.updated_at,
@@ -1216,22 +1273,21 @@ pub fn cmd_status(state_dir: &Path, args: ResourceStatusArgs) -> Result<CommandO
                 "role_name": r.role_name,
                 "min_tier": r.min_tier,
                 "prefer": r.prefer,
-                "resolved_prefer": expand_role_prefer(&pool, r, now_ms),
                 "recommended_effort": r.recommended_effort,
                 "allow_scarce": r.allow_scarce,
-                "heterogeneous": r.heterogeneous,
+                "effort_overrides": r.effort_overrides,
                 "on_exhausted": r.on_exhausted,
                 "updated_at": r.updated_at,
             })
         })
         .collect();
-
     Ok(output(
         "resource status",
         json!({
             "run_id": run_id,
             "run_active_nodes": run_active_nodes,
             "tier_order": pool.tier_order,
+            "quota_groups": pool.quota_groups,
             "providers": providers,
             "resources": resources,
             "cooldowns": cooldowns,
@@ -1280,10 +1336,7 @@ struct WaitSeams {
 }
 
 enum BundleStatus {
-    Ready {
-        deduped_ids: Vec<String>,
-        probing_scopes_to_mark: BTreeSet<(String, String)>,
-    },
+    Ready(ReadyBundle),
     Waitable(BundleWaitable),
     Fatal(Vec<BundleBlocker>),
 }
@@ -1298,9 +1351,7 @@ enum SelectOutcome {
 }
 
 struct SelectReady {
-    selected_resource_id: String,
-    deduped_ids: Vec<String>,
-    probing_scopes_to_mark: BTreeSet<(String, String)>,
+    representatives: Vec<Representative>,
     skipped: Vec<Value>,
 }
 
@@ -1736,10 +1787,10 @@ fn evaluate_bundle(
             earliest_cooldown_until_ms,
         });
     }
-    BundleStatus::Ready {
+    BundleStatus::Ready(ReadyBundle {
         deduped_ids,
         probing_scopes_to_mark,
-    }
+    })
 }
 
 fn sleep_or_timeout(
@@ -1839,19 +1890,26 @@ fn write_leases_tx(
     Ok(created)
 }
 
-fn acquire_leases_tx(
-    tx: &Transaction<'_>,
+/// Validated lease bundle ready to write: deduplicated resource IDs plus the
+/// probing scopes the acquisition must mark.
+struct ReadyBundle {
+    deduped_ids: Vec<String>,
+    probing_scopes_to_mark: BTreeSet<(String, String)>,
+}
+
+/// Immediate (non-wait) acquisition validation. Returns the exact legacy error
+/// paired with a structured blocker so select can reuse it as a skipped entry
+/// when a later candidate's bundle succeeds.
+fn validate_immediate_bundle(
     state_dir: &Path,
     pool: &PoolState,
     run_id: &str,
     holder_id: &str,
-    holder_attempt: u64,
     actor_id: &str,
     requested_ids: &[String],
     now_ms: i64,
-    now_str: &str,
     is_select: bool,
-) -> Result<Vec<Value>, VlvError> {
+) -> Result<ReadyBundle, BundleBlocker> {
     let mut deduped = Vec::new();
     let mut seen = HashSet::new();
     for id in requested_ids {
@@ -1865,14 +1923,14 @@ fn acquire_leases_tx(
 
     for &rid in &deduped {
         let Some(res) = pool.resources.get(rid) else {
-            return Err(missing_resource_error(run_id, rid));
+            return Err(missing_blocker(run_id, rid));
         };
         if let Some(existing) = pool
             .leases
             .iter()
             .find(|l| l.resource_id == rid && l.holder_node_id == holder_id)
         {
-            return Err(holder_conflict_error(
+            return Err(holder_conflict_blocker(
                 holder_id,
                 actor_id,
                 rid,
@@ -1881,7 +1939,7 @@ fn acquire_leases_tx(
         }
         let eff = evaluate_resource(pool, res, now_ms);
         if eff.health == ResourceHealth::Cooldown {
-            return Err(cooldown_blocked_error(res, &eff, is_select));
+            return Err(cooldown_blocker(res, &eff, is_select));
         }
         if eff.available_slots == 0 {
             let holders: Vec<String> = pool
@@ -1890,31 +1948,86 @@ fn acquire_leases_tx(
                 .filter(|l| l.resource_id == rid)
                 .map(|l| l.holder_node_id.clone())
                 .collect();
-            return Err(capacity_blocked_error(
-                state_dir, run_id, res, &eff, holders, is_select,
-            ));
+            let cause = if eff.health == ResourceHealth::Probing {
+                BlockerCause::ProbingBusy
+            } else {
+                BlockerCause::CapacityExhausted
+            };
+            return Err(BundleBlocker {
+                cause,
+                resource_id: rid.to_owned(),
+                error: capacity_blocked_error(
+                    state_dir,
+                    run_id,
+                    res,
+                    &eff,
+                    holders.clone(),
+                    is_select,
+                ),
+                holders,
+                cooldown_until: None,
+                remaining_ms: None,
+                scope_type: None,
+                scope_id: None,
+            });
         }
         for scope in &eff.probing_scopes {
             let entry = probing_claims.entry(scope.clone()).or_default();
             if *entry >= 1 {
-                return Err(scope_conflict_error(
-                    actor_id, rid, &scope.0, &scope.1, is_select, None,
-                ));
+                return Err(BundleBlocker {
+                    cause: BlockerCause::ScopeConflict,
+                    resource_id: rid.to_owned(),
+                    error: scope_conflict_error(actor_id, rid, &scope.0, &scope.1, is_select, None),
+                    holders: Vec::new(),
+                    cooldown_until: None,
+                    remaining_ms: None,
+                    scope_type: Some(scope.0.clone()),
+                    scope_id: Some(scope.1.clone()),
+                });
             }
             *entry += 1;
             probing_scopes_to_mark.insert(scope.clone());
         }
     }
 
-    let deduped_ids: Vec<String> = deduped.into_iter().map(str::to_owned).collect();
+    Ok(ReadyBundle {
+        deduped_ids: deduped.into_iter().map(str::to_owned).collect(),
+        probing_scopes_to_mark,
+    })
+}
+
+fn acquire_leases_tx(
+    tx: &Transaction<'_>,
+    state_dir: &Path,
+    pool: &PoolState,
+    run_id: &str,
+    holder_id: &str,
+    holder_attempt: u64,
+    actor_id: &str,
+    requested_ids: &[String],
+    now_ms: i64,
+    now_str: &str,
+    is_select: bool,
+) -> Result<Vec<Value>, VlvError> {
+    let bundle = validate_immediate_bundle(
+        state_dir,
+        pool,
+        run_id,
+        holder_id,
+        actor_id,
+        requested_ids,
+        now_ms,
+        is_select,
+    )
+    .map_err(|blocker| blocker.error)?;
     write_leases_tx(
         tx,
         run_id,
         holder_id,
         holder_attempt,
         actor_id,
-        &deduped_ids,
-        &probing_scopes_to_mark,
+        &bundle.deduped_ids,
+        &bundle.probing_scopes_to_mark,
         now_str,
     )
 }
@@ -1956,31 +2069,96 @@ fn candidate_filter_reason(
     if exclude.iter().any(|x| x == &res.resource_id) {
         return Some("excluded_resource");
     }
-    if let Some(model) = &res.model {
-        if exclude_model.iter().any(|x| x == model) {
+    if let Some(model_id) = &res.model_id {
+        if exclude_model.iter().any(|x| x == model_id) {
             return Some("excluded_model");
         }
     }
     None
 }
 
-fn evaluate_select<'a>(
+/// One drawable quota pool inside a preference group. Ungrouped resources stay
+/// separate even when their resource ID equals a quota group name.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum PoolKey<'a> {
+    QuotaGroup(&'a str),
+    Resource(&'a str),
+}
+
+fn pool_key(res: &ResourceRow) -> PoolKey<'_> {
+    match res.quota_group.as_deref() {
+        Some(group) => PoolKey::QuotaGroup(group),
+        None => PoolKey::Resource(&res.resource_id),
+    }
+}
+
+/// First eligible resource of a pool in the winning preference group, with the
+/// full bundle already validated for acquisition.
+struct Representative {
+    resource_id: String,
+    bundle: ReadyBundle,
+}
+
+struct CandidateFailure {
+    resource_id: String,
+    skipped_prefix_len: usize,
+    status: BundleStatus,
+}
+
+struct SelectScan {
+    representatives: Option<Vec<Representative>>,
+    skipped: Vec<Value>,
+    next_expiry: Option<(i64, String)>,
+    on_exhausted: OnExhausted,
+    failures: Vec<CandidateFailure>,
+}
+
+fn primary_availability(
+    pool: &PoolState,
+    res: &ResourceRow,
+    now_ms: i64,
+    next_expiry: &mut Option<(i64, String)>,
+) -> Result<(), Value> {
+    let eff = evaluate_resource(pool, res, now_ms);
+    if eff.health == ResourceHealth::Cooldown {
+        if let Some(until_str) = &eff.cooldown_until {
+            record_cooldown_expiry(next_expiry, until_str);
+        }
+        return Err(json!({
+            "resource_id": res.resource_id,
+            "reason": "cooldown",
+            "cooldown_until": eff.cooldown_until,
+            "remaining_ms": eff.remaining_ms,
+        }));
+    }
+    if eff.available_slots == 0 {
+        let reason = if eff.health == ResourceHealth::Probing {
+            "probing_busy"
+        } else {
+            "capacity_exhausted"
+        };
+        return Err(json!({"resource_id": res.resource_id, "reason": reason}));
+    }
+    Ok(())
+}
+
+/// Walk preference outer groups in order. Within a group, only the first
+/// eligible resource per quota pool becomes a draw representative; a group with
+/// any ready bundle precludes examining later groups. `acquisition_check`
+/// supplies the mode-specific bundle decision for each primary-ready candidate.
+/// In wait mode availability stays budget-aware inside the bundle check, so the
+/// primary checks cover only the static filters.
+fn scan_select(
     state_dir: &Path,
-    pool: &'a PoolState,
+    pool: &PoolState,
     run_id: &str,
     role_name: &str,
     exclude: &[String],
     exclude_model: &[String],
     now_ms: i64,
-) -> Result<
-    (
-        Option<&'a ResourceRow>,
-        Vec<Value>,
-        Option<String>,
-        OnExhausted,
-    ),
-    VlvError,
-> {
+    wait_mode: bool,
+    acquisition_check: impl Fn(&ResourceRow) -> BundleStatus,
+) -> Result<SelectScan, VlvError> {
     let Some(role) = pool.roles.get(role_name) else {
         return Err(role_not_configured_error(state_dir, run_id, role_name));
     };
@@ -1988,55 +2166,249 @@ fn evaluate_select<'a>(
     let min_rank = role.min_tier.as_deref().and_then(tier_rank);
     let mut skipped = Vec::new();
     let mut next_expiry: Option<(i64, String)> = None;
-
-    let resolved_prefer = expand_role_prefer(pool, role, now_ms);
-    for pref_id in &resolved_prefer {
-        let Some(res) = pool.resources.get(pref_id) else {
-            skipped.push(json!({"resource_id": pref_id, "reason": "not_found"}));
-            continue;
-        };
-        if let Some(reason) =
-            candidate_filter_reason(pool, role, role_name, min_rank, res, exclude, exclude_model)
-        {
-            skipped.push(json!({"resource_id": pref_id, "reason": reason}));
-            continue;
-        }
-        let eff = evaluate_resource(pool, res, now_ms);
-        if eff.health == ResourceHealth::Cooldown {
-            if let Some(until_str) = &eff.cooldown_until {
-                record_cooldown_expiry(&mut next_expiry, until_str);
+    let mut failures = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for group in &role.prefer {
+        let mut representatives: Vec<Representative> = Vec::new();
+        let mut represented_pools = BTreeSet::new();
+        for rid in group {
+            // Legacy v4 flat tokens are considered once; v5 rejects repeats at set.
+            if !seen_ids.insert(rid.as_str()) {
+                continue;
             }
-            skipped.push(json!({
-                "resource_id": pref_id,
-                "reason": "cooldown",
-                "cooldown_until": eff.cooldown_until,
-                "remaining_ms": eff.remaining_ms,
-            }));
-            continue;
-        }
-        if eff.available_slots == 0 {
-            let reason = if eff.health == ResourceHealth::Probing {
-                "probing_busy"
-            } else {
-                "capacity_exhausted"
+            let Some(res) = pool.resources.get(rid) else {
+                skipped.push(json!({"resource_id": rid, "reason": "not_found"}));
+                continue;
             };
-            skipped.push(json!({"resource_id": pref_id, "reason": reason}));
-            continue;
+            if let Some(reason) = candidate_filter_reason(
+                pool,
+                role,
+                role_name,
+                min_rank,
+                res,
+                exclude,
+                exclude_model,
+            ) {
+                skipped.push(json!({"resource_id": rid, "reason": reason}));
+                continue;
+            }
+            if !wait_mode {
+                if let Err(entry) = primary_availability(pool, res, now_ms, &mut next_expiry) {
+                    skipped.push(entry);
+                    continue;
+                }
+            }
+            let skipped_prefix_len = skipped.len();
+            match acquisition_check(res) {
+                BundleStatus::Ready(bundle) => {
+                    if represented_pools.insert(pool_key(res)) {
+                        representatives.push(Representative {
+                            resource_id: rid.clone(),
+                            bundle,
+                        });
+                    }
+                }
+                BundleStatus::Waitable(waitable) => {
+                    for blocker in &waitable.blockers {
+                        if let Some(until_str) = &blocker.cooldown_until {
+                            record_cooldown_expiry(&mut next_expiry, until_str);
+                        }
+                    }
+                    skipped.push(skipped_entry_for_bundle(rid, &waitable.blockers));
+                    failures.push(CandidateFailure {
+                        resource_id: rid.clone(),
+                        skipped_prefix_len,
+                        status: BundleStatus::Waitable(waitable),
+                    });
+                }
+                BundleStatus::Fatal(blockers) => {
+                    for blocker in &blockers {
+                        if let Some(until_str) = &blocker.cooldown_until {
+                            record_cooldown_expiry(&mut next_expiry, until_str);
+                        }
+                    }
+                    skipped.push(skipped_entry_for_bundle(rid, &blockers));
+                    failures.push(CandidateFailure {
+                        resource_id: rid.clone(),
+                        skipped_prefix_len,
+                        status: BundleStatus::Fatal(blockers),
+                    });
+                }
+            }
         }
-        return Ok((
-            Some(res),
-            skipped,
-            next_expiry.map(|(_, s)| s),
-            role.on_exhausted,
-        ));
+        if !representatives.is_empty() {
+            return Ok(SelectScan {
+                representatives: Some(representatives),
+                skipped,
+                next_expiry,
+                on_exhausted: role.on_exhausted,
+                failures,
+            });
+        }
     }
-
-    Ok((
-        None,
+    Ok(SelectScan {
+        representatives: None,
         skipped,
-        next_expiry.map(|(_, s)| s),
-        role.on_exhausted,
+        next_expiry,
+        on_exhausted: role.on_exhausted,
+        failures,
+    })
+}
+
+/// Convert the high 53 bits of SQLite `random()` interpreted as a u64 to [0, 1).
+fn random_unit_interval(raw: i64) -> f64 {
+    ((raw as u64) >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+/// Normalize weight/cost_factor in log space so extreme valid inputs neither
+/// overflow nor all underflow.
+fn normalized_pool_weights(entries: &[(f64, f64)]) -> Vec<f64> {
+    let logs: Vec<f64> = entries
+        .iter()
+        .map(|(weight, cost_factor)| weight.ln() - cost_factor.ln())
+        .collect();
+    let max = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    logs.iter().map(|log| (log - max).exp()).collect()
+}
+
+/// Cumulative-interval pick with a last-positive-weight fallback for rounding.
+fn pick_weighted_interval(weights: &[f64], draw: f64) -> usize {
+    let total: f64 = weights.iter().sum();
+    let target = draw * total;
+    let mut cumulative = 0.0;
+    let mut last_positive = None;
+    for (index, weight) in weights.iter().enumerate() {
+        if *weight > 0.0 {
+            last_positive = Some(index);
+        }
+        cumulative += weight;
+        if cumulative > target {
+            return index;
+        }
+    }
+    last_positive.expect("a weighted draw requires at least one positive weight")
+}
+
+/// Single effective draw over the winning group's pool representatives. No RNG
+/// call when only one pool qualifies.
+fn draw_representative(
+    pool: &PoolState,
+    representatives: &[Representative],
+    conn: &Connection,
+) -> Result<usize, VlvError> {
+    if representatives.len() == 1 {
+        return Ok(0);
+    }
+    let entries: Vec<(f64, f64)> = representatives
+        .iter()
+        .map(|rep| {
+            let res = &pool.resources[&rep.resource_id];
+            let weight = res
+                .quota_group
+                .as_deref()
+                .and_then(|group| pool.quota_groups.get(group))
+                .map_or(1.0, |group| group.weight);
+            (weight, res.cost_factor)
+        })
+        .collect();
+    let raw: i64 = conn.query_row("SELECT random()", [], |row| row.get(0))?;
+    Ok(pick_weighted_interval(
+        &normalized_pool_weights(&entries),
+        random_unit_interval(raw),
     ))
+}
+
+fn resolved_recommended_effort(
+    pool: &PoolState,
+    role_name: &str,
+    resource_id: &str,
+) -> Option<String> {
+    let role = &pool.roles[role_name];
+    role.effort_overrides
+        .get(resource_id)
+        .cloned()
+        .or_else(|| role.recommended_effort.clone())
+}
+
+fn selected_resource_json(
+    pool: &PoolState,
+    res: &ResourceRow,
+    now_ms: i64,
+    acquired: bool,
+) -> Value {
+    let eff = evaluate_resource(pool, res, now_ms);
+    json!({
+        "resource_id": res.resource_id,
+        "provider_id": res.provider_id,
+        "model": res.model,
+        "model_id": res.model_id,
+        "quota_group": res.quota_group,
+        "tier": res.tier,
+        "quota_class": res.quota_class,
+        "options": res.options,
+        "health": eff.health,
+        "effective_capacity": eff.effective_capacity,
+        "available_slots": if acquired { eff.available_slots.saturating_sub(1) } else { eff.available_slots },
+    })
+}
+
+fn primary_exhaustion_error(
+    role_name: &str,
+    on_exhausted: OnExhausted,
+    next_cooldown_expiry: Option<String>,
+    skipped: Vec<Value>,
+) -> VlvError {
+    VlvError::rule_rejected(
+        RuleCode::ResourceExhausted,
+        format!(
+            "no eligible available resource for role {:?} (on_exhausted: {}); inspect details.skipped and details.next_cooldown_expiry and honor on_exhausted rather than downgrading",
+            role_name,
+            on_exhausted.as_str()
+        ),
+        json!({
+            "role": role_name,
+            "on_exhausted": on_exhausted,
+            "next_cooldown_expiry": next_cooldown_expiry,
+            "skipped": skipped,
+        }),
+    )
+}
+
+/// Immediate failure keeps the legacy shapes: the first primary-ready
+/// candidate's bundle error with the skipped prefix prior to it (enriched only
+/// for RESOURCE_EXHAUSTED), or the original primary exhaustion payload.
+fn immediate_select_failure(scan: SelectScan, role_name: &str) -> VlvError {
+    let SelectScan {
+        skipped,
+        next_expiry,
+        on_exhausted,
+        failures,
+        ..
+    } = scan;
+    if let Some(first) = failures.into_iter().next() {
+        let BundleStatus::Fatal(mut blockers) = first.status else {
+            unreachable!("immediate acquisition only produces ready or fatal bundles");
+        };
+        let mut error = blockers.remove(0).error;
+        if let VlvError::RuleRejected {
+            code: RuleCode::ResourceExhausted,
+            details: Some(d),
+            ..
+        } = &mut error
+        {
+            d["role"] = json!(role_name);
+            d["on_exhausted"] = json!(on_exhausted);
+            d["next_cooldown_expiry"] = d.get("cooldown_until").cloned().unwrap_or(Value::Null);
+            d["skipped"] = json!(skipped[..first.skipped_prefix_len]);
+        }
+        return error;
+    }
+    primary_exhaustion_error(
+        role_name,
+        on_exhausted,
+        next_expiry.map(|(_, s)| s),
+        skipped,
+    )
 }
 
 fn union_blocker_holders(blockers: &[BundleBlocker]) -> Vec<String> {
@@ -2115,157 +2487,136 @@ fn evaluate_select_wait(
     remaining_wait: Duration,
     waited_any: bool,
 ) -> Result<SelectOutcome, VlvError> {
-    let Some(role) = pool.roles.get(&args.role) else {
+    if !pool.roles.contains_key(&args.role) {
         return Err(role_not_configured_error(state_dir, run_id, &args.role));
-    };
+    }
     for rid in &args.also {
         if !pool.resources.contains_key(rid) {
             return Err(missing_resource_error(run_id, rid));
         }
     }
-    let tier_rank = |tier: &str| pool.tier_order.iter().position(|t| t == tier);
-    let min_rank = role.min_tier.as_deref().and_then(tier_rank);
-    let mut skipped = Vec::new();
-    let mut next_expiry: Option<(i64, String)> = None;
-    let mut eligible_count = 0usize;
-    let mut holder_conflict_count = 0usize;
-    let mut first_holder_conflict: Option<VlvError> = None;
-    let mut first_waitable: Option<(String, BundleWaitable)> = None;
-    let mut first_other_fatal: Option<(String, Vec<BundleBlocker>)> = None;
-
-    let resolved_prefer = expand_role_prefer(pool, role, now_ms);
-    for pref_id in &resolved_prefer {
-        let Some(res) = pool.resources.get(pref_id) else {
-            skipped.push(json!({"resource_id": pref_id, "reason": "not_found"}));
-            continue;
-        };
-        if let Some(reason) = candidate_filter_reason(
-            pool,
-            role,
-            &args.role,
-            min_rank,
-            res,
-            &args.exclude,
-            &args.exclude_model,
-        ) {
-            skipped.push(json!({"resource_id": pref_id, "reason": reason}));
-            continue;
-        }
-        eligible_count += 1;
-        let mut bundle_ids = Vec::with_capacity(1 + args.also.len());
-        bundle_ids.push(res.resource_id.clone());
-        bundle_ids.extend(args.also.iter().cloned());
-        let bundle = evaluate_bundle(
-            state_dir,
-            pool,
-            run_id,
-            holder_id,
-            actor_id,
-            &bundle_ids,
-            now_ms,
-            remaining_wait,
-            waited_any,
-            true,
-        );
-        match bundle {
-            BundleStatus::Ready {
-                deduped_ids,
-                probing_scopes_to_mark,
-            } => {
-                return Ok(SelectOutcome::Ready(SelectReady {
-                    selected_resource_id: res.resource_id.clone(),
-                    deduped_ids,
-                    probing_scopes_to_mark,
-                    skipped,
-                }));
-            }
-            BundleStatus::Waitable(waitable) => {
-                for blocker in &waitable.blockers {
-                    if let Some(until_str) = &blocker.cooldown_until {
-                        record_cooldown_expiry(&mut next_expiry, until_str);
-                    }
-                }
-                skipped.push(skipped_entry_for_bundle(
-                    &res.resource_id,
-                    &waitable.blockers,
-                ));
-                if first_waitable.is_none() {
-                    first_waitable = Some((res.resource_id.clone(), waitable));
-                }
-            }
-            BundleStatus::Fatal(blockers) => {
-                for blocker in &blockers {
-                    if let Some(until_str) = &blocker.cooldown_until {
-                        record_cooldown_expiry(&mut next_expiry, until_str);
-                    }
-                }
-                skipped.push(skipped_entry_for_bundle(&res.resource_id, &blockers));
-                let primary_only_cooldown_fatal = blockers.len() == 1
-                    && blockers[0].cause == BlockerCause::Cooldown
-                    && blockers[0].resource_id == res.resource_id;
-                if primary_only_cooldown_fatal {
-                    // Primary candidate cooldown is skipped in favor of later candidates.
-                } else if blockers.len() == 1 && blockers[0].cause == BlockerCause::HolderLease {
-                    holder_conflict_count += 1;
-                    if first_holder_conflict.is_none() {
-                        first_holder_conflict = Some(first_fatal_error(blockers));
-                    }
-                } else if first_other_fatal.is_none() {
-                    first_other_fatal = Some((res.resource_id.clone(), blockers));
-                }
-            }
-        }
+    let scan = scan_select(
+        state_dir,
+        pool,
+        run_id,
+        &args.role,
+        &args.exclude,
+        &args.exclude_model,
+        now_ms,
+        true,
+        |res| {
+            let mut bundle_ids = Vec::with_capacity(1 + args.also.len());
+            bundle_ids.push(res.resource_id.clone());
+            bundle_ids.extend(args.also.iter().cloned());
+            evaluate_bundle(
+                state_dir,
+                pool,
+                run_id,
+                holder_id,
+                actor_id,
+                &bundle_ids,
+                now_ms,
+                remaining_wait,
+                waited_any,
+                true,
+            )
+        },
+    )?;
+    if let Some(representatives) = scan.representatives {
+        return Ok(SelectOutcome::Ready(SelectReady {
+            representatives,
+            skipped: scan.skipped,
+        }));
     }
+    Ok(wait_select_failure(scan, &args.role))
+}
 
+/// Wait failure keeps the established precedence: first waitable bundle sleeps;
+/// all-holder-conflict eligible candidates return the raw CONFLICT; the first
+/// other fatal bundle returns the enriched select error; otherwise the original
+/// primary exhaustion payload.
+fn wait_select_failure(scan: SelectScan, role_name: &str) -> SelectOutcome {
+    let SelectScan {
+        skipped,
+        next_expiry,
+        on_exhausted,
+        mut failures,
+        ..
+    } = scan;
     let next_expiry_str = next_expiry.map(|(_, s)| s);
-    if let Some((candidate_id, waitable)) = first_waitable {
+    if let Some(index) = failures
+        .iter()
+        .position(|f| matches!(f.status, BundleStatus::Waitable(_)))
+    {
+        let failure = failures.remove(index);
+        let BundleStatus::Waitable(waitable) = failure.status else {
+            unreachable!("position matched a waitable bundle");
+        };
         let BundleWaitable {
             blockers,
             earliest_cooldown_until_ms,
         } = waitable;
         let error = select_error_from_blockers(
-            &candidate_id,
+            &failure.resource_id,
             blockers,
-            &args.role,
-            role.on_exhausted,
+            role_name,
+            on_exhausted,
             next_expiry_str,
             skipped,
         );
-        return Ok(SelectOutcome::Waitable {
+        return SelectOutcome::Waitable {
             error,
             earliest_cooldown_until_ms,
-        });
+        };
     }
-    if eligible_count > 0 && holder_conflict_count == eligible_count {
-        return Ok(SelectOutcome::Fatal(
-            first_holder_conflict.expect("holder conflict error recorded"),
-        ));
+    let holder_conflict_count = failures
+        .iter()
+        .filter(|f| {
+            matches!(&f.status, BundleStatus::Fatal(blockers)
+                if blockers.len() == 1 && blockers[0].cause == BlockerCause::HolderLease)
+        })
+        .count();
+    if !failures.is_empty() && holder_conflict_count == failures.len() {
+        let first = failures
+            .into_iter()
+            .next()
+            .expect("holder conflict error recorded");
+        let BundleStatus::Fatal(mut blockers) = first.status else {
+            unreachable!("holder conflict failures are fatal bundles");
+        };
+        return SelectOutcome::Fatal(blockers.remove(0).error);
     }
-    if let Some((candidate_id, blockers)) = first_other_fatal {
-        return Ok(SelectOutcome::Fatal(select_error_from_blockers(
-            &candidate_id,
+    if let Some(index) = failures.iter().position(|f| match &f.status {
+        BundleStatus::Fatal(blockers) => {
+            let primary_only_cooldown_fatal = blockers.len() == 1
+                && blockers[0].cause == BlockerCause::Cooldown
+                && blockers[0].resource_id == f.resource_id;
+            let holder_only_fatal =
+                blockers.len() == 1 && blockers[0].cause == BlockerCause::HolderLease;
+            // Primary candidate cooldown is skipped in favor of later candidates.
+            !primary_only_cooldown_fatal && !holder_only_fatal
+        }
+        _ => false,
+    }) {
+        let failure = failures.remove(index);
+        let BundleStatus::Fatal(blockers) = failure.status else {
+            unreachable!("position matched a fatal bundle");
+        };
+        return SelectOutcome::Fatal(select_error_from_blockers(
+            &failure.resource_id,
             blockers,
-            &args.role,
-            role.on_exhausted,
+            role_name,
+            on_exhausted,
             next_expiry_str,
             skipped,
-        )));
+        ));
     }
-    let error = VlvError::rule_rejected(
-        RuleCode::ResourceExhausted,
-        format!(
-            "no eligible available resource for role {:?} (on_exhausted: {}); inspect details.skipped and details.next_cooldown_expiry and honor on_exhausted rather than downgrading",
-            args.role,
-            role.on_exhausted.as_str()
-        ),
-        json!({
-            "role": args.role,
-            "on_exhausted": role.on_exhausted,
-            "next_cooldown_expiry": next_expiry_str,
-            "skipped": skipped,
-        }),
-    );
-    Ok(SelectOutcome::Fatal(error))
+    SelectOutcome::Fatal(primary_exhaustion_error(
+        role_name,
+        on_exhausted,
+        next_expiry_str,
+        skipped,
+    ))
 }
 
 pub fn cmd_select(
@@ -2287,15 +2638,15 @@ pub fn cmd_select(
         })?;
         if version < 4 {
             return Err(VlvError::not_found(
-                format!("resource role {:?} is not configured (schema v3); start a new v4 run in a fresh state directory via vlv --state <fresh_dir> init ... and configure roles with vlv resource set", args.role),
+                format!("resource role {:?} is not configured (schema v3); start a new v{} run in a fresh state directory via vlv --state <fresh_dir> init ... and configure roles with vlv resource set", args.role, db::CURRENT_SCHEMA_VERSION),
                 json!({"run_id": run_id, "role_name": args.role}),
             ));
         }
         let pool = load_pool_state(&tx, &run_id)?;
-        tx.commit()?;
-
         let now_ms = db::now_epoch_ms();
-        let (selected, skipped, next_expiry, on_exhausted) = evaluate_select(
+        // Preview makes its own choice in the read transaction and never
+        // reserves a candidate.
+        let scan = scan_select(
             state_dir,
             &pool,
             &run_id,
@@ -2303,49 +2654,38 @@ pub fn cmd_select(
             &args.exclude,
             &args.exclude_model,
             now_ms,
+            false,
+            |_| {
+                BundleStatus::Ready(ReadyBundle {
+                    deduped_ids: Vec::new(),
+                    probing_scopes_to_mark: BTreeSet::new(),
+                })
+            },
         )?;
-        let Some(res) = selected else {
-            return Err(VlvError::rule_rejected(
-                RuleCode::ResourceExhausted,
-                format!(
-                    "no eligible available resource for role {:?} (on_exhausted: {}); inspect details.skipped and details.next_cooldown_expiry and honor on_exhausted rather than downgrading",
-                    args.role,
-                    on_exhausted.as_str()
-                ),
-                json!({
-                    "role": args.role,
-                    "on_exhausted": on_exhausted,
-                    "next_cooldown_expiry": next_expiry,
-                    "skipped": skipped,
-                }),
+        let Some(representatives) = scan.representatives else {
+            return Err(primary_exhaustion_error(
+                &args.role,
+                scan.on_exhausted,
+                scan.next_expiry.map(|(_, s)| s),
+                scan.skipped,
             ));
         };
-        let eff = evaluate_resource(&pool, res, now_ms);
-        let recommended_effort = pool
-            .roles
-            .get(&args.role)
-            .and_then(|r| r.recommended_effort.clone());
+        let index = draw_representative(&pool, &representatives, &tx)?;
+        tx.commit()?;
+        let winner = &representatives[index];
+        let res = &pool.resources[&winner.resource_id];
+        let recommended_effort =
+            resolved_recommended_effort(&pool, &args.role, &winner.resource_id);
         return Ok(output(
             "resource select",
             json!({
                 "run_id": run_id,
                 "role": args.role,
                 "recommended_effort": recommended_effort,
-                "selected": {
-                    "resource_id": res.resource_id,
-                    "provider_id": res.provider_id,
-                    "model": res.model,
-                    "quota_group": res.quota_group,
-                    "tier": res.tier,
-                    "quota_class": res.quota_class,
-                    "options": res.options,
-                    "health": eff.health,
-                    "effective_capacity": eff.effective_capacity,
-                    "available_slots": eff.available_slots,
-                },
+                "selected": selected_resource_json(&pool, res, now_ms, false),
                 "acquired": false,
                 "leases": [],
-                "skipped": skipped,
+                "skipped": scan.skipped,
             }),
         ));
     }
@@ -2379,7 +2719,7 @@ pub fn cmd_select(
         let pool = load_pool_state(tx, &run.id)?;
         let now_ms = db::now_epoch_ms();
         let now_str = db::format_epoch_ms_rfc3339(now_ms);
-        let (selected, skipped, next_expiry, on_exhausted) = evaluate_select(
+        let scan = scan_select(
             state_dir,
             &pool,
             &run.id,
@@ -2387,81 +2727,56 @@ pub fn cmd_select(
             &args.exclude,
             &args.exclude_model,
             now_ms,
+            false,
+            |res| {
+                let mut bundle_ids = Vec::with_capacity(1 + args.also.len());
+                bundle_ids.push(res.resource_id.clone());
+                bundle_ids.extend(args.also.iter().cloned());
+                match validate_immediate_bundle(
+                    state_dir,
+                    &pool,
+                    &run.id,
+                    &holder.id,
+                    &actor_node.id,
+                    &bundle_ids,
+                    now_ms,
+                    true,
+                ) {
+                    Ok(bundle) => BundleStatus::Ready(bundle),
+                    Err(blocker) => BundleStatus::Fatal(vec![blocker]),
+                }
+            },
         )?;
-        let Some(res) = selected else {
-            return Err(VlvError::rule_rejected(
-                RuleCode::ResourceExhausted,
-                format!(
-                    "no eligible available resource for role {:?} (on_exhausted: {}); inspect details.skipped and details.next_cooldown_expiry and honor on_exhausted rather than downgrading",
-                    args.role,
-                    on_exhausted.as_str()
-                ),
-                json!({
-                    "role": args.role,
-                    "on_exhausted": on_exhausted,
-                    "next_cooldown_expiry": next_expiry,
-                    "skipped": skipped,
-                }),
-            ));
+        let Some(representatives) = scan.representatives else {
+            return Err(immediate_select_failure(scan, &args.role));
         };
-
-        let mut to_acquire = vec![res.resource_id.clone()];
-        to_acquire.extend(args.also.iter().cloned());
-        let leases = acquire_leases_tx(
+        let index = draw_representative(&pool, &representatives, tx)?;
+        let winner = &representatives[index];
+        let leases = write_leases_tx(
             tx,
-            state_dir,
-            &pool,
             &run.id,
             &holder.id,
             holder.attempt,
             &actor_node.id,
-            &to_acquire,
-            now_ms,
+            &winner.bundle.deduped_ids,
+            &winner.bundle.probing_scopes_to_mark,
             &now_str,
-            true,
-        )
-        .map_err(|mut err| {
-            if let VlvError::RuleRejected {
-                code: RuleCode::ResourceExhausted,
-                details: Some(d),
-                ..
-            } = &mut err
-            {
-                d["role"] = json!(args.role);
-                d["on_exhausted"] = json!(on_exhausted);
-                d["next_cooldown_expiry"] = d.get("cooldown_until").cloned().unwrap_or(Value::Null);
-                d["skipped"] = json!(skipped);
-            }
-            err
-        })?;
+        )?;
 
-        let eff = evaluate_resource(&pool, res, now_ms);
-        let recommended_effort = pool
-            .roles
-            .get(&args.role)
-            .and_then(|r| r.recommended_effort.clone());
+        let res = &pool.resources[&winner.resource_id];
+        let recommended_effort =
+            resolved_recommended_effort(&pool, &args.role, &winner.resource_id);
         Ok(output(
             "resource select",
             json!({
                 "run_id": run.id,
                 "role": args.role,
                 "recommended_effort": recommended_effort,
-                "selected": {
-                    "resource_id": res.resource_id,
-                    "provider_id": res.provider_id,
-                    "model": res.model,
-                    "quota_group": res.quota_group,
-                    "tier": res.tier,
-                    "quota_class": res.quota_class,
-                    "options": res.options,
-                    "health": eff.health,
-                    "effective_capacity": eff.effective_capacity,
-                    "available_slots": eff.available_slots.saturating_sub(1),
-                },
+                "selected": selected_resource_json(&pool, res, now_ms, true),
                 "acquired": true,
                 "holder_node_id": holder.id,
                 "leases": leases,
-                "skipped": skipped,
+                "skipped": scan.skipped,
             }),
         ))
     })
@@ -2603,17 +2918,14 @@ fn acquire_wait(
             match preflight.decision {
                 BundleStatus::Fatal(blockers) => return Err(first_fatal_error(blockers)),
                 BundleStatus::Waitable(waitable) => Some(waitable),
-                BundleStatus::Ready { .. } => {
+                BundleStatus::Ready(_) => {
                     runner.before_write();
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     let write_eval = eval_acquire_wait_tx(
                         &tx, state_dir, actor_id, &args, deadline, waited_any,
                     )?;
                     match write_eval.decision {
-                        BundleStatus::Ready {
-                            deduped_ids,
-                            probing_scopes_to_mark,
-                        } => {
+                        BundleStatus::Ready(bundle) => {
                             let now_str = db::format_epoch_ms_rfc3339(write_eval.now_ms);
                             let leases = write_leases_tx(
                                 &tx,
@@ -2621,8 +2933,8 @@ fn acquire_wait(
                                 &write_eval.holder_id,
                                 write_eval.holder_attempt,
                                 &write_eval.actor_node_id,
-                                &deduped_ids,
-                                &probing_scopes_to_mark,
+                                &bundle.deduped_ids,
+                                &bundle.probing_scopes_to_mark,
                                 &now_str,
                             )?;
                             tx.commit()?;
@@ -2753,6 +3065,11 @@ fn select_wait(
                         eval_select_wait_tx(&tx, state_dir, actor_id, &args, deadline, waited_any)?;
                     match write_eval.outcome {
                         SelectOutcome::Ready(ready) => {
+                            // The write tx re-checked the current policy; make the
+                            // single effective draw here, never in the preflight.
+                            let index =
+                                draw_representative(&write_eval.pool, &ready.representatives, &tx)?;
+                            let winner = &ready.representatives[index];
                             let now_str = db::format_epoch_ms_rfc3339(write_eval.now_ms);
                             let leases = write_leases_tx(
                                 &tx,
@@ -2760,40 +3077,28 @@ fn select_wait(
                                 &write_eval.holder_id,
                                 write_eval.holder_attempt,
                                 &write_eval.actor_node_id,
-                                &ready.deduped_ids,
-                                &ready.probing_scopes_to_mark,
+                                &winner.bundle.deduped_ids,
+                                &winner.bundle.probing_scopes_to_mark,
                                 &now_str,
                             )?;
                             tx.commit()?;
                             let res = write_eval
                                 .pool
                                 .resources
-                                .get(&ready.selected_resource_id)
+                                .get(&winner.resource_id)
                                 .expect("selected resource is present in pool snapshot");
-                            let eff = evaluate_resource(&write_eval.pool, res, write_eval.now_ms);
-                            let recommended_effort = write_eval
-                                .pool
-                                .roles
-                                .get(&args.role)
-                                .and_then(|r| r.recommended_effort.clone());
+                            let recommended_effort = resolved_recommended_effort(
+                                &write_eval.pool,
+                                &args.role,
+                                &winner.resource_id,
+                            );
                             return Ok(output(
                                 "resource select",
                                 json!({
                                     "run_id": write_eval.run_id,
                                     "role": args.role,
                                     "recommended_effort": recommended_effort,
-                                    "selected": {
-                                        "resource_id": res.resource_id,
-                                        "provider_id": res.provider_id,
-                                        "model": res.model,
-                                        "quota_group": res.quota_group,
-                                        "tier": res.tier,
-                                        "quota_class": res.quota_class,
-                                        "options": res.options,
-                                        "health": eff.health,
-                                        "effective_capacity": eff.effective_capacity,
-                                        "available_slots": eff.available_slots.saturating_sub(1),
-                                    },
+                                    "selected": selected_resource_json(&write_eval.pool, res, write_eval.now_ms, true),
                                     "acquired": true,
                                     "holder_node_id": write_eval.holder_id,
                                     "leases": leases,
@@ -3427,6 +3732,20 @@ mod tests {
             .unwrap();
         }
 
+        fn recover(&self, target: &str) {
+            cmd_recover(
+                self.state_dir(),
+                Some(&self.root),
+                ResourceRecoverArgs {
+                    target: target.to_owned(),
+                    scope: CooldownScope::Auto,
+                    reason: None,
+                    attempt: None,
+                },
+            )
+            .unwrap();
+        }
+
         fn expire_cooldowns(&self) {
             let conn = Connection::open(self.dir.path().join("villv.db")).unwrap();
             conn.execute(
@@ -3505,22 +3824,22 @@ mod tests {
             "roles": {
                 "worker": {
                     "min_tier": "strong",
-                    "prefer": ["model-a"],
+                    "prefer": [["model-a"]],
                     "on_exhausted": "pause_wait"
                 },
                 "worker_fallback": {
                     "min_tier": "strong",
-                    "prefer": ["model-a", "model-b"],
+                    "prefer": [["model-a"], ["model-b"]],
                     "on_exhausted": "pause_wait"
                 },
                 "worker_escalate": {
                     "min_tier": "strong",
-                    "prefer": ["model-a"],
+                    "prefer": [["model-a"]],
                     "on_exhausted": "escalate"
                 },
                 "worker_a2": {
                     "min_tier": "strong",
-                    "prefer": ["model-a2"],
+                    "prefer": [["model-a2"]],
                     "on_exhausted": "escalate"
                 }
             }
@@ -3573,6 +3892,22 @@ mod tests {
         }
     }
 
+    fn immediate_args(role: &str, holder: &str, also: &[&str]) -> ResourceSelectArgs {
+        ResourceSelectArgs {
+            wait: false,
+            ..select_args(role, holder, also)
+        }
+    }
+
+    fn preview_args(role: &str) -> ResourceSelectArgs {
+        ResourceSelectArgs {
+            acquire: false,
+            for_node: None,
+            wait: false,
+            ..select_args(role, "", &[])
+        }
+    }
+
     fn spawn_acquire_wait(
         env: &UnitEnv,
         holder: String,
@@ -3618,6 +3953,8 @@ mod tests {
                 resource_id: "res".to_owned(),
                 provider_id: None,
                 model: None,
+                model_id: None,
+                cost_factor: 1.0,
                 quota_group: None,
                 tier: None,
                 quota_class: None,
@@ -3630,6 +3967,7 @@ mod tests {
         );
         PoolState {
             tier_order: DEFAULT_TIER_ORDER.iter().map(|s| (*s).to_owned()).collect(),
+            quota_groups: BTreeMap::new(),
             providers: BTreeMap::new(),
             resources,
             cooldowns: vec![CooldownRow {
@@ -4417,5 +4755,181 @@ mod tests {
         assert_eq!(utc, plus8);
         assert!(db::parse_rfc3339_epoch_ms("2026-12-23T10:00:00").is_err());
         assert!(db::parse_rfc3339_epoch_ms("2026-02-29T10:00:00Z").is_err());
+    }
+
+    #[test]
+    fn weighted_interval_math_is_exact_and_extreme_safe() {
+        // High-53-bit conversion: low bits discarded, full range stays in [0, 1).
+        assert_eq!(random_unit_interval(0), 0.0);
+        assert_eq!(random_unit_interval(1), 0.0);
+        assert_eq!(
+            random_unit_interval((1u64 << 11) as i64),
+            1.0 / ((1u64 << 53) as f64)
+        );
+        assert_eq!(random_unit_interval(i64::MIN), 0.5);
+        assert_eq!(random_unit_interval(-1), 1.0 - 1.0 / ((1u64 << 53) as f64));
+
+        let pick = |entries: &[(f64, f64)], raw: i64| {
+            pick_weighted_interval(&normalized_pool_weights(entries), random_unit_interval(raw))
+        };
+        // Exact raw value for a dyadic draw fraction.
+        let raw_for = |u: f64| -> i64 { (((u * ((1u64 << 53) as f64)) as u64) << 11) as i64 };
+
+        // Equal weights normalize to exactly [1, 1]: the 0.5 boundary is exact.
+        let entries = [(1.0, 1.0), (1.0, 1.0)];
+        assert_eq!(pick(&entries, raw_for(0.0)), 0);
+        assert_eq!(pick(&entries, raw_for(0.5).wrapping_sub(1)), 0);
+        assert_eq!(pick(&entries, raw_for(0.5)), 1);
+        assert_eq!(pick(&entries, -1), 1);
+
+        // 1:3 weights put the boundary near 0.25 (log/exp rounding tolerance).
+        let entries = [(1.0, 1.0), (3.0, 1.0)];
+        assert_eq!(pick(&entries, raw_for(0.2)), 0);
+        assert_eq!(pick(&entries, raw_for(0.3)), 1);
+
+        // Cost factor divides weight: 1/1 vs 3/3 behaves as 1:1, not 1:3.
+        let entries = [(1.0, 1.0), (3.0, 3.0)];
+        assert_eq!(pick(&entries, raw_for(0.4)), 0);
+        assert_eq!(pick(&entries, raw_for(0.6)), 1);
+        // 6/2 vs 1/1 behaves as 3:1 (boundary near 0.75).
+        let entries = [(6.0, 2.0), (1.0, 1.0)];
+        assert_eq!(pick(&entries, raw_for(0.7)), 0);
+        assert_eq!(pick(&entries, raw_for(0.8)), 1);
+
+        // Extreme valid weights neither overflow nor all underflow.
+        let extreme = [(f64::MAX, 1.0), (f64::MIN_POSITIVE, 1.0)];
+        for raw in [0, 1, -1, i64::MIN, i64::MAX] {
+            assert_eq!(pick(&extreme, raw), 0);
+        }
+        let extreme_cost = [(1.0, f64::MAX), (1.0, f64::MIN_POSITIVE)];
+        for raw in [0, -1, i64::MIN] {
+            assert_eq!(pick(&extreme_cost, raw), 1);
+        }
+        let mixed = [(1e-300, 1e300), (1e300, 1e-300), (1.0, 1.0)];
+        assert_eq!(pick(&mixed, 0), 1);
+        assert_eq!(pick(&mixed, -1), 1);
+
+        // Rounding fallback: a target at the total returns the last positive
+        // weight; underflowed zero-weight entries are never picked.
+        assert_eq!(pick_weighted_interval(&[1.0, 1.0], 1.0), 1);
+        assert_eq!(pick_weighted_interval(&[0.0, 1.0, 0.0], 0.0), 1);
+        assert_eq!(pick_weighted_interval(&[0.0, 1.0, 0.0], 0.999), 1);
+    }
+
+    #[test]
+    fn first_ready_group_precludes_later_groups() {
+        let mut policy = unit_policy();
+        policy["roles"]["worker"]["prefer"] = json!([["model-a"], ["model-b"]]);
+        let env = UnitEnv::new(&policy);
+        env.cooldown("model-b", "1h");
+        let out = cmd_select(env.state_dir(), Some(&env.root), preview_args("worker")).unwrap();
+        assert_eq!(out.data["selected"]["resource_id"], "model-a");
+        assert_eq!(out.data["skipped"], json!([]));
+
+        env.recover("model-b");
+        let holder = env.spawn(&env.root.clone(), "holder");
+        env.acquire(&holder, &["model-a"]).unwrap();
+        let out = cmd_select(env.state_dir(), Some(&env.root), preview_args("worker")).unwrap();
+        assert_eq!(out.data["selected"]["resource_id"], "model-b");
+        assert_eq!(
+            out.data["skipped"],
+            json!([{"resource_id": "model-a", "reason": "capacity_exhausted"}])
+        );
+    }
+
+    #[test]
+    fn ungrouped_resource_id_matching_group_name_stays_separate_pool() {
+        let policy = json!({
+            "quota_groups": {"shared": {"weight": 9}},
+            "resources": {
+                "shared": {"cost_factor": 1e300, "capacity": 1},
+                "member": {"quota_group": "shared", "cost_factor": 1e-300, "capacity": 1}
+            },
+            "roles": {"worker": {"prefer": [["shared", "member"]]}}
+        });
+        let env = UnitEnv::new(&policy);
+        // The ratio rounds the ungrouped pool's weight to zero. Treating its ID
+        // as the quota group key would incorrectly hide the second candidate.
+        let out = cmd_select(env.state_dir(), Some(&env.root), preview_args("worker")).unwrap();
+        assert_eq!(out.data["selected"]["resource_id"], "member");
+        assert_eq!(out.data["skipped"], json!([]));
+    }
+
+    #[test]
+    fn immediate_bundle_fallback_records_scope_conflict() {
+        // scope_conflict between primary and --also in a shared probing scope.
+        let env = UnitEnv::new(&unit_policy());
+        env.cooldown("provider-a", "30m");
+        env.expire_cooldowns();
+        let holder = env.spawn(&env.root.clone(), "holder");
+        let out = cmd_select(
+            env.state_dir(),
+            Some(&env.root),
+            immediate_args("worker_fallback", &holder, &["slot-a"]),
+        )
+        .unwrap();
+        assert_eq!(out.data["selected"]["resource_id"], "model-b");
+        assert_eq!(
+            out.data["skipped"],
+            json!([{
+                "resource_id": "model-a", "reason": "scope_conflict", "blocked_by": "slot-a",
+                "scope_type": "provider", "scope_id": "provider-a"
+            }])
+        );
+        assert_eq!(
+            env.lease_rows(&holder),
+            vec!["model-b".to_owned(), "slot-a".to_owned()]
+        );
+    }
+
+    #[test]
+    fn wait_write_tx_reevaluates_and_writes_only_the_drawn_bundle() {
+        let policy = json!({
+            "resources": {
+                "alpha": {"quota_group": "ga", "capacity": 1},
+                "beta": {"quota_group": "gb", "capacity": 1}
+            },
+            "roles": {"worker": {"prefer": [["alpha", "beta"]]}}
+        });
+        let env = UnitEnv::new(&policy);
+        let waiter = env.spawn(&env.root.clone(), "waiter");
+        let (entered_rx, proceed_tx, hook) = controllable_hook();
+        let mut runner = test_runner(3000, 10);
+        runner.seams.before_write = Some(hook);
+        let handle = spawn_select_wait(&env, "worker", waiter.clone(), &[], runner);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ready preflight observed before write");
+        // A competing holder takes alpha between preflight and write: the fresh
+        // write-tx evaluation must select beta without any earlier reservation.
+        env.acquire(&env.root.clone(), &["alpha"]).unwrap();
+        proceed_tx.send(()).unwrap();
+        let out = handle
+            .join()
+            .unwrap()
+            .expect("write tx selects the remaining representative");
+        assert_eq!(out.data["selected"]["resource_id"], "beta");
+        assert_eq!(
+            out.data["skipped"],
+            json!([{"resource_id": "alpha", "reason": "capacity_exhausted",
+                    "holders": [env.root]}])
+        );
+        assert_eq!(out.data["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(env.lease_rows(&waiter), vec!["beta".to_owned()]);
+        assert_eq!(env.lease_count(), 2);
+
+        // Fresh wait with two ready pools writes exactly the drawn pool's lease.
+        let env2 = UnitEnv::new(&policy);
+        let w2 = env2.spawn(&env2.root.clone(), "w2");
+        let out = select_wait(
+            env2.state_dir(),
+            &env2.root,
+            select_args("worker", &w2, &[]),
+            &test_runner(2000, 10),
+        )
+        .unwrap();
+        let rid = out.data["selected"]["resource_id"].as_str().unwrap();
+        assert!(rid == "alpha" || rid == "beta", "unexpected {rid}");
+        assert_eq!(env2.lease_rows(&w2), vec![rid.to_owned()]);
     }
 }

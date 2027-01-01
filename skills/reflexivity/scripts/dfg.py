@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build a Process Mining Directly-Follows Graph (DFG) from explicitly selected
-`0.1.0-beta.4+` (schema v3/v4) `vlv trace` JSON snapshots.
+`0.1.0-beta.4+` `vlv trace` JSON snapshots.
 
 Python 3 standard library only. No DB access, no directory scanning, and no
 reading of referenced paths. Pass only the latest prefix-aligned snapshot per
@@ -42,15 +42,33 @@ def parse_ts(raw: str) -> float:
     return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
 
 
-def activity_label(event_type: str, data) -> str:
-    if event_type == "node_reported" and isinstance(data, dict):
-        status = data.get("status")
-        if status is None and isinstance(data.get("report"), dict):
-            status = data["report"].get("status")
-        if status == "done":
-            return "report_done"
-        if status == "failed":
-            return "report_failed"
+def activity_label(event_type: str, data, path: Path, idx: int) -> str:
+    if event_type != "node_reported":
+        return event_type
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"{path}: malformed event at index {idx} (node_reported data must be a JSON object)"
+        )
+    status = data.get("status")
+    field = "data.status"
+    if status is None:
+        report = data.get("report")
+        if not isinstance(report, dict):
+            raise ValueError(
+                f"{path}: malformed event at index {idx} "
+                "(node_reported requires data.status or a report object)"
+            )
+        status = report.get("status")
+        field = "data.report.status"
+    if not isinstance(status, str) or not status.strip():
+        raise ValueError(
+            f"{path}: malformed event at index {idx} "
+            f"(node_reported {field} must be a nonblank string)"
+        )
+    if status == "done":
+        return "report_done"
+    if status == "failed":
+        return "report_failed"
     return event_type
 
 
@@ -71,8 +89,10 @@ def load_trace_json(path: Path, source_idx: int) -> dict:
     if not isinstance(source, dict):
         raise ValueError(f"{path}: data.source must be a JSON object")
     schema = source.get("schema_version")
-    if schema not in (3, 4):
-        raise ValueError(f"{path}: unsupported trace schema_version={schema!r} (expected 3 or 4)")
+    if not isinstance(schema, int) or isinstance(schema, bool) or schema <= 0:
+        raise ValueError(
+            f"{path}: source.schema_version must be a positive non-boolean integer (got {schema!r})"
+        )
     run_obj = data.get("run")
     if run_obj is not None and not isinstance(run_obj, dict):
         raise ValueError(f"{path}: data.run must be a JSON object")
@@ -95,24 +115,34 @@ def load_trace_json(path: Path, source_idx: int) -> dict:
         created_at = ev.get("created_at")
         if (
             not isinstance(ev_type, str)
+            or not ev_type.strip()
             or not isinstance(ev_seq, int)
             or isinstance(ev_seq, bool)
             or not isinstance(created_at, str)
         ):
-            raise ValueError(f"{path}: malformed event at index {idx} (requires event_seq, event_type, created_at)")
+            raise ValueError(
+                f"{path}: malformed event at index {idx} "
+                "(requires nonblank event_type string, integer event_seq, and string created_at)"
+            )
         node_id = ev.get("node_id")
         actor_id = ev.get("actor_node_id")
         ev_run_id = ev.get("run_id")
         for field_name, field_val in (("node_id", node_id), ("actor_node_id", actor_id), ("run_id", ev_run_id)):
             if field_val is not None and not isinstance(field_val, str):
                 raise ValueError(f"{path}: malformed event at index {idx} ({field_name} must be a string or null)")
+        try:
+            ts = parse_ts(created_at)
+        except ValueError as exc:
+            raise ValueError(
+                f"{path}: malformed event at index {idx} (invalid created_at timestamp)"
+            ) from exc
         events.append({
             "seq": ev_seq,
             "run_id": ev_run_id or run_id,
             "node_id": node_id,
-            "activity": activity_label(ev_type, ev.get("data")),
+            "activity": activity_label(ev_type, ev.get("data"), path, idx),
             "actor": actor_id,
-            "ts": parse_ts(created_at),
+            "ts": ts,
         })
     events.sort(key=lambda e: (e["run_id"], e["seq"]))
     return {
@@ -164,7 +194,12 @@ def build_dfg(records: list[dict], perspective: str) -> dict:
     for a, cnt in end_counts.items():
         out_total[a] += cnt
 
-    known_order = list(ALL_ACTIVITIES) + sorted(a for a in act_counts if a not in ALL_ACTIVITIES)
+    v3_only = bool(records) and all(rec["schema"] == 3 for rec in records)
+    base_activities = [
+        act for act in ALL_ACTIVITIES
+        if not (v3_only and act.startswith("resource_"))
+    ]
+    known_order = base_activities + sorted(a for a in act_counts if a not in base_activities)
     nodes_out = []
     for act in known_order:
         cnt = act_counts.get(act, 0)
@@ -321,7 +356,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="box">
     <div class="head">
       <strong id="ctitle">Directly-Follows Graph (DFG)</strong>
-      <div class="leg"><span><i style="background:var(--c1)"></i>Core</span><span><i style="background:var(--c2)"></i>Resource (v4)</span><span><i style="background:var(--warn)"></i>Collab / Loop</span><span><i style="background:var(--danger)"></i>Fail / Cancel</span></div>
+      <div class="leg"><span><i style="background:var(--c1)"></i>Core</span><span><i style="background:var(--c2)"></i>Resource</span><span><i style="background:var(--warn)"></i>Collab / Loop</span><span><i style="background:var(--danger)"></i>Fail / Cancel</span></div>
     </div>
     <svg id="svg" viewBox="0 0 704 450" preserveAspectRatio="xMidYMid meet"></svg>
     <div class="insp" id="insp"><span>Hover any activity or edge for count, P(B|A), and median/P90 transition duration.</span></div>
@@ -610,25 +645,26 @@ render();
 
 
 def build_payload(records: list[dict], perspectives: tuple[str, ...]) -> dict:
+    by_schema: dict[int, list[dict]] = defaultdict(list)
+    for record in records:
+        by_schema[record["schema"]].append(record)
     groups: dict[str, list[dict]] = {"all": records}
-    v3 = [r for r in records if r["schema"] == 3]
-    v4 = [r for r in records if r["schema"] == 4]
-    if v3 and v4:
-        groups["v3"] = v3
-        groups["v4"] = v4
+    meta = {
+        "source_count": len(records),
+        "event_count": sum(len(r["events"]) for r in records),
+        "node_count": sum(r["node_count"] for r in records),
+    }
+    for version, cohort in sorted(by_schema.items()):
+        meta[f"v{version}_sources"] = len(cohort)
+        if len(by_schema) > 1:
+            groups[f"v{version}"] = cohort
+    meta["sources"] = [
+        {"path": r["path"], "schema": r["schema"], "events": len(r["events"])}
+        for r in records
+    ]
 
     return {
-        "meta": {
-            "source_count": len(records),
-            "event_count": sum(len(r["events"]) for r in records),
-            "node_count": sum(r["node_count"] for r in records),
-            "v3_sources": len(v3),
-            "v4_sources": len(v4),
-            "sources": [
-                {"path": r["path"], "schema": r["schema"], "events": len(r["events"])}
-                for r in records
-            ],
-        },
+        "meta": meta,
         "cohorts": {
             name: {p: build_dfg(sub, p) for p in perspectives}
             for name, sub in groups.items()

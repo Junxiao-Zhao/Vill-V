@@ -18,14 +18,14 @@ use crate::{
     model::{AskRecord, NodeRecord, NodeStatus, NoteIndex, NoteRecord, NoteScope, RunRecord},
 };
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+pub const CURRENT_SCHEMA_VERSION: i32 = 5;
 pub const MIN_READONLY_SCHEMA_VERSION: i32 = 3;
 pub const DB_FILENAME: &str = "villv.db";
 pub const BUSY_TIMEOUT_MS: u64 = 10_000;
 /// Maximum timestamp representable with a 4-digit RFC3339 year (`9999-12-31T23:59:59.999Z`).
 pub const MAX_RFC3339_EPOCH_MS: i64 = 253_402_300_799_999;
 
-const SCHEMA_V4: &str = "
+const SCHEMA_V5: &str = "
 CREATE TABLE runs (
     id TEXT PRIMARY KEY NOT NULL,
     root_node_id TEXT NOT NULL,
@@ -33,6 +33,7 @@ CREATE TABLE runs (
     max_depth INTEGER NULL,
     notify_cmd TEXT,
     tier_order_json TEXT,
+    quota_groups_json TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE nodes (
@@ -113,7 +114,6 @@ CREATE TABLE resource_providers (
     run_id TEXT NOT NULL REFERENCES runs(id),
     provider_id TEXT NOT NULL,
     disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)),
-    priority INTEGER NOT NULL DEFAULT 100,
     filter_mode TEXT NOT NULL CHECK(filter_mode IN ('none','allowlist','denylist')),
     patterns_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL,
@@ -124,6 +124,8 @@ CREATE TABLE resources (
     resource_id TEXT NOT NULL,
     provider_id TEXT,
     model TEXT,
+    model_id TEXT,
+    cost_factor REAL NOT NULL DEFAULT 1.0 CHECK(cost_factor > 0),
     quota_group TEXT,
     tier TEXT,
     quota_class TEXT,
@@ -154,7 +156,7 @@ CREATE TABLE resource_roles (
     prefer_json TEXT NOT NULL DEFAULT '[]',
     recommended_effort TEXT,
     allow_scarce INTEGER NOT NULL DEFAULT 0 CHECK(allow_scarce IN (0,1)),
-    heterogeneous INTEGER NOT NULL DEFAULT 0 CHECK(heterogeneous IN (0,1)),
+    effort_overrides_json TEXT NOT NULL DEFAULT '{}',
     on_exhausted TEXT NOT NULL DEFAULT 'pause_wait'
         CHECK(on_exhausted IN ('pause_wait','escalate')),
     updated_at TEXT NOT NULL,
@@ -233,7 +235,7 @@ pub fn open_db_for_init(state_dir: &Path) -> Result<Connection, VlvError> {
                     "unversioned database already contains user tables",
                 ));
             }
-            tx.execute_batch(SCHEMA_V4)?;
+            tx.execute_batch(SCHEMA_V5)?;
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             Ok(())
         })?;
@@ -1399,7 +1401,7 @@ mod tests {
         )))
         .is_err());
         let conn = Connection::open(dir.path().join(DB_FILENAME)).unwrap();
-        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
         drop(conn);
         assert!(open_db_readonly_with(dir.path(), |_| Err(failure(
             rusqlite::ffi::SQLITE_READONLY
@@ -1420,7 +1422,7 @@ mod tests {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )
         .unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 4);
+        assert_eq!(user_version(&conn).unwrap(), 5);
         assert_eq!(
             sqlite_immutable_uri_from_str("/tmp/a%?#", false).unwrap(),
             "file:///tmp/a%25%3F%23?immutable=1"
@@ -1522,10 +1524,10 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn init_creates_v4_and_rejects_nonempty_unversioned_db() {
+    fn init_creates_v5_and_rejects_nonempty_unversioned_db() {
         let dir = tempdir().unwrap();
         let conn = open_db_for_init(dir.path()).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 4);
+        assert_eq!(user_version(&conn).unwrap(), 5);
         let tables = query(
             &conn,
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
@@ -1568,22 +1570,28 @@ mod tests {
     }
 
     #[test]
-    fn existing_database_admission_enforces_v4_write_and_v3_v4_readonly() {
+    fn existing_database_admission_enforces_v5_write_and_v3_to_v5_readonly() {
         let dir = tempdir().unwrap();
         for open in [open_db_existing, open_db_readonly] {
             assert_eq!(open(dir.path()).unwrap_err().exit_code(), 4);
         }
         let conn = Connection::open(dir.path().join(DB_FILENAME)).unwrap();
-        for version in [0, 1, -1, 2, 3, 5] {
+        for version in [0, 1, -1, 2, 3, 4, 5, 6] {
             conn.pragma_update(None, "user_version", version).unwrap();
+            if version == 5 {
+                assert!(open_db_existing(dir.path()).is_ok());
+                assert!(open_db_readonly(dir.path()).is_ok());
+                assert!(open_db_for_init(dir.path()).is_ok());
+                continue;
+            }
             let error = open_db_existing(dir.path()).unwrap_err();
             assert_eq!(error.exit_code(), 3);
             assert_eq!(error.code(), "UNSUPPORTED_SCHEMA_VERSION");
             assert_eq!(
                 error.details().unwrap(),
-                &json!({"found_version": version, "supported_version": 4})
+                &json!({"found_version": version, "supported_version": 5})
             );
-            if version == 3 {
+            if (3..=5).contains(&version) {
                 assert!(open_db_readonly(dir.path()).is_ok());
             } else {
                 let error = open_db_readonly(dir.path()).unwrap_err();
@@ -1591,7 +1599,7 @@ mod tests {
                 assert_eq!(error.code(), "UNSUPPORTED_SCHEMA_VERSION");
                 assert_eq!(
                     error.details().unwrap(),
-                    &json!({"found_version": version, "supported_version": 4})
+                    &json!({"found_version": version, "supported_version": 5})
                 );
             }
             if version != 0 {
@@ -1604,7 +1612,7 @@ mod tests {
 
     fn graph() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA_V4).unwrap();
+        conn.execute_batch(SCHEMA_V5).unwrap();
         conn.execute_batch(
             "INSERT INTO runs(id, root_node_id, workspace, created_at)
              VALUES ('run1', 'r', '/work', 'now'), ('run2', 'other', '/other', 'now');",
