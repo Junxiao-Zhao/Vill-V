@@ -11,7 +11,7 @@ Sole normative source for Vill-V mandate, ownership, hardening approval, univers
 
 ## Mandate alignment
 
-Apply this checklist when asked to align permissions or goals, check for gaps, submit a plan for approval, on an unclear fresh `root` or domain handoff, whenever grants or constraints change, or when stopping at the former `Human Gate #1`. `root` checks evidence read-only, briefs the user, and waits for confirmation before `vlv init`, dispatch, or edits. Direct starts retain required gates.
+Apply this checklist when asked to align permissions or goals, check for gaps, submit a plan for approval, on an unclear fresh `root` or domain handoff, or whenever grants or constraints change. `root` checks evidence read-only, briefs the user, and waits for confirmation before `vlv init`, dispatch, or edits. Direct starts retain required gates.
 
 1. **Goal & acceptance evidence**: State the original goal, deliverables, proof of acceptance, and the distinction between delivery and acceptance.
 2. **Scope & authority**: State included and excluded work, authority to investigate, implement, publish, merge, or approve merges, and explicit stops.

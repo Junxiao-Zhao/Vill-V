@@ -83,7 +83,7 @@ The four topology modes live in [skills/villv/references/topologies.md](skills/v
 
 Current paired release: **`0.1.0-beta.7`** (`vlv` binary + `skills/` family, SQLite `user_version = 5`).
 
-> **Before upgrading or overwriting an existing install,** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. Start v5 in a fresh state directory using the orthogonal routing policy with `quota_groups`, `models`, `roles` and `slots`. This applies when moving from v4 or from an unpublished v5 build. See the [resource policy example](skills/villv/references/cli-reference.md#resource-pool-commands-vlv-resource). Beta.7 reads v3 and v4 runs without migrating them. For writes, use the paired Beta.4 binaries for v3 and Beta.5 or Beta.6 binaries for v4. `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
+> **Before upgrading or overwriting an existing install,** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. Start v5 in a fresh state directory using the orthogonal routing policy with `quota_groups`, `models`, `roles`, and `slots`. See the [resource policy example](skills/villv/references/cli-reference.md#resource-pool-commands-vlv-resource). Beta.7 reads v3 and v4 runs without migrating them. For writes, use the paired Beta.4 binaries for v3 and Beta.5 or Beta.6 binaries for v4. `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
 
 Download the standalone CLI from [Releases](https://github.com/Junxiao-Zhao/Vill-V/releases). Choose Linux, macOS or Windows and `amd64` (x86-64) or `arm64` (AArch64). Rename it to `vlv` (`vlv.exe` on Windows). On Linux and macOS run `chmod +x vlv`. For agent integration, get the matching `skills/` directory separately from the same tag.
 
@@ -197,7 +197,7 @@ For a `$reflexivity` review, save the first command's JSON output and select the
 
 Both JSON and HTML exports include full task text, notes, asks, and local paths. Protect them with the same permissions as the original state database.
 
-Built-in `vlv trace --run <run_id> [--html <file>]` replaces the retired standalone Python script; see [CLI reference §2](skills/villv/references/cli-reference.md#2-commands--non-obvious-semantics).
+See [CLI reference §2](skills/villv/references/cli-reference.md#2-commands--non-obvious-semantics) for trace flags and guarantees.
 
 ## Documentation
 
