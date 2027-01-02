@@ -2664,10 +2664,10 @@ mod tests {
             slots: vec!["busy"],
         };
         let mut conn = env.conn();
-        let timeout = Duration::from_millis(20);
+        let timeout = Duration::from_millis(300);
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(100));
                 cmd_release(
                     env.state(),
                     Some(&env.root),

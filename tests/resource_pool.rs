@@ -614,7 +614,7 @@ fn routing_policy() -> Value {
             "vendor/main": {
                 "tier": "strong",
                 "cost_factor": 2,
-                "allowed_roles": ["work*", "review"],
+                "allowed_roles": ["work*", "review", "main"],
                 "routes": {
                     "a": {"capacity": 2, "dispatch_model": "alias", "options": {"effort": "default", "flag": true, "max": 2}},
                     "b": {"capacity": 1, "dispatch_model": "different", "cost_factor": 4}
@@ -1670,7 +1670,7 @@ fn a_static_or_long_cooldown_blocker_does_not_wait_for_a_busy_slot() {
         "RESOURCE_EXHAUSTED",
     );
     assert_eq!(failure["details"]["blocked_by"], "build");
-    cli.err(
+    let long_cd = cli.err(
         &[
             "resource", "acquire", "--role", "main", "--slot", "build", "--for", &child, "--as",
             &root, "--wait",
@@ -1679,6 +1679,67 @@ fn a_static_or_long_cooldown_blocker_does_not_wait_for_a_busy_slot() {
         "RESOURCE_EXHAUSTED",
     );
     assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(long_cd["details"]["skipped"][0]["reason"], "cooldown");
+    assert!(long_cd["details"]["next_cooldown_expiry"].is_string());
+    assert!(long_cd["details"].get("wait_timed_out").is_none());
+    let status = cli.ok(&["resource", "status", "--node", &child]);
+    assert_eq!(status["leases"], json!([]));
+}
+
+#[test]
+fn v5_enforces_role_denylist_and_first_eligible_representative_per_pool() {
+    let cli = Cli::new();
+    let (_, root) = cli.init();
+    let policy = json!({
+        "quota_groups": {"g": {}},
+        "models": {
+            "bad": {
+                "disallowed_roles": ["prot*"],
+                "routes": {"g": {"capacity": 1}}
+            },
+            "z": {
+                "routes": {"g": {"capacity": 1, "cost_factor": 1.0}}
+            },
+            "a": {
+                "routes": {"g": {"capacity": 1, "cost_factor": 1e-100}}
+            }
+        },
+        "roles": {
+            "protected": {"prefer": [["bad"]]},
+            "allowed": {"prefer": [["bad"]]},
+            "pick": {"prefer": [["z", "a"]]}
+        }
+    });
+    cli.set(&root, &policy);
+
+    let denied = cli.err(
+        &["resource", "acquire", "--dry-run", "--role", "protected"],
+        3,
+        "RESOURCE_EXHAUSTED",
+    );
+    assert_eq!(
+        denied["details"]["skipped"],
+        json!([{"route_id": "g/bad", "reason": "role_denylist"}])
+    );
+    let allowed = cli.ok(&["resource", "acquire", "--dry-run", "--role", "allowed"]);
+    assert_eq!(allowed["route"]["route_id"], "g/bad");
+
+    let first = cli.ok(&["resource", "acquire", "--dry-run", "--role", "pick"]);
+    assert_eq!(first["route"]["route_id"], "g/z");
+    let second = cli.ok(&[
+        "resource",
+        "acquire",
+        "--dry-run",
+        "--role",
+        "pick",
+        "--exclude",
+        "g/z",
+    ]);
+    assert_eq!(second["route"]["route_id"], "g/a");
+    assert_eq!(
+        second["skipped"],
+        json!([{"route_id": "g/z", "reason": "excluded_route"}])
+    );
 }
 
 #[test]
