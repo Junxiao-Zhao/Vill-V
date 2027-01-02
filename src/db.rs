@@ -33,7 +33,6 @@ CREATE TABLE runs (
     max_depth INTEGER NULL,
     notify_cmd TEXT,
     tier_order_json TEXT,
-    quota_groups_json TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE nodes (
@@ -110,36 +109,43 @@ CREATE TABLE id_counters (
     prefix TEXT PRIMARY KEY NOT NULL,
     next_val INTEGER NOT NULL
 );
-CREATE TABLE resource_providers (
+CREATE TABLE resource_quota_groups (
     run_id TEXT NOT NULL REFERENCES runs(id),
-    provider_id TEXT NOT NULL,
-    disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)),
-    filter_mode TEXT NOT NULL CHECK(filter_mode IN ('none','allowlist','denylist')),
-    patterns_json TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (run_id, provider_id)
-);
-CREATE TABLE resources (
-    run_id TEXT NOT NULL REFERENCES runs(id),
-    resource_id TEXT NOT NULL,
+    quota_group TEXT NOT NULL,
     provider_id TEXT,
-    model TEXT,
-    model_id TEXT,
-    cost_factor REAL NOT NULL DEFAULT 1.0 CHECK(cost_factor > 0),
-    quota_group TEXT,
-    tier TEXT,
-    quota_class TEXT,
-    capacity INTEGER NOT NULL CHECK(capacity >= 1),
-    role_filter_mode TEXT NOT NULL DEFAULT 'none'
-        CHECK(role_filter_mode IN ('none','allowlist','denylist')),
-    role_patterns_json TEXT NOT NULL DEFAULT '[]',
-    options_json TEXT NOT NULL DEFAULT '{}',
+    weight REAL NOT NULL CHECK(weight > 0),
+    disabled INTEGER NOT NULL CHECK(disabled IN (0,1)),
+    effort_key TEXT,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (run_id, resource_id)
+    PRIMARY KEY (run_id, quota_group)
+);
+CREATE TABLE resource_routes (
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    route_id TEXT NOT NULL,
+    quota_group TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    dispatch_model TEXT NOT NULL,
+    tier TEXT,
+    cost_factor REAL NOT NULL CHECK(cost_factor > 0),
+    scarce INTEGER NOT NULL CHECK(scarce IN (0,1)),
+    capacity INTEGER NOT NULL CHECK(capacity >= 1),
+    role_filter_mode TEXT NOT NULL CHECK(role_filter_mode IN ('none','allowlist','denylist')),
+    role_patterns_json TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, route_id),
+    FOREIGN KEY (run_id, quota_group) REFERENCES resource_quota_groups(run_id, quota_group)
+);
+CREATE TABLE resource_slots (
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    slot_id TEXT NOT NULL,
+    capacity INTEGER NOT NULL CHECK(capacity >= 1),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, slot_id)
 );
 CREATE TABLE resource_cooldowns (
     run_id TEXT NOT NULL REFERENCES runs(id),
-    scope_type TEXT NOT NULL CHECK(scope_type IN ('resource','quota_group','provider')),
+    scope_type TEXT NOT NULL CHECK(scope_type IN ('route','quota_group','provider')),
     scope_id TEXT NOT NULL,
     health_state TEXT NOT NULL CHECK(health_state IN ('cooldown','probing')),
     cooldown_until TEXT NOT NULL,
@@ -156,25 +162,34 @@ CREATE TABLE resource_roles (
     prefer_json TEXT NOT NULL DEFAULT '[]',
     recommended_effort TEXT,
     allow_scarce INTEGER NOT NULL DEFAULT 0 CHECK(allow_scarce IN (0,1)),
-    effort_overrides_json TEXT NOT NULL DEFAULT '{}',
+    overrides_json TEXT NOT NULL DEFAULT '{}',
     on_exhausted TEXT NOT NULL DEFAULT 'pause_wait'
         CHECK(on_exhausted IN ('pause_wait','escalate')),
     updated_at TEXT NOT NULL,
     PRIMARY KEY (run_id, role_name)
 );
-CREATE TABLE resource_leases (
+CREATE TABLE resource_route_leases (
     lease_id TEXT PRIMARY KEY NOT NULL,
     run_id TEXT NOT NULL REFERENCES runs(id),
-    resource_id TEXT NOT NULL,
+    route_id TEXT NOT NULL,
     holder_node_id TEXT NOT NULL REFERENCES nodes(id),
     holder_attempt INTEGER NOT NULL,
     acquired_by_node_id TEXT NOT NULL REFERENCES nodes(id),
     acquired_at TEXT NOT NULL,
-    FOREIGN KEY (run_id, resource_id) REFERENCES resources(run_id, resource_id),
-    UNIQUE (run_id, resource_id, holder_node_id)
+    FOREIGN KEY (run_id, route_id) REFERENCES resource_routes(run_id, route_id),
+    UNIQUE (run_id, holder_node_id)
 );
-CREATE INDEX resource_leases_res ON resource_leases(run_id, resource_id);
-CREATE INDEX resource_leases_holder ON resource_leases(holder_node_id);
+CREATE TABLE resource_slot_leases (
+    lease_id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    slot_id TEXT NOT NULL,
+    holder_node_id TEXT NOT NULL REFERENCES nodes(id),
+    holder_attempt INTEGER NOT NULL,
+    acquired_by_node_id TEXT NOT NULL REFERENCES nodes(id),
+    acquired_at TEXT NOT NULL,
+    FOREIGN KEY (run_id, slot_id) REFERENCES resource_slots(run_id, slot_id),
+    UNIQUE (run_id, slot_id, holder_node_id)
+);
 ";
 
 fn user_version(conn: &Connection) -> rusqlite::Result<i32> {
@@ -1324,6 +1339,99 @@ pub(crate) fn run_active_non_root_nodes(
     )?)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaseKind {
+    Route,
+    Slot,
+}
+
+impl LeaseKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Route => "route",
+            Self::Slot => "slot",
+        }
+    }
+
+    pub(crate) fn table(self) -> &'static str {
+        match self {
+            Self::Route => "resource_route_leases",
+            Self::Slot => "resource_slot_leases",
+        }
+    }
+
+    pub(crate) fn target_column(self) -> &'static str {
+        match self {
+            Self::Route => "route_id",
+            Self::Slot => "slot_id",
+        }
+    }
+}
+
+pub(crate) struct ResourceLease {
+    pub lease_id: String,
+    pub kind: LeaseKind,
+    pub target_id: String,
+    pub holder_node_id: String,
+    pub holder_attempt: u64,
+    pub acquired_by_node_id: String,
+    pub acquired_at: String,
+}
+
+impl ResourceLease {
+    pub(crate) fn event_json(&self) -> Value {
+        json!({
+            "lease_id": self.lease_id,
+            "target_kind": self.kind.as_str(),
+            "target_id": self.target_id,
+            "holder_node_id": self.holder_node_id,
+            "holder_attempt": self.holder_attempt,
+        })
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        let mut data = self.event_json();
+        data["acquired_by_node_id"] = json!(self.acquired_by_node_id);
+        data["acquired_at"] = json!(self.acquired_at);
+        data
+    }
+}
+
+pub(crate) fn resource_leases(
+    conn: &Connection,
+    run_id: &str,
+    node_ids: Option<&[String]>,
+) -> Result<Vec<ResourceLease>, VlvError> {
+    let ids_json = node_ids.map(|ids| json!(ids).to_string());
+    let mut leases = Vec::new();
+    for kind in [LeaseKind::Route, LeaseKind::Slot] {
+        let table = kind.table();
+        let column = kind.target_column();
+        leases.extend(query(
+            conn,
+            &format!(
+                "SELECT lease_id, {column}, holder_node_id, holder_attempt, acquired_by_node_id, acquired_at
+                 FROM {table}
+                 WHERE run_id = ?1 AND (?2 IS NULL OR holder_node_id IN (SELECT value FROM json_each(?2)))
+                 ORDER BY rowid"
+            ),
+            params![run_id, ids_json],
+            |row| {
+                Ok(ResourceLease {
+                    lease_id: row.get(0)?,
+                    kind,
+                    target_id: row.get(1)?,
+                    holder_node_id: row.get(2)?,
+                    holder_attempt: row.get(3)?,
+                    acquired_by_node_id: row.get(4)?,
+                    acquired_at: row.get(5)?,
+                })
+            },
+        )?);
+    }
+    Ok(leases)
+}
+
 pub(crate) fn release_leases_for_nodes(
     tx: &Transaction<'_>,
     run_id: &str,
@@ -1332,46 +1440,45 @@ pub(crate) fn release_leases_for_nodes(
     reason: &str,
     now: &str,
 ) -> Result<Vec<Value>, VlvError> {
-    if node_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ids_json = json!(node_ids).to_string();
-    let leases = query(
-        tx,
-        "SELECT lease_id, resource_id, holder_node_id, holder_attempt
-         FROM resource_leases
-         WHERE run_id = ?1 AND holder_node_id IN (SELECT value FROM json_each(?2))
-         ORDER BY rowid",
-        params![run_id, ids_json],
-        |row| {
-            Ok(json!({
-                "lease_id": row.get::<_, String>("lease_id")?,
-                "resource_id": row.get::<_, String>("resource_id")?,
-                "holder_node_id": row.get::<_, String>("holder_node_id")?,
-                "holder_attempt": row.get::<_, u64>("holder_attempt")?,
-            }))
-        },
-    )?;
-    if leases.is_empty() {
-        return Ok(leases);
-    }
-    tx.execute(
-        "DELETE FROM resource_leases
-         WHERE run_id = ?1 AND holder_node_id IN (SELECT value FROM json_each(?2))",
-        params![run_id, ids_json],
-    )?;
-    append_event(
+    let leases = resource_leases(tx, run_id, Some(node_ids))?;
+    release_resource_leases(
         tx,
         run_id,
         node_ids.first().map(String::as_str),
-        "resource_released",
-        Some(actor_id),
-        &json!({
-            "reason": reason,
-            "leases": leases,
-        }),
+        actor_id,
+        reason,
         now,
-    )?;
+        leases,
+    )
+}
+
+pub(crate) fn release_resource_leases(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    node_id: Option<&str>,
+    actor_id: &str,
+    reason: &str,
+    now: &str,
+    leases: Vec<ResourceLease>,
+) -> Result<Vec<Value>, VlvError> {
+    for lease in &leases {
+        tx.execute(
+            &format!("DELETE FROM {} WHERE lease_id = ?1", lease.kind.table()),
+            [&lease.lease_id],
+        )?;
+    }
+    let leases: Vec<Value> = leases.iter().map(ResourceLease::event_json).collect();
+    if !leases.is_empty() {
+        append_event(
+            tx,
+            run_id,
+            node_id,
+            "resource_released",
+            Some(actor_id),
+            &json!({"reason": reason, "leases": leases}),
+            now,
+        )?;
+    }
     Ok(leases)
 }
 
@@ -1544,10 +1651,12 @@ mod tests {
                 "nodes",
                 "notes",
                 "resource_cooldowns",
-                "resource_leases",
-                "resource_providers",
+                "resource_quota_groups",
                 "resource_roles",
-                "resources",
+                "resource_route_leases",
+                "resource_routes",
+                "resource_slot_leases",
+                "resource_slots",
                 "runs"
             ]
         );

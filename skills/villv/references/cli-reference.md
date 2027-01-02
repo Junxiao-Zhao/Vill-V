@@ -14,7 +14,7 @@ Reference for `vlv` (`0.1.0-beta.7`, SQLite `user_version = 5`, envelope `vlv/v0
 | `0.1.0-beta.4` | `3` | `vlv/v0.1.0-beta.1` | Adds built-in `trace` (JSON & `--html`); writes against v3 runs stay on Beta.4 pair. |
 | `0.1.0-beta.5` | `4` | `vlv/v0.1.0-beta.1` | New runs use v4 (`vlv resource`, `run_active_nodes`, trace resource summaries). Reads v3 DBs read-only without migrating; rejects v2 / unknown schemas. |
 | `0.1.0-beta.6` | `4` | `vlv/v0.1.0-beta.1` | Adds opt-in resource waits. Same compatibility as Beta.5. |
-| `0.1.0-beta.7` | `5` | `vlv/v0.1.0-beta.1` | Adds grouped resource routing. Reads v3 and v4 without migrating. Use the original pairs for writes. |
+| `0.1.0-beta.7` | `5` | `vlv/v0.1.0-beta.1` | Adds orthogonal model routes and external slots. Reads v3/v4 without migration. Use original pairs for writes and a fresh state directory for v5. |
 
 - **Continuing existing runs**: Keep existing runs in their original `--state <dir>` with the paired launcher + binary (`VLV_BIN` if pointing to a preserved binary). If a `pending` node's saved brief points to an old launcher after switching pairs, recover read-only via `show <id> --brief`, verify initial-dispatch preconditions, and forward verbatim.
 - **Launcher (`bin/vlv`, `bin/vlv.ps1`)**: Require exact version match, export `VLV_LAUNCHER`, and resolve in order: (1) `VLV_BIN` (fails fast on mismatch), (2) `PATH` (skips mismatches), (3) local `<repo>/target/{release,debug}/vlv` & `${CARGO_HOME:-$HOME/.cargo}/bin/vlv`, (4) stderr build/install hint (exit `1`). Launcher version failure exits `1` on stderr; incompatible DB schema returns JSON `UNSUPPORTED_SCHEMA_VERSION` (exit `3`).
@@ -41,7 +41,7 @@ Run `vlv --help` or `vlv <command> --help` (including `vlv note <subcmd> --help`
 | `ask` | Keeps node `active`, records `attempt = node.attempt`, and fires optional notify hook post-commit. Allowed even when `own_open_asks > 0`. |
 | `answer` | `active` `root` only; transitions `open` ask -> `answered` without mutating node status or creating a note. Non-`open` ask raises `CONFLICT`. |
 | `note` | `note add`: `--content` is a literal string (`--content -` stores `-`; only file flags read stdin). Non-`root` mounts only on self; `root` may mount on any `pending \| active \| failed` node (or supersede an existing `run` note on a terminal mount). `--supersedes` requires `root` or original author on the exact same `run_id`, `scope`, and mount `node_id` (mismatch -> `GUARDRAIL_VIOLATION`, already superseded -> `CONFLICT`). `note list`: omitting `--node` returns `run` notes only (`--scope subtree` requires `--node`); with `--node <X>` (when `--scope` is omitted), returns `run` notes + `subtree` notes on `X` and ancestors (never descendants — query `--node <child> --scope subtree` to read a child's `subtree` notes). |
-| `resource` | Resource pools and slot leasing (`set`, `status`, `select`, `acquire`, `release`, `cooldown`, `recover`) — see [Resource Pool Commands (`vlv resource`)](#resource-pool-commands-vlv-resource). |
+| `resource` | Resource pools and slot leasing (`set`, `status`, `acquire`, `release`, `cooldown`, `recover`) — see [Resource Pool Commands (`vlv resource`)](#resource-pool-commands-vlv-resource). |
 
 ### Input Schemas & Single-Body Artifacts
 
@@ -50,32 +50,36 @@ Run `vlv --help` or `vlv <command> --help` (including `vlv note <subcmd> --help`
 
 ### Resource Pool Commands (`vlv resource`)
 
-Models and generic concurrency slots share the resource pool. Leases are tied to nodes.
+Model leases use role-selected routes. External concurrency leases use named slots. Both are tied to nodes.
 
 ```json
 {
-  "quota_groups": { "pool-a": { "weight": 3 }, "pool-b": { "weight": 1 } },
-  "providers": { "provider-a": { "denylist": ["*legacy*"] } },
-  "resources": {
-    "review-a": { "provider": "provider-a", "model": "model-x", "model_id": "shared-model", "quota_group": "pool-a", "cost_factor": 2, "tier": "strong", "capacity": 2 },
-    "review-b": { "model": "model-y", "quota_group": "pool-b", "tier": "strong", "capacity": 1 },
-    "review-fallback": { "model": "model-z", "tier": "strong", "capacity": 1 },
-    "heavy-build": { "capacity": 2 }
+  "quota_groups": {
+    "pool-a": { "provider": "host-a", "weight": 3, "effort_key": "effort" },
+    "pool-b": { "provider": "host-b" }
+  },
+  "models": {
+    "model-x": { "tier": "strong", "routes": {
+      "pool-a": { "capacity": 2, "cost_factor": 2 },
+      "pool-b": { "capacity": 1, "dispatch_model": "host-model-x" }
+    }}
   },
   "roles": {
-    "reviewer": { "min_tier": "strong", "prefer": [["review-a", "review-b"], ["review-fallback"]], "recommended_effort": "high", "effort_overrides": { "review-b": "xhigh" } }
-  }
+    "reviewer": { "min_tier": "strong", "prefer": [["model-x"]], "recommended_effort": "high",
+      "overrides": { "pool-b/model-x": { "effort": "high" } } }
+  },
+  "slots": { "heavy-build": { "capacity": 2 } }
 }
 ```
 
-- **`resource set`** atomically replaces the policy for an active root. It rejects removing leased resources (`CONFLICT`, exit `5`) and preserves cooldowns on retained resources unless `--reset-health` is passed. Tiers default to `["light", "standard", "strong"]` in ascending order. Providers may be disabled or specify an allowlist or denylist on the dispatch `model`. Resources may specify `allowed_roles` or `disallowed_roles`.
-- **Grouped selection** evaluates `prefer` from left to right and draws only from the first group with eligible resources. Each named quota group contributes its first eligible resource. An ungrouped resource represents itself. The draw is proportional to quota-group weight divided by the representative's cost factor. Unspecified weights and cost factors default to 1. Explicit values must be finite and positive. Preference entries must be unique declared resource IDs in nested arrays. For v4 status, each stored flat entry appears as a singleton group. Convert old model entries to resource IDs when writing a v5 policy.
-- **Eligibility** applies provider and resource filters, `min_tier`, and `allow_scarce` (default false). `--exclude` matches resource IDs and `--exclude-model` matches logical `model_id`, which defaults to the dispatch `model`. With `--acquire`, eligibility covers the entire bundle including `--also` slots. The final draw and leases share one SQLite `IMMEDIATE` transaction. Read-only preview may draw independently.
-- **`--wait`** applies to `resource acquire` and `resource select --acquire`. It polls outside the transaction every 250 ms for up to 15 minutes on transient capacity, probing or short cooldowns. Deferred preflight holds no leases and makes no draw. The write transaction checks the latest policy before selecting. Ready fallbacks win over waiting. Missing resources, holder lease conflicts, invalid actor or run scope, incompatible probing bundles and cooldowns longer than the remaining budget fail fast. Success adds `waited_ms`. A blocker still present when an admitted retry exhausts the budget returns `wait_timed_out: true` and `waited_ms`. Blocked selections expose `skipped[]` and applicable `blocked_by`, `holders` or `cooldown_until` details. SQLite `BUSY`/`LOCKED` is not retried by `--wait`.
-- **Effort** comes from the role's `effort_overrides` entry for the selected resource, then its `recommended_effort`. The response reports the result as `recommended_effort`. Host options pinned in `selected.options` take precedence.
-
-- **3-scope cooldown & `probing` cap=1 (`cooldown` / `recover`)**: Keyed by `(scope_type, scope_id)` across `resource`, `quota_group`, and `provider` (`cooldown --scope auto` resolves a resource with `quota_group` to that group; `recover --scope auto` on a resource matches an existing cooldown first—unexpired over expired, then `resource` > `quota_group` > `provider`—before falling back). Strictest matching scope wins: `cooldown` (`now < cooldown_until`, effective capacity `0`) > `probing` (`now >= cooldown_until`, **total active leases across the probing scope capped at `1`**) > `available`. Any `active` node may set cooldown (`--for` composite duration or future RFC3339 `--until`) and may `recover` once `probing`; only `root` may clear an unexpired cooldown.
-- **Same-transaction auto-release**: `report`, `fail`, `cancel`, and `retry` release all leases held by affected nodes atomically (`resource_released`).
+- **`set --file <FILE|-> --as <root>`** replaces policy atomically. Routes are named `<quota_group>/<model_id>`. Route, pool, provider and slot names occupy disjoint namespaces. Pools can be disabled or unreferenced. Tiers default to `["light","standard","strong"]`. Removing a leased target or changing a leased route's provider or dispatch model returns `CONFLICT`. Retained cooldowns survive unless `--reset-health` is passed. Replace v4 policy JSON before starting a fresh v5 run.
+- **`status [--run <run>] [--route <id>] [--slot <id>] [--node <holder>]`** shows policy, health and leases. Route and slot filters take the union, then the holder filter intersects it. Capacity counts all run leases. Published v3/v4 databases retain their historical read-only projection and reject the typed filters.
+- **`acquire [--role <role>] [--slot <id>]... --for <child> --as <actor>`** commits one model route and/or slots atomically. For a role, only a direct parent or root may borrow for a pending or active non-root child, with explicit `--for` and no self-borrowing. Each node can hold one model route. Slot-only calls may also borrow for self and default `--for` to the actor. `--dry-run` checks the same live eligibility and slot capacity without leasing, ignores `--as`, rejects `--for`, `--wait` and `--attempt`, and needs v5.
+- **Routing** draws from the first available `prefer` group, with the first eligible route per pool weighted by pool weight divided by route cost. Both default to 1. A preference token is an exact route or a logical model expanded in pool order. Each route may appear once per role. Filters include disabled pools, model role globs, `min_tier`, `allow_scarce`, and exclusions. `--exclude` uses exact route IDs. `--exclude-model` excludes all routes of every logical model whose ID or dispatch model matches the token exactly. Unknown tokens emit `UNMATCHED_EXCLUDE_MODEL` or appear in `details.unmatched_exclude_models` after snapshot-based failures.
+- **Host dispatch** uses `route.provider_id`, `route.model` and `route.options`. Record `route.model_id` for cross-pool identity. Options merge role recommendation under the pool's `effort_key`, route defaults, model override, and exact route override in that order. Values are strings, booleans or finite numbers. A configured effort key takes a non-blank string. Top-level `recommended_effort` reflects the final effort value or role recommendation. Omit empty options if the host treats `{}` as clearing inherited options, as T3 Code does.
+- **`--wait`** polls transient blockers outside transactions every 250 ms for up to 15 minutes. It pins the holder's attempt across preflight and the final write. Ready fallbacks win over waiting. Check `skipped[].holders` for route contention and `blocked_by` for a full slot in a combined request. Successful waits return `waited_ms`. Timeouts include `wait_timed_out` and `waited_ms`.
+- **`release --model [--slot <id>]...`**, **`release --slot <id>`** or **`release --all`** release actual matches, with `--for` defaulting to self. Roll back a failed launch using its actual leased targets and original holder. An empty match writes no event. `report`, `fail`, `cancel` and `retry` release both lease kinds in the same transaction.
+- **`cooldown` / `recover`** cover route, quota group or provider. Slots reject both commands. Auto cooldown on a route targets its pool, while auto recover on a route prefers unexpired coverage and then route > pool > provider. Unexpired cooldowns block leasing and only root may clear them early. Expired cooldowns allow one probing lease across the covered routes.
 
 ### `NoteIndex` vs. Bodies & `latest_external_note_id`
 
@@ -107,7 +111,7 @@ Models and generic concurrency slots share the resource pool. Leases are tied to
 
 Commands emit one `vlv/v0.1.0-beta.1` JSON envelope on stdout (`{"vlv_schema","ok","command","data","warnings"}` on success; `{"vlv_schema","ok":false,"command","error":{"code","exit_code","message","details"}}` on error). Plain text occurs only on `--help`/`--version`, bare TTY `vlv` (exit `2`), and launcher failure (stderr, exit `1`).
 
-- **Warnings**: `NOTIFY_HOOK_FAILED`, `ROOT_RUN_NOTE_ON_CHILD`, `NOTES_TRUNCATED`, `IDEMPOTENT_REUSE_NON_PENDING`, `RECLAIMED_ACTIVE_NODE`, `NO_ACTIVE_RUNS`, `PARENT_OPEN_ASKS_BLOCKING`, `DEPENDENCY_NOT_FOUND`.
+- **Warnings**: `NOTIFY_HOOK_FAILED`, `ROOT_RUN_NOTE_ON_CHILD`, `NOTES_TRUNCATED`, `IDEMPOTENT_REUSE_NON_PENDING`, `RECLAIMED_ACTIVE_NODE`, `NO_ACTIVE_RUNS`, `PARENT_OPEN_ASKS_BLOCKING`, `DEPENDENCY_NOT_FOUND`, `UNMATCHED_EXCLUDE_MODEL`.
 
 | Error `code` | Exit | Protocol Reaction (CLI `error.message` gives exact command context) |
 | :--- | :---: | :--- |
@@ -118,16 +122,15 @@ Commands emit one `vlv/v0.1.0-beta.1` JSON envelope on stdout (`{"vlv_schema","o
 | `ACTIVE_RUN_EXISTS` | `3` | Candidate run exists in `--state`; inspect via `tree`/`show` or pass `--new-run`. |
 | `BUDGET_EXCEEDED` | `3` | Depth/children/retries ceiling hit; stop expanding, `cancel`, or escalate. |
 | `GUARDRAIL_VIOLATION` | `3` | Admission, mount, `--supersedes` scope/author, or non-`root` early `recover` violation. |
-| `RESOURCE_EXHAUSTED` | `3` | No eligible resource or `--also` slot for `select`; honor `details.on_exhausted` and `next_cooldown_expiry` (never degrade protected roles). |
-| `CAPACITY_EXHAUSTED` | `3` | `acquire` hit capacity or probing cap `1`; inspect `details.holders[]` (or whole-run `resource status --run <run_id>` when shared probing blocks a sibling) and wait, or on a multi-resource probing batch (`details.scope_id`) retry with at most `1` resource within that scope. |
-| `RESOURCE_COOLDOWN` | `3` | `acquire` targeted an unexpired cooldown; wait until `details.cooldown_until`. |
+| `RESOURCE_EXHAUSTED` | `3` | No eligible available model route. Honor `details.on_exhausted` and inspect `skipped` / `next_cooldown_expiry`. |
+| `CAPACITY_EXHAUSTED` | `3` | Slot capacity reached. Inspect `details.holders` and `blocked_by` for combined requests. |
 | `DEPENDENCY_CYCLE` | `3` | Cycle in `--after`/`--add-after`/`retry` (`details.cycle_nodes`); fix edges via `amend`. |
 | `AMBIGUOUS_ACTIVE_RUN` | `3` | `>= 2` candidate runs; pass explicit `<root_id>` / `--run` / `--node`. |
 | `UNSUPPORTED_SCHEMA_VERSION` | `3` | Incompatible DB schema; open with matching launcher/binary pair (see §1). |
 | `DATABASE_ERROR` | `3` | SQLite/integrity failure; inspect `details` and DB health. |
 | `IO_ERROR` | `3` | Filesystem/path error (`--state`, cwd, or `trace --html`); fix path/permissions. |
 | `NOT_FOUND` | `4` | Missing DB or entity (`run`/`node`/`ask`/`note`/`resource`/`role`/`target`); verify via `tree`/`show`/`note list`/`resource status`. |
-| `CONFLICT` | `5` | `expected_attempt` -> lease lost, **stop turn**; `expected_target_attempt` -> discard stale `fail`; `expected_contract_version` -> `show`, align, re-submit; `sqlite_error` -> bounded backoff retry; also existing `--html` target, non-`open` ask, superseded note, `--key`/lease collision, or removing leased resources in `resource set`. |
+| `CONFLICT` | `5` | `expected_attempt` -> lease lost, **stop turn**; `expected_target_attempt` -> discard stale `fail`; `expected_contract_version` -> `show`, align, re-submit; `sqlite_error` -> bounded backoff retry; also existing `--html` target, non-`open` ask, superseded note, `--key`/lease collision, a changed holder attempt, or removing or rebinding leased targets in `resource set`. |
 
 ### Exit Codes
 

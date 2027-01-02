@@ -129,10 +129,12 @@ fn schema_admission_and_cli_surface() {
             "nodes",
             "notes",
             "resource_cooldowns",
-            "resource_leases",
-            "resource_providers",
+            "resource_quota_groups",
             "resource_roles",
-            "resources",
+            "resource_route_leases",
+            "resource_routes",
+            "resource_slot_leases",
+            "resource_slots",
             "runs"
         ]
     );
@@ -149,6 +151,7 @@ fn schema_admission_and_cli_surface() {
     ] {
         c.err(&[command], 2, "USAGE_ERROR");
     }
+    c.err(&["resource", "select"], 2, "USAGE_ERROR");
     let root = c.ok(&["tree"])["runs"][0]["root_node_id"]
         .as_str()
         .unwrap()

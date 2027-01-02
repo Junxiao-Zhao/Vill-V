@@ -34,7 +34,6 @@ define_rule_codes! {
     InvalidStatus => "INVALID_STATUS",
     IoError => "IO_ERROR",
     NotReady => "NOT_READY",
-    ResourceCooldown => "RESOURCE_COOLDOWN",
     ResourceExhausted => "RESOURCE_EXHAUSTED",
     UnsupportedSchemaVersion => "UNSUPPORTED_SCHEMA_VERSION",
 }
@@ -122,6 +121,16 @@ impl VlvError {
             | Self::Conflict { message, .. }
             | Self::RuleRejected { message, .. } => message,
         }
+    }
+
+    pub(crate) fn insert_detail(&mut self, key: &str, value: Value) {
+        let details = match self {
+            Self::UsageError { details, .. }
+            | Self::NotFound { details, .. }
+            | Self::Conflict { details, .. }
+            | Self::RuleRejected { details, .. } => details,
+        };
+        details.get_or_insert_with(|| json!({}))[key] = value;
     }
 
     pub fn details(&self) -> Option<&Value> {

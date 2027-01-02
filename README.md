@@ -83,11 +83,11 @@ The four topology modes live in [skills/villv/references/topologies.md](skills/v
 
 Current paired release: **`0.1.0-beta.7`** (`vlv` binary + `skills/` family, SQLite `user_version = 5`).
 
-> **Before upgrading or overwriting an existing install:** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. New runs start on schema v5 with grouped resource preferences and cost-adjusted selection. Beta.7 reads v3 and v4 runs without migrating them. For writes, use the paired Beta.4 binaries for v3 and Beta.5 or Beta.6 binaries for v4. `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
+> **Before upgrading or overwriting an existing install,** keep a copy of the previous launcher/binary pair and leave existing runs in their original `--state <dir>`. Start v5 in a fresh state directory using the orthogonal routing policy with `quota_groups`, `models`, `roles` and `slots`. This applies when moving from v4 or from an unpublished v5 build. See the [resource policy example](skills/villv/references/cli-reference.md#resource-pool-commands-vlv-resource). Beta.7 reads v3 and v4 runs without migrating them. For writes, use the paired Beta.4 binaries for v3 and Beta.5 or Beta.6 binaries for v4. `0.1.0-beta.1` runs (schema v2) still require their preserved Beta.1 pair. See [CLI reference §1](skills/villv/references/cli-reference.md#1-version-launcher--environment-variables) for compatibility and legacy continuation.
 
 Download the standalone CLI from [Releases](https://github.com/Junxiao-Zhao/Vill-V/releases). Choose Linux, macOS or Windows and `amd64` (x86-64) or `arm64` (AArch64). Rename it to `vlv` (`vlv.exe` on Windows). On Linux and macOS run `chmod +x vlv`. For agent integration, get the matching `skills/` directory separately from the same tag.
 
-Building from source requires Git and Rust/Cargo. The launcher uses POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). The [CLI quick start](#cli-quick-start) uses Bash and `jq`. Only the optional [trace comparison](skills/reflexivity/scripts/compare.py) and [Directly-Follows Graph](skills/reflexivity/scripts/dfg.py) scripts need Python 3 and its standard library.
+Building from source requires Git and Rust/Cargo. The launcher uses POSIX `sh` (`bin/vlv`) or Windows PowerShell 7.3+ `pwsh` (`bin/vlv.ps1`). The [CLI quick start](#cli-quick-start) uses Bash and `jq`. The [trace comparison](skills/reflexivity/scripts/compare.py) and [Directly-Follows Graph](skills/reflexivity/scripts/dfg.py) scripts and the integration suite that exercises them require Python 3 and its standard library.
 
 Build the CLI from the [source repository](https://github.com/Junxiao-Zhao/Vill-V) and check that the launcher finds it.
 
@@ -104,7 +104,13 @@ export VLV="$PWD/skills/villv/bin/vlv"
 "$VLV" resource acquire --help
 ```
 
-Confirm `--version` prints `0.1.0-beta.7`, `show --help` lists `--brief`, `trace --help` lists `--run` and `--html`, `resource acquire --help` lists `--wait`, and `resource --help` lists `set`, `status`, `select`, `acquire`, `release`, `cooldown`, and `recover`. After exporting `VLV_BIN` and `VLV` above, you can run the [CLI quick start](#cli-quick-start) from any directory in the same shell.
+Confirm `--version` prints `0.1.0-beta.7`, `show --help` lists `--brief`, `trace --help` lists `--run` and `--html`, `resource acquire --help` lists `--wait`, and `resource --help` lists `set`, `status`, `acquire`, `release`, `cooldown`, and `recover`. After exporting `VLV_BIN` and `VLV` above, you can run the [CLI quick start](#cli-quick-start) from any directory in the same shell.
+
+Run the local checks with the Rust `rustfmt` and `clippy` components and Python 3 on `PATH`.
+
+```bash
+cargo fmt --all -- --check && cargo clippy --locked --all-targets && cargo test --locked
+```
 
 To make the family available to your agent, complete both steps.
 

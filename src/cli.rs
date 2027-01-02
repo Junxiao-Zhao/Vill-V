@@ -15,8 +15,8 @@ use crate::{
     model::{
         AmendArgs, AnswerArgs, AskArgs, CancelArgs, FailArgs, InitArgs, NextArgs, NoteAddArgs,
         NoteListArgs, ReportArgs, ResourceAcquireArgs, ResourceCooldownArgs, ResourceRecoverArgs,
-        ResourceReleaseArgs, ResourceSelectArgs, ResourceSetArgs, ResourceStatusArgs, ResumeArgs,
-        RetryArgs, ShowArgs, SpawnArgs, TraceArgs, TreeArgs,
+        ResourceReleaseArgs, ResourceSetArgs, ResourceStatusArgs, ResumeArgs, RetryArgs, ShowArgs,
+        SpawnArgs, TraceArgs, TreeArgs,
     },
     ops::{collab, execution, lifecycle, resource, trace, views},
     protocol::{render_error, render_success, resolve_state_dir, CommandOutput},
@@ -117,13 +117,11 @@ enum ResourceCommand {
     Set(ResourceSetArgs),
     /// Inspect effective resource health, capacity, leases, and active node count
     Status(ResourceStatusArgs),
-    /// Select an eligible resource for a role, optionally acquiring it atomically
-    Select(ResourceSelectArgs),
-    /// Atomically acquire leases on one or more resources
+    /// Preview or atomically acquire a model route by role and/or external slots
     Acquire(ResourceAcquireArgs),
     /// Release leases held by a node
     Release(ResourceReleaseArgs),
-    /// Place a resource, quota group, or provider into cooldown
+    /// Place a model route, quota group, or provider into cooldown
     Cooldown(ResourceCooldownArgs),
     /// Clear cooldown or probing state back to available
     Recover(ResourceRecoverArgs),
@@ -162,9 +160,6 @@ impl Command {
             Self::Resource {
                 command: ResourceCommand::Status(args),
             } => ("resource status", resource::cmd_status(state, args)),
-            Self::Resource {
-                command: ResourceCommand::Select(args),
-            } => ("resource select", resource::cmd_select(state, actor, args)),
             Self::Resource {
                 command: ResourceCommand::Acquire(args),
             } => (

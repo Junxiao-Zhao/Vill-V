@@ -43,7 +43,7 @@ text_enum!(NoteScope { Run => "run", Subtree => "subtree" });
 text_enum!(OnExhausted { PauseWait => "pause_wait", Escalate => "escalate" });
 text_enum!(CooldownScope {
     Auto => "auto",
-    Resource => "resource",
+    Route => "route",
     QuotaGroup => "quota-group",
     Provider => "provider"
 });
@@ -487,10 +487,6 @@ pub struct TraceArgs {
     pub html: Option<PathBuf>,
 }
 
-fn default_empty_object() -> Value {
-    json!({})
-}
-
 fn default_cost_factor() -> f64 {
     1.0
 }
@@ -499,64 +495,139 @@ fn default_on_exhausted() -> OnExhausted {
     OnExhausted::PauseWait
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+fn non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+fn object_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(T);
+
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+            impl<'de, T: Deserialize<'de>> de::Visitor<'de> for ObjectVisitor<T> {
+                type Value = Object<T>;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a JSON object")
+                }
+
+                fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Object)
+                }
+            }
+
+            deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+        }
+    }
+
+    BTreeMap::<String, Object<T>>::deserialize(deserializer).map(|map| {
+        map.into_iter()
+            .map(|(id, Object(value))| (id, value))
+            .collect()
+    })
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourcePolicyInput {
+    #[serde(default, deserialize_with = "non_null")]
     pub tier_order: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_map")]
     pub quota_groups: BTreeMap<String, QuotaGroupInput>,
-    #[serde(default)]
-    pub providers: BTreeMap<String, ProviderPolicyInput>,
-    #[serde(default)]
-    pub resources: BTreeMap<String, ResourceDefInput>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_map")]
+    pub models: BTreeMap<String, RoutingModelInput>,
+    #[serde(default, deserialize_with = "object_map")]
     pub roles: BTreeMap<String, RolePolicyInput>,
+    #[serde(default, deserialize_with = "object_map")]
+    pub slots: BTreeMap<String, SlotInput>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaGroupInput {
+    #[serde(
+        default,
+        deserialize_with = "non_null",
+        rename(serialize = "provider_id")
+    )]
+    pub provider: Option<String>,
+    #[serde(default = "default_cost_factor")]
     pub weight: f64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderPolicyInput {
     #[serde(default)]
     pub disabled: bool,
-    pub allowlist: Option<Vec<String>>,
-    pub denylist: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "non_null")]
+    pub effort_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ResourceDefInput {
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub model_id: Option<String>,
+pub struct RoutingModelInput {
+    #[serde(default, deserialize_with = "non_null")]
+    pub tier: Option<String>,
     #[serde(default = "default_cost_factor")]
     pub cost_factor: f64,
-    pub quota_group: Option<String>,
-    pub tier: Option<String>,
-    pub quota_class: Option<String>,
-    pub capacity: u32,
+    #[serde(default)]
+    pub scarce: bool,
+    #[serde(default, deserialize_with = "non_null")]
     pub allowed_roles: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "non_null")]
     pub disallowed_roles: Option<Vec<String>>,
-    #[serde(default = "default_empty_object")]
-    pub options: Value,
+    #[serde(deserialize_with = "object_map")]
+    pub routes: BTreeMap<String, RouteInput>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum HostOptionValue {
+    String(String),
+    Bool(bool),
+    Number(serde_json::Number),
+}
+
+pub type HostOptions = BTreeMap<String, HostOptionValue>;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteInput {
+    pub capacity: u32,
+    #[serde(default, deserialize_with = "non_null")]
+    pub dispatch_model: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
+    pub cost_factor: Option<f64>,
+    #[serde(default, deserialize_with = "non_null")]
+    pub scarce: Option<bool>,
+    #[serde(default)]
+    pub options: HostOptions,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotInput {
+    pub capacity: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RolePolicyInput {
+    #[serde(default, deserialize_with = "non_null")]
     pub min_tier: Option<String>,
-    #[serde(default)]
     pub prefer: Vec<Vec<String>>,
+    #[serde(default, deserialize_with = "non_null")]
     pub recommended_effort: Option<String>,
     #[serde(default)]
     pub allow_scarce: bool,
     #[serde(default)]
-    pub effort_overrides: BTreeMap<String, String>,
+    pub overrides: BTreeMap<String, HostOptions>,
     #[serde(default = "default_on_exhausted")]
     pub on_exhausted: OnExhausted,
 }
@@ -582,54 +653,41 @@ pub struct ResourceStatusArgs {
     /// Run to inspect (defaults to the sole non-terminal run)
     #[arg(long)]
     pub run: Option<String>,
-    /// Filter by resource ID
+    /// Filter by model route ID
     #[arg(long)]
-    pub resource: Option<String>,
+    pub route: Option<String>,
+    /// Filter by slot ID
+    #[arg(long)]
+    pub slot: Option<String>,
     /// Filter by lease holder node ID
     #[arg(long)]
     pub node: Option<String>,
 }
 
 #[derive(Args)]
-pub struct ResourceSelectArgs {
-    /// Role name to select a resource for
-    #[arg(long)]
-    pub role: String,
-    /// Exclude specific resource IDs (repeatable)
-    #[arg(long)]
-    pub exclude: Vec<String>,
-    /// Exclude resources by logical model ID (model_id, defaulting to model) (repeatable)
-    #[arg(long)]
-    pub exclude_model: Vec<String>,
-    /// Atomically acquire the selected resource (and any --also slots)
-    #[arg(long)]
-    pub acquire: bool,
-    /// Lease holder node ID when --acquire is set (defaults to --as actor)
-    #[arg(long = "for", requires = "acquire", value_name = "NODE_ID")]
-    pub for_node: Option<String>,
-    /// Additional slot/resource IDs to acquire atomically with the selected resource (repeatable)
-    #[arg(long, requires = "acquire", value_name = "RESOURCE_ID")]
-    pub also: Vec<String>,
-    /// Wait up to 15 minutes for transient capacity/probing/cooldown to clear before failing (requires --acquire)
-    #[arg(long, requires = "acquire")]
-    pub wait: bool,
-    /// Run to inspect (defaults to the sole non-terminal run or actor's run)
-    #[arg(long)]
-    pub run: Option<String>,
-    /// Attempt returned by the acting node's own resume (required for non-root actors with --acquire)
-    #[arg(long)]
-    pub attempt: Option<u64>,
-}
-
-#[derive(Args)]
 pub struct ResourceAcquireArgs {
-    /// One or more resource IDs to acquire atomically
-    #[arg(required = true, value_name = "RESOURCE_ID")]
-    pub resources: Vec<String>,
-    /// Lease holder node ID (defaults to --as actor)
+    /// Model routing role (requires --for outside a preview)
+    #[arg(long, required_unless_present = "slot")]
+    pub role: Option<String>,
+    /// Exclude an exact route ID (repeatable)
+    #[arg(long, requires = "role", value_name = "ROUTE_ID")]
+    pub exclude: Vec<String>,
+    /// Exclude every route for matching logical or dispatch model IDs (repeatable)
+    #[arg(long, requires = "role", value_name = "TOKEN")]
+    pub exclude_model: Vec<String>,
+    /// Acquire a non-model slot atomically with the rest of the request (repeatable)
+    #[arg(long, value_name = "SLOT_ID")]
+    pub slot: Vec<String>,
+    /// Lease holder node ID (defaults to --as for slots alone)
     #[arg(long = "for", value_name = "NODE_ID")]
     pub for_node: Option<String>,
-    /// Wait up to 15 minutes for transient capacity/probing/cooldown to clear before failing
+    /// Preview current eligibility and capacity without leasing
+    #[arg(long, conflicts_with_all = ["for_node", "wait", "attempt"])]
+    pub dry_run: bool,
+    /// Run to inspect or assert for this request
+    #[arg(long)]
+    pub run: Option<String>,
+    /// Wait up to 15 minutes for transient contention
     #[arg(long)]
     pub wait: bool,
     /// Attempt returned by the acting node's own resume (required for non-root actors)
@@ -639,11 +697,14 @@ pub struct ResourceAcquireArgs {
 
 #[derive(Args)]
 pub struct ResourceReleaseArgs {
-    /// Resource IDs to release (mutually exclusive with --all)
-    #[arg(value_name = "RESOURCE_ID", conflicts_with = "all")]
-    pub resources: Vec<String>,
+    /// Release the holder's model route lease
+    #[arg(long, required_unless_present_any = ["all", "slot"])]
+    pub model: bool,
+    /// Release leases for these non-model slots (repeatable)
+    #[arg(long, value_name = "SLOT_ID")]
+    pub slot: Vec<String>,
     /// Release all leases held by the holder node
-    #[arg(long, conflicts_with = "resources")]
+    #[arg(long, conflicts_with_all = ["model", "slot"])]
     pub all: bool,
     /// Lease holder node ID (defaults to --as actor)
     #[arg(long = "for", value_name = "NODE_ID")]
@@ -655,7 +716,7 @@ pub struct ResourceReleaseArgs {
 
 #[derive(Args)]
 pub struct ResourceCooldownArgs {
-    /// Target resource ID, quota group, or provider ID
+    /// Target model route ID, quota group, or provider ID
     pub target: String,
     /// Cooldown scope resolution mode
     #[arg(long, default_value = "auto")]
@@ -679,7 +740,7 @@ pub struct ResourceCooldownArgs {
 
 #[derive(Args)]
 pub struct ResourceRecoverArgs {
-    /// Target resource ID, quota group, or provider ID
+    /// Target model route ID, quota group, or provider ID
     pub target: String,
     /// Cooldown scope resolution mode
     #[arg(long, default_value = "auto")]

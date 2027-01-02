@@ -24,7 +24,7 @@ pub enum WriteAction<'a> {
     Answer(&'a str),
     NoteAdd,
     ResourceSet,
-    ResourceAcquire,
+    ResourceAcquire { model: bool },
     ResourceRelease,
     ResourceCooldown,
     ResourceRecover,
@@ -45,7 +45,7 @@ impl WriteAction<'_> {
             Self::Answer(_) => "answer",
             Self::NoteAdd => "note add",
             Self::ResourceSet => "resource set",
-            Self::ResourceAcquire => "resource acquire",
+            Self::ResourceAcquire { .. } => "resource acquire",
             Self::ResourceRelease => "resource release",
             Self::ResourceCooldown => "resource cooldown",
             Self::ResourceRecover => "resource recover",
@@ -102,7 +102,8 @@ pub fn authorize_write(
         AmendNode => "the direct parent or the root node",
         Answer(_) | ResourceSet => "the root node",
         NoteAdd => "the target node itself or the root node",
-        ResourceAcquire | ResourceRelease => {
+        ResourceAcquire { model: true } => "the holder node's direct parent or the root node",
+        ResourceAcquire { model: false } | ResourceRelease => {
             "the holder node itself, its direct parent, or the root node"
         }
         ResourceCooldown | ResourceRecover => "any active node in the run",
@@ -113,7 +114,7 @@ pub fn authorize_write(
             None => format!("the root node {root_id}"),
         },
         Answer(_) | ResourceSet => format!("the root node {root_id}"),
-        ResourceAcquire | ResourceRelease => match parent_id {
+        ResourceAcquire { model: false } | ResourceRelease => match parent_id {
             Some(parent_id) => {
                 format!("{target_id}, its direct parent {parent_id}, or root node {root_id}")
             }
@@ -151,7 +152,12 @@ pub fn authorize_write(
         AmendNode => is_root || parent_id == Some(actor_id),
         Answer(_) | ResourceSet => is_root,
         NoteAdd => self_target || is_root,
-        ResourceAcquire | ResourceRelease => self_target || is_root || parent_id == Some(actor_id),
+        ResourceAcquire { model: true } => {
+            !self_target && !target_is_root && (is_root || parent_id == Some(actor_id))
+        }
+        ResourceAcquire { model: false } | ResourceRelease => {
+            self_target || is_root || parent_id == Some(actor_id)
+        }
         ResourceCooldown | ResourceRecover => true,
     };
     if !allowed_actor {
@@ -187,6 +193,8 @@ pub fn authorize_write(
             } else {
                 format!("actor {actor_id} cannot fail root {target_id}; the fail command requires a strict ancestor")
             }
+        } else if action == (ResourceAcquire { model: true }) && self_target {
+            "resource acquire --role is only for acquiring a model for a child node; use --for <child_id>".into()
         } else if action == FailNode && self_target {
             if actor.status == Active {
                 let report_cmd = format_command(
@@ -265,7 +273,8 @@ pub fn authorize_write(
     }
 
     let check_asks = action == SpawnChild
-        || (action == ResourceAcquire && target_node.is_some_and(|node| node.status == Pending))
+        || (matches!(action, ResourceAcquire { .. })
+            && target_node.is_some_and(|node| node.status == Pending))
         || (!is_root
             && !matches!(
                 action,

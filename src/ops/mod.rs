@@ -47,13 +47,7 @@ fn json_schema_fields(label: &str) -> (&'static [&'static str], &'static [&'stat
         ),
         "resource_policy" => (
             &[],
-            &[
-                "tier_order",
-                "quota_groups",
-                "providers",
-                "resources",
-                "roles",
-            ],
+            &["tier_order", "quota_groups", "models", "slots", "roles"],
         ),
         _ => unreachable!("JSON input labels must identify a contract, report, or resource_policy"),
     }

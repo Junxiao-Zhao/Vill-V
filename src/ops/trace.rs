@@ -291,16 +291,29 @@ pub fn cmd_trace(state: &Path, args: TraceArgs) -> Result<CommandOutput, VlvErro
     ))
 }
 
+fn resource_key(value: &Value) -> Option<(Option<&str>, &str)> {
+    if let Some(kind) = value["target_kind"].as_str() {
+        value["target_id"].as_str().map(|id| (Some(kind), id))
+    } else {
+        value["resource_id"].as_str().map(|id| (None, id))
+    }
+}
+
+#[derive(Default)]
+struct ResourceCounts {
+    capacity: Option<u64>,
+    active: usize,
+    peak: usize,
+    acquisitions: usize,
+    cooldowns: usize,
+}
+
 fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
     let mut conn = db::open_db_readonly(state)?;
     let schema_version = db::db_schema_version(&conn)?;
     let tx = conn.transaction()?;
     let run = db::get_run(&tx, run_id)?;
-    let pool = if schema_version >= 4 {
-        Some(resource::load_pool_state(&tx, run_id)?)
-    } else {
-        None
-    };
+    let pool = resource::load_trace_pool(&tx, run_id, schema_version)?;
     let rows: Vec<(NodeRecord, Option<String>)> = db::query(
         &tx,
         "SELECT * FROM nodes WHERE run_id = ?1 ORDER BY rowid",
@@ -684,23 +697,27 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
         ask_summary["total_wait_ms"] = json!(ask_summary["total_wait_ms"].as_i64().unwrap() + ms);
     }
 
-    let trace_resources = match &pool {
-        Some(pool) => resource::resource_snapshot_json(pool, cutoff, None, None),
-        None => Vec::new(),
-    };
+    let trace_resources = pool
+        .as_ref()
+        .map_or_else(Vec::new, |pool| pool.snapshot(cutoff));
     let mut leased_holders: BTreeSet<String> = BTreeSet::new();
     let mut active_leases_by_holder: BTreeMap<String, usize> = BTreeMap::new();
     let mut open_claim_nodes: BTreeSet<String> = BTreeSet::new();
-    let mut active_by_res: BTreeMap<String, usize> = BTreeMap::new();
-    let mut peak_by_res: BTreeMap<String, usize> = BTreeMap::new();
-    let mut acq_by_res: BTreeMap<String, usize> = BTreeMap::new();
-    let mut cd_count_by_res: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stats: BTreeMap<_, _> = trace_resources
+        .iter()
+        .map(|item| {
+            let key = resource_key(item).expect("resource snapshot has an identity");
+            (
+                key,
+                ResourceCounts {
+                    capacity: item["capacity"].as_u64(),
+                    ..ResourceCounts::default()
+                },
+            )
+        })
+        .collect();
     let mut open_cooldowns: BTreeMap<(String, String), (String, i64, String)> = BTreeMap::new();
     let mut cooldown_intervals: Vec<Value> = Vec::new();
-    let mut seen_res_ids: BTreeSet<String> = pool
-        .as_ref()
-        .map(|p| p.resources.keys().cloned().collect())
-        .unwrap_or_default();
 
     for e in &events {
         match e.kind.as_str() {
@@ -763,15 +780,11 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
                                 leased_holders.insert(holder.to_owned());
                             }
                         }
-                        if let Some(rid) = l.get("resource_id").and_then(Value::as_str) {
-                            seen_res_ids.insert(rid.to_owned());
-                            let cur = active_by_res.entry(rid.to_owned()).or_default();
-                            *cur += 1;
-                            let peak = peak_by_res.entry(rid.to_owned()).or_default();
-                            if *cur > *peak {
-                                *peak = *cur;
-                            }
-                            *acq_by_res.entry(rid.to_owned()).or_default() += 1;
+                        if let Some(key) = resource_key(l) {
+                            let count = stats.entry(key).or_default();
+                            count.active += 1;
+                            count.peak = count.peak.max(count.active);
+                            count.acquisitions += 1;
                         }
                     }
                 }
@@ -785,9 +798,9 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
                                 .or_default();
                             *cur = cur.saturating_sub(1);
                         }
-                        if let Some(rid) = l.get("resource_id").and_then(Value::as_str) {
-                            let cur = active_by_res.entry(rid.to_owned()).or_default();
-                            *cur = cur.saturating_sub(1);
+                        if let Some(key) = resource_key(l) {
+                            let count = stats.entry(key).or_default();
+                            count.active = count.active.saturating_sub(1);
                         }
                     }
                 }
@@ -821,8 +834,8 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
                 }
                 if let Some(affected) = e.data.get("affected_resources").and_then(Value::as_array) {
                     for rid in affected.iter().filter_map(Value::as_str) {
-                        seen_res_ids.insert(rid.to_owned());
-                        *cd_count_by_res.entry(rid.to_owned()).or_default() += 1;
+                        let kind = (schema_version >= 5).then_some("route");
+                        stats.entry((kind, rid)).or_default().cooldowns += 1;
                     }
                 }
             }
@@ -862,30 +875,32 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
             "reason": reason,
         }));
     }
-    let per_resource: Vec<Value> = seen_res_ids
+    let per_resource: Vec<Value> = stats
         .into_iter()
-        .map(|rid| {
-            let cap = pool
-                .as_ref()
-                .and_then(|p| p.resources.get(&rid))
-                .map(|r| r.capacity);
-            json!({
-                "resource_id": rid,
-                "capacity": cap,
-                "peak_leases": peak_by_res.get(&rid).copied().unwrap_or(0),
-                "total_acquisitions": acq_by_res.get(&rid).copied().unwrap_or(0),
-                "cooldown_count": cd_count_by_res.get(&rid).copied().unwrap_or(0),
-            })
+        .map(|((kind, id), count)| {
+            let mut data = json!({
+                "resource_id": id,
+                "capacity": count.capacity,
+                "peak_leases": count.peak,
+                "total_acquisitions": count.acquisitions,
+                "cooldown_count": count.cooldowns,
+            });
+            if let Some(kind) = kind {
+                data["target_kind"] = json!(kind);
+                data["target_id"] = json!(id);
+            }
+            data
         })
         .collect();
+    let (active_leases, active_cooldowns) = pool.as_ref().map_or((0, 0), |pool| pool.counts());
     let unleased_claimed_leaves = leaves
         .iter()
         .filter(|n| !n.intervals.is_empty() && !leased_holders.contains(&n.record.id))
         .count();
     let resource_summary = json!({
         "configured_resources": trace_resources.len(),
-        "active_leases": pool.as_ref().map_or(0, |p| p.leases.len()),
-        "active_cooldowns": pool.as_ref().map_or(0, |p| p.cooldowns.len()),
+        "active_leases": active_leases,
+        "active_cooldowns": active_cooldowns,
         "unleased_claimed_leaves": unleased_claimed_leaves,
         "per_resource": per_resource,
         "cooldown_intervals": cooldown_intervals,
