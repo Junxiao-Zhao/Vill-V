@@ -879,7 +879,6 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
         .into_iter()
         .map(|((kind, id), count)| {
             let mut data = json!({
-                "resource_id": id,
                 "capacity": count.capacity,
                 "peak_leases": count.peak,
                 "total_acquisitions": count.acquisitions,
@@ -888,6 +887,8 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
             if let Some(kind) = kind {
                 data["target_kind"] = json!(kind);
                 data["target_id"] = json!(id);
+            } else {
+                data["resource_id"] = json!(id);
             }
             data
         })

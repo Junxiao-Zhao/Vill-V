@@ -243,13 +243,14 @@ fn trace_resources_and_v3_v4_readonly_compatibility() {
     assert_eq!(
         summary["per_resource"],
         json!([
-            {"resource_id": "g/m", "target_kind": "route", "target_id": "g/m", "capacity": null, "peak_leases": 2, "total_acquisitions": 3, "cooldown_count": 1},
-            {"resource_id": "aux", "target_kind": "slot", "target_id": "aux", "capacity": null, "peak_leases": 1, "total_acquisitions": 1, "cooldown_count": 0},
-            {"resource_id": "g/m", "target_kind": "slot", "target_id": "g/m", "capacity": 1, "peak_leases": 1, "total_acquisitions": 1, "cooldown_count": 0},
+            {"target_kind": "route", "target_id": "g/m", "capacity": null, "peak_leases": 2, "total_acquisitions": 3, "cooldown_count": 1},
+            {"target_kind": "slot", "target_id": "aux", "capacity": null, "peak_leases": 1, "total_acquisitions": 1, "cooldown_count": 0},
+            {"target_kind": "slot", "target_id": "g/m", "capacity": 1, "peak_leases": 1, "total_acquisitions": 1, "cooldown_count": 0},
         ])
     );
     assert_eq!(tr5["resources"][0]["target_kind"], "slot");
     assert_eq!(tr5["resources"][0]["target_id"], "g/m");
+    assert!(tr5["resources"][0].get("resource_id").is_none());
     let release_events: Vec<_> = tr5["events"]
         .as_array()
         .unwrap()
@@ -285,6 +286,7 @@ fn trace_resources_and_v3_v4_readonly_compatibility() {
     )
     .unwrap();
     assert_eq!(trace_data["summary"]["resources"], *summary);
+    assert_eq!(trace_data["resources"], tr5["resources"]);
 
     // 2. Construct a genuine v3 database (without resource tables or tier_order_json) and verify read-only compatibility
     let c3 = Cli::new();
@@ -412,6 +414,8 @@ fn trace_resources_and_v3_v4_readonly_compatibility() {
     let (code4, env4) = c4.run(&["trace", "--run", "run1"], None);
     assert_eq!(code4, 0, "{env4}");
     assert_eq!(env4["data"]["source"]["schema_version"], 4);
+    assert_eq!(env4["data"]["resources"][0]["resource_id"], "legacy-slot");
+    assert!(env4["data"]["resources"][0].get("target_id").is_none());
     assert_eq!(
         env4["data"]["summary"]["resources"]["per_resource"],
         json!([
@@ -641,6 +645,125 @@ fn routing_policy() -> Value {
         },
         "slots": {"build": {"capacity": 1}, "aux": {"capacity": 2}}
     })
+}
+
+#[test]
+fn resource_set_rejects_a_non_root_actor() {
+    let cli = Cli::new();
+    let (_, root) = cli.init();
+    let child = cli.child(&root, "policy writer");
+    let attempt = cli.claim(&child);
+    let policy = json!({"slots": {"build": {"capacity": 1}}});
+    cli.err_stdin(
+        &[
+            "resource",
+            "set",
+            "--file",
+            "-",
+            "--as",
+            &child,
+            "--attempt",
+            &attempt,
+        ],
+        &policy.to_string(),
+        3,
+        "GUARDRAIL_VIOLATION",
+    );
+    assert_eq!(cli.ok(&["resource", "status"])["slots"], json!([]));
+}
+
+#[test]
+fn cooldown_rejects_timestamps_past_year_9999() {
+    let cli = Cli::new();
+    let (_, root) = cli.init();
+    cli.set(&root, &routing_policy());
+    for (flag, value) in [
+        ("--for", "9999999d"),
+        ("--until", "9999-12-31T23:59:59.999-12:00"),
+    ] {
+        cli.err(
+            &[
+                "resource",
+                "cooldown",
+                "a",
+                flag,
+                value,
+                "--reason",
+                "past supported range",
+                "--as",
+                &root,
+            ],
+            2,
+            "USAGE_ERROR",
+        );
+    }
+    assert_eq!(cli.ok(&["resource", "status"])["cooldowns"], json!([]));
+}
+
+#[test]
+fn resource_set_prunes_cooldowns_for_removed_quota_groups() {
+    let cli = Cli::new();
+    let (run, root) = cli.init();
+    let mut policy = routing_policy();
+    cli.set(&root, &policy);
+    cli.ok(&[
+        "resource", "cooldown", "unused", "--for", "30m", "--reason", "quota", "--as", &root,
+    ]);
+    policy["quota_groups"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unused")
+        .unwrap();
+    let set = cli.set(&root, &policy);
+    assert_eq!(set["cleared_cooldowns"], 1);
+    assert_eq!(cli.ok(&["resource", "status"])["cooldowns"], json!([]));
+    let trace = cli.ok(&["trace", "--run", &run]);
+    let recovered = trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["event_type"] == "resource_recovered")
+        .unwrap();
+    assert_eq!(recovered["data"]["scope_type"], "quota_group");
+    assert_eq!(recovered["data"]["scope_id"], "unused");
+    assert_eq!(recovered["data"]["reason"], "policy_removed");
+}
+
+#[test]
+fn trace_evaluates_route_health_at_the_snapshot_cutoff() {
+    let cli = Cli::new();
+    let (run, root) = cli.init();
+    cli.set(&root, &routing_policy());
+    let cooldown = cli.ok(&[
+        "resource",
+        "cooldown",
+        "a/vendor/main",
+        "--scope",
+        "route",
+        "--for",
+        "100ms",
+        "--reason",
+        "short cooldown",
+        "--as",
+        &root,
+    ]);
+    thread::sleep(Duration::from_millis(120));
+    let status = cli.ok(&["resource", "status", "--route", "a/vendor/main"]);
+    assert_eq!(status["routes"][0]["health"], "probing");
+    let trace = cli.ok(&["trace", "--run", &run]);
+    assert_eq!(
+        trace["window"]["cutoff_at"],
+        trace["window"]["last_event_at"]
+    );
+    let route = trace["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["target_id"] == "a/vendor/main")
+        .unwrap();
+    assert!(route.get("resource_id").is_none());
+    assert_eq!(route["health"], "cooldown");
+    assert_eq!(route["cooldown_until"], cooldown["cooldown_until"]);
 }
 
 #[test]
@@ -1353,7 +1476,7 @@ fn cooldown_probing_scope_reports_sibling_holders_and_preserves_fallbacks() {
 }
 
 #[test]
-fn wait_uses_current_capacity_and_never_crosses_a_holder_retry() {
+fn wait_uses_current_capacity_for_the_retried_holder() {
     let cli = Cli::new();
     let (_, root) = cli.init();
     cli.set(
@@ -1391,41 +1514,49 @@ fn wait_uses_current_capacity_and_never_crosses_a_holder_retry() {
         "CONFLICT",
     );
 
-    let process = cli.spawn_async(&[
-        "resource", "acquire", "--role", "worker", "--slot", "build", "--wait", "--for", &waiting,
-        "--as", &root,
-    ]);
-    thread::sleep(Duration::from_millis(350));
     cli.ok(&[
         "fail",
         &waiting,
         "--reason",
-        "retry while waiting",
+        "retry before waiting",
         "--as",
         &root,
     ]);
     cli.ok(&["retry", &waiting, "--as", &root]);
-    cli.ok(&[
-        "resource", "release", "--all", "--for", &occupier, "--as", &root,
-    ]);
-    let (exit, result) = cli.finish_async(process);
-    assert_eq!(exit, 5, "{result}");
-    assert_eq!(result["error"]["details"]["expected_holder_attempt"], 0);
-    assert_eq!(result["error"]["details"]["holder_attempt"], 1);
-    assert_eq!(cli.ok(&["resource", "status"])["leases"], json!([]));
-
-    cli.ok(&["resource", "acquire", "--slot", "build", "--as", &root]);
     let process = cli.spawn_async(&[
         "resource", "acquire", "--role", "worker", "--slot", "build", "--wait", "--for", &waiting,
         "--as", &root,
     ]);
     thread::sleep(Duration::from_millis(350));
-    cli.ok(&["resource", "release", "--slot", "build", "--as", &root]);
+    cli.ok(&[
+        "resource", "release", "--all", "--for", &occupier, "--as", &root,
+    ]);
     let (exit, result) = cli.finish_async(process);
     assert_eq!(exit, 0, "{result}");
     assert!(result["data"]["waited_ms"].as_u64().unwrap() > 0);
     assert_eq!(result["data"]["leases"].as_array().unwrap().len(), 2);
     assert_eq!(result["data"]["leases"][0]["holder_attempt"], 1);
+}
+
+#[test]
+fn unknown_role_takes_precedence_over_a_full_slot() {
+    let cli = Cli::new();
+    let (_, root) = cli.init();
+    cli.set(&root, &routing_policy());
+    let child = cli.child(&root, "waiter");
+    cli.ok(&["resource", "acquire", "--slot", "build", "--as", &root]);
+    let args = [
+        "resource", "acquire", "--role", "unknown", "--slot", "build", "--for", &child, "--as",
+        &root,
+    ];
+    for flags in [&[][..], &["--wait"][..]] {
+        let error = cli.err(&[&args[..], flags].concat(), 4, "NOT_FOUND");
+        assert_eq!(error["details"]["role_name"], "unknown");
+    }
+    assert_eq!(
+        cli.ok(&["resource", "status", "--node", &child])["leases"],
+        json!([])
+    );
 }
 
 #[test]

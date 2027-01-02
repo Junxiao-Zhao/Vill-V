@@ -1131,7 +1131,6 @@ impl TracePool {
                     );
                     data["target_kind"] = json!("route");
                     data["target_id"] = json!(id);
-                    data["resource_id"] = json!(id);
                     data
                 })
                 .chain(pool.policy.slots.iter().map(|(id, &capacity)| {
@@ -1139,7 +1138,6 @@ impl TracePool {
                         pool.slot_snapshot(id, capacity, pool.holders(LeaseKind::Slot, id, None));
                     data["target_kind"] = json!("slot");
                     data["target_id"] = json!(id);
-                    data["resource_id"] = json!(id);
                     data
                 }))
                 .collect(),
@@ -1587,6 +1585,19 @@ impl AcquireRequest<'_> {
             self.check_holder_leases(pool, ownership)?;
         }
         let full_slot = self.blocked_slot(pool, run_id)?;
+        let role = match &self.args.role {
+            Some(name) => {
+                let role = pool.policy.roles.get(name).ok_or_else(|| {
+                    let status = self.status_hint(run_id);
+                    VlvError::not_found(
+                        format!("resource role {name:?} is not configured in run {run_id}; run {status} to list configured roles"),
+                        json!({"run_id": run_id, "role_name": name}),
+                    )
+                })?;
+                Some((name, role))
+            }
+            None => None,
+        };
         let remaining_wait = match phase {
             AcquirePhase::Immediate => None,
             AcquirePhase::Preflight(deadline) | AcquirePhase::WaitWrite(deadline) => {
@@ -1601,14 +1612,7 @@ impl AcquireRequest<'_> {
 
         let now_ms = db::now_epoch_ms();
         let mut selection = None;
-        if let Some(name) = &self.args.role {
-            let role = pool.policy.roles.get(name).ok_or_else(|| {
-                let status = self.status_hint(run_id);
-                VlvError::not_found(
-                    format!("resource role {name:?} is not configured in run {run_id}; run {status} to list configured roles"),
-                    json!({"run_id": run_id, "role_name": name}),
-                )
-            })?;
+        if let Some((name, role)) = role {
             let scan = pool.scan_routes(name, role, self, exclusions, now_ms, remaining_wait);
             if scan.representatives.is_empty() {
                 let mut error = self.role_exhausted(name, role.on_exhausted, &scan);
@@ -2275,96 +2279,179 @@ pub fn cmd_recover(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model::InitArgs, ops::lifecycle::cmd_init};
+    use crate::{
+        model::{AskArgs, CancelArgs, FailArgs, InitArgs, ResumeArgs, RetryArgs, SpawnArgs},
+        ops::{
+            collab::cmd_ask,
+            execution::{cmd_cancel, cmd_fail, cmd_retry},
+            lifecycle::{cmd_init, cmd_resume, cmd_spawn},
+        },
+    };
 
-    #[test]
-    fn slot_wait_timeout_keeps_blocker_details_and_writes_no_leases() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path();
-        let init = cmd_init(
-            state,
-            InitArgs {
-                goal: Some("test wait budget".into()),
-                workspace: Some(state.to_path_buf()),
-                budget: Default::default(),
-                notify: None,
-                new_run: false,
-                contract: None,
-            },
-        )
-        .unwrap();
-        let root = init.data["node_id"].as_str().unwrap();
-        let run = init.data["run_id"].as_str().unwrap();
-        let file = state.join("policy.json");
-        std::fs::write(
-            &file,
-            r#"{"slots":{"busy":{"capacity":1},"free":{"capacity":1}}}"#,
-        )
-        .unwrap();
-        cmd_set(
-            state,
-            Some(root),
-            ResourceSetArgs {
-                file,
-                run: None,
-                reset_health: false,
-                attempt: None,
-            },
-        )
-        .unwrap();
-        let mut conn = db::open_db_existing(state).unwrap();
-        let holder = db::get_node(&conn, root).unwrap();
-        db::with_write_tx(&mut conn, |tx| {
-            write_leases(
-                tx,
-                &WriteHolder {
-                    holder: &holder,
-                    actor: &holder,
+    const WAIT_POLICY: &str = r#"{
+        "quota_groups": {"g": {}},
+        "models": {"m": {"routes": {"g": {"capacity": 1}}}},
+        "roles": {"worker": {"prefer": [["m"]]}},
+        "slots": {"busy": {"capacity": 1}, "free": {"capacity": 1}}
+    }"#;
+
+    struct WaitEnv {
+        dir: tempfile::TempDir,
+        root: String,
+        run: String,
+    }
+
+    impl WaitEnv {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let init = cmd_init(
+                dir.path(),
+                InitArgs {
+                    goal: Some("test resource wait".into()),
+                    workspace: Some(dir.path().to_path_buf()),
+                    budget: Default::default(),
+                    notify: None,
+                    new_run: false,
+                    contract: None,
                 },
-                vec![(LeaseKind::Slot, "busy")],
-                db::now_epoch_ms(),
             )
-        })
-        .unwrap();
-        let args = ResourceAcquireArgs {
-            role: None,
+            .unwrap();
+            let env = Self {
+                dir,
+                root: init.data["node_id"].as_str().unwrap().into(),
+                run: init.data["run_id"].as_str().unwrap().into(),
+            };
+            env.set_policy(WAIT_POLICY);
+            env
+        }
+
+        fn state(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn set_policy(&self, policy: &str) {
+            let file = self.state().join("policy.json");
+            std::fs::write(&file, policy).unwrap();
+            cmd_set(
+                self.state(),
+                Some(&self.root),
+                ResourceSetArgs {
+                    file,
+                    run: None,
+                    reset_health: false,
+                    attempt: None,
+                },
+            )
+            .unwrap();
+        }
+
+        fn child(&self, goal: &str) -> String {
+            cmd_spawn(
+                self.state(),
+                Some(&self.root),
+                SpawnArgs {
+                    parent: self.root.clone(),
+                    goal: Some(goal.into()),
+                    scope: None,
+                    acceptance: None,
+                    budget: Default::default(),
+                    contract: None,
+                    after: Vec::new(),
+                    key: None,
+                    attempt: None,
+                },
+            )
+            .unwrap()
+            .data["node_id"]
+                .as_str()
+                .unwrap()
+                .into()
+        }
+
+        fn resume(&self, node: &str, attempt: u64) -> u64 {
+            cmd_resume(
+                self.state(),
+                Some(node),
+                ResumeArgs {
+                    node: node.into(),
+                    attempt: Some(attempt),
+                    notes_limit: 10,
+                },
+            )
+            .unwrap()
+            .data["attempt"]
+                .as_u64()
+                .unwrap()
+        }
+
+        fn conn(&self) -> Connection {
+            db::open_db_existing(self.state()).unwrap()
+        }
+
+        fn acquire(&self, role: Option<&str>, slots: &[&str], holder: &str) {
+            let mut args = acquire_args(role, slots);
+            args.for_node = Some(holder.into());
+            cmd_acquire(self.state(), Some(&self.root), args).unwrap();
+        }
+
+        fn assert_no_leases(&self, conn: &Connection, holder: &str) {
+            assert!(db::resource_leases(conn, &self.run, Some(&[holder.into()]))
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    fn acquire_args(role: Option<&str>, slots: &[&str]) -> ResourceAcquireArgs {
+        ResourceAcquireArgs {
+            role: role.map(str::to_owned),
             exclude: Vec::new(),
             exclude_model: Vec::new(),
-            slot: vec!["free".into(), "busy".into()],
+            slot: slots.iter().map(|&slot| slot.into()).collect(),
             for_node: None,
             dry_run: false,
             run: None,
-            wait: true,
+            wait: false,
             attempt: None,
-        };
-        // A different holder is necessary for transient contention.
-        let target = crate::ops::lifecycle::cmd_spawn(
-            state,
-            Some(root),
-            crate::model::SpawnArgs {
-                parent: root.into(),
-                goal: Some("waiting child".into()),
-                scope: None,
-                acceptance: None,
-                budget: Default::default(),
-                contract: None,
-                after: Vec::new(),
-                key: None,
-                attempt: None,
-            },
-        )
-        .unwrap();
-        let child = target.data["node_id"].as_str().unwrap();
+        }
+    }
+
+    fn preflight(
+        request: &AcquireRequest<'_>,
+        conn: &mut Connection,
+        actor: &str,
+        holder: &str,
+        pinned: &mut Option<u64>,
+        deadline: Instant,
+    ) -> Result<Acquisition, VlvError> {
+        let tx = conn.transaction()?;
+        let outcome = request.evaluate_write(
+            &tx,
+            actor,
+            holder,
+            pinned,
+            AcquirePhase::Preflight(deadline),
+        )?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    #[test]
+    fn slot_wait_timeout_keeps_blocker_details_and_writes_no_leases() {
+        let env = WaitEnv::new();
+        env.acquire(None, &["busy"], &env.root);
+        let child = env.child("waiting child");
+        let slots = ["free", "busy"];
         let request = AcquireRequest {
-            state,
-            args: &args,
-            slots: vec!["free", "busy"],
+            state: env.state(),
+            args: &acquire_args(None, &slots),
+            slots: slots.to_vec(),
         };
+        let mut conn = env.conn();
         let error = acquire_wait(
             &request,
             &mut conn,
-            root,
-            child,
+            &env.root,
+            &child,
             Duration::from_millis(30),
             Duration::from_millis(10),
         )
@@ -2373,8 +2460,319 @@ mod tests {
         let details = error.details().unwrap();
         assert_eq!(details["wait_timed_out"], true);
         assert!(details["waited_ms"].as_u64().unwrap() >= 30);
-        assert_eq!(details["holders"], json!([root]));
-        assert_eq!(db::resource_leases(&conn, run, None).unwrap().len(), 1);
+        assert_eq!(details["holders"], json!([env.root]));
+        env.assert_no_leases(&conn, &child);
+    }
+
+    #[test]
+    fn mid_wait_invalidation_stops_without_writing_leases() {
+        let env = WaitEnv::new();
+        env.acquire(None, &["busy"], &env.root);
+        let actor = env.child("asking actor");
+        let reclaimed = env.child("reclaimed actor");
+        let cancelled = env.child("cancelled holder");
+
+        let check = |actor: &str, holder: &str, attempt, expected_code, change: &dyn Fn()| {
+            let mut args = acquire_args(None, &["free", "busy"]);
+            args.attempt = attempt;
+            let request = AcquireRequest {
+                state: env.state(),
+                args: &args,
+                slots: vec!["free", "busy"],
+            };
+            let mut conn = env.conn();
+            let mut pinned = None;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            assert!(matches!(
+                preflight(&request, &mut conn, actor, holder, &mut pinned, deadline).unwrap(),
+                Acquisition::Blocked { .. }
+            ));
+            change();
+            let error = preflight(&request, &mut conn, actor, holder, &mut pinned, deadline)
+                .err()
+                .expect("the next preflight must reject the invalidated request");
+            assert_eq!(error.code(), expected_code);
+            env.assert_no_leases(&conn, holder);
+        };
+
+        let attempt = env.resume(&actor, 0);
+        check(&actor, &actor, Some(attempt), "NOT_READY", &|| {
+            cmd_ask(
+                env.state(),
+                Some(&actor),
+                AskArgs {
+                    node: actor.clone(),
+                    question: "Can I continue?".into(),
+                    options: Vec::new(),
+                    context_refs: Vec::new(),
+                    attempt: Some(attempt),
+                },
+            )
+            .unwrap();
+        });
+
+        let attempt = env.resume(&reclaimed, 0);
+        check(&reclaimed, &reclaimed, Some(attempt), "CONFLICT", &|| {
+            assert_ne!(env.resume(&reclaimed, attempt), attempt);
+        });
+
+        check(&env.root, &cancelled, None, "INVALID_STATUS", &|| {
+            cmd_cancel(
+                env.state(),
+                Some(&env.root),
+                CancelArgs {
+                    node: cancelled.clone(),
+                    attempt: None,
+                    reason: None,
+                },
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn wait_write_reloads_policy_after_ready_preflight() {
+        let env = WaitEnv::new();
+        let child = env.child("waiting child");
+        let request = AcquireRequest {
+            state: env.state(),
+            args: &acquire_args(Some("worker"), &["free"]),
+            slots: vec!["free"],
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut conn = env.conn();
+        let mut pinned = None;
+        assert!(matches!(
+            preflight(
+                &request,
+                &mut conn,
+                &env.root,
+                &child,
+                &mut pinned,
+                deadline
+            )
+            .unwrap(),
+            Acquisition::Ready
+        ));
+
+        let mut replacement: Value = serde_json::from_str(WAIT_POLICY).unwrap();
+        replacement["quota_groups"]["g"]["disabled"] = json!(true);
+        env.set_policy(&replacement.to_string());
+
+        let error = db::with_write_tx(&mut conn, |tx| {
+            request.evaluate_write(
+                tx,
+                &env.root,
+                &child,
+                &mut pinned,
+                AcquirePhase::WaitWrite(deadline),
+            )
+        })
+        .err()
+        .expect("write transaction must reject the disabled pool");
+        assert_eq!(error.code(), "RESOURCE_EXHAUSTED");
+        let details = error.details().unwrap();
+        assert_eq!(
+            details["skipped"],
+            json!([{"route_id": "g/m", "reason": "quota_group_disabled"}])
+        );
+        assert!(details.get("wait_timed_out").is_none());
+        env.assert_no_leases(&conn, &child);
+    }
+
+    #[test]
+    fn wait_pins_the_holder_attempt_across_fail_and_retry() {
+        let env = WaitEnv::new();
+        env.acquire(None, &["busy"], &env.root);
+        let child = env.child("waiting child");
+        let request = AcquireRequest {
+            state: env.state(),
+            args: &acquire_args(Some("worker"), &["busy"]),
+            slots: vec!["busy"],
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut conn = env.conn();
+        let mut pinned = None;
+        assert!(matches!(
+            preflight(
+                &request,
+                &mut conn,
+                &env.root,
+                &child,
+                &mut pinned,
+                deadline
+            )
+            .unwrap(),
+            Acquisition::Blocked { .. }
+        ));
+
+        cmd_fail(
+            env.state(),
+            Some(&env.root),
+            FailArgs {
+                node: child.clone(),
+                attempt: None,
+                target_attempt: Some(0),
+                cascade: false,
+                reason: None,
+            },
+        )
+        .unwrap();
+        cmd_retry(
+            env.state(),
+            Some(&env.root),
+            RetryArgs {
+                node: child.clone(),
+                attempt: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+
+        for (behavior, phase) in [
+            (
+                TransactionBehavior::Deferred,
+                AcquirePhase::Preflight(deadline),
+            ),
+            (
+                TransactionBehavior::Immediate,
+                AcquirePhase::WaitWrite(deadline),
+            ),
+        ] {
+            let tx = conn.transaction_with_behavior(behavior).unwrap();
+            let error = request
+                .evaluate_write(&tx, &env.root, &child, &mut pinned, phase)
+                .err()
+                .expect("the original wait must reject the retried holder");
+            assert_eq!(error.code(), "CONFLICT");
+            let details = error.details().unwrap();
+            assert_eq!(details["holder_node_id"], child);
+            assert_eq!(details["expected_holder_attempt"], 0);
+            assert_eq!(details["holder_attempt"], 1);
+        }
+        env.assert_no_leases(&conn, &child);
+    }
+
+    #[test]
+    fn a_release_after_the_wait_deadline_does_not_acquire_a_lease() {
+        let env = WaitEnv::new();
+        env.acquire(None, &["busy"], &env.root);
+        let child = env.child("waiting child");
+        let request = AcquireRequest {
+            state: env.state(),
+            args: &acquire_args(None, &["busy"]),
+            slots: vec!["busy"],
+        };
+        let mut conn = env.conn();
+        let timeout = Duration::from_millis(20);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                cmd_release(
+                    env.state(),
+                    Some(&env.root),
+                    ResourceReleaseArgs {
+                        all: false,
+                        model: false,
+                        slot: vec!["busy".into()],
+                        for_node: None,
+                        attempt: None,
+                    },
+                )
+                .unwrap();
+            });
+            acquire_wait(
+                &request,
+                &mut conn,
+                &env.root,
+                &child,
+                timeout,
+                Duration::from_secs(1),
+            )
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), "CAPACITY_EXHAUSTED");
+        assert_eq!(error.details().unwrap()["wait_timed_out"], true);
+        assert!(db::resource_leases(&conn, &env.run, None)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn wait_wakes_at_short_cooldown_expiry_and_acquires_in_probing() {
+        let env = WaitEnv::new();
+        let child = env.child("waiting child");
+        let request = AcquireRequest {
+            state: env.state(),
+            args: &acquire_args(Some("worker"), &[]),
+            slots: Vec::new(),
+        };
+        let mut conn = env.conn();
+        cmd_cooldown(
+            env.state(),
+            Some(&env.root),
+            ResourceCooldownArgs {
+                target: "g/m".into(),
+                scope: CooldownScope::Route,
+                until: None,
+                for_duration: Some("300ms".into()),
+                reason: "short cooldown".into(),
+                evidence: None,
+                attempt: None,
+            },
+        )
+        .unwrap();
+
+        // Polling alone would reach the deadline before the next preflight.
+        let result = acquire_wait(
+            &request,
+            &mut conn,
+            &env.root,
+            &child,
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+        )
+        .unwrap();
+        assert_eq!(result.data["route"]["health"], "probing");
+        let lease = &result.data["leases"][0];
+        assert_eq!(lease["target_id"], "g/m");
+        assert_eq!(lease["holder_node_id"], child);
+        assert!(result.data["waited_ms"].as_u64().unwrap() >= 150);
+    }
+
+    #[test]
+    fn role_and_slot_wait_timeout_keeps_slot_and_route_blocker_details() {
+        let env = WaitEnv::new();
+        let model_holder = env.child("model holder");
+        env.acquire(Some("worker"), &[], &model_holder);
+        env.acquire(None, &["busy"], &env.root);
+        let child = env.child("waiting child");
+        let request = AcquireRequest {
+            state: env.state(),
+            args: &acquire_args(Some("worker"), &["busy"]),
+            slots: vec!["busy"],
+        };
+        let mut conn = env.conn();
+        let error = acquire_wait(
+            &request,
+            &mut conn,
+            &env.root,
+            &child,
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "RESOURCE_EXHAUSTED");
+        let details = error.details().unwrap();
+        assert_eq!(details["wait_timed_out"], true);
+        assert_eq!(details["blocked_by"], "busy");
+        assert_eq!(
+            details["skipped"],
+            json!([{
+                "route_id": "g/m", "reason": "capacity_exhausted", "holders": [model_holder],
+            }])
+        );
+        env.assert_no_leases(&conn, &child);
     }
 
     #[test]
