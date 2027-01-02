@@ -402,31 +402,36 @@ fn code_to_doc_structural_parity() {
     );
 
     // 4. Cross-platform launcher version & regex parity (POSIX sh + Windows pwsh)
+    let has_trimmed_line = |text: &str, expected: &str| text.lines().any(|l| l.trim() == expected);
     let escaped_ver = pkg_ver.replace('.', r"\.");
     let posix_launcher = fs::read_to_string(root.join("skills/villv/bin/vlv")).unwrap();
     assert!(
-        posix_launcher.contains(&format!("required_version='{pkg_ver}'")),
+        has_trimmed_line(&posix_launcher, &format!("required_version='{pkg_ver}'")),
         "skills/villv/bin/vlv required_version must match CARGO_PKG_VERSION ({pkg_ver})"
     );
     assert!(
-        posix_launcher.contains(&format!(
-            "valid = ($0 ~ /^{escaped_ver}(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$/)"
-        )),
+        has_trimmed_line(
+            &posix_launcher,
+            &format!("valid = ($0 ~ /^{escaped_ver}(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$/)")
+        ),
         "skills/villv/bin/vlv version matcher must match CARGO_PKG_VERSION ({pkg_ver})"
     );
     let ps1_launcher = fs::read_to_string(root.join("skills/villv/bin/vlv.ps1")).unwrap();
     assert!(
-        ps1_launcher.contains(&format!("$requiredVersion = '{pkg_ver}'")),
+        has_trimmed_line(&ps1_launcher, &format!("$requiredVersion = '{pkg_ver}'")),
         "skills/villv/bin/vlv.ps1 $requiredVersion must match CARGO_PKG_VERSION ({pkg_ver})"
     );
     assert!(
-        ps1_launcher.contains("$identifier = '[0-9A-Za-z-]+'"),
+        has_trimmed_line(&ps1_launcher, "$identifier = '[0-9A-Za-z-]+'"),
         "skills/villv/bin/vlv.ps1 must define the SemVer build-metadata $identifier class"
     );
     assert!(
-        ps1_launcher.contains(&format!(
-            r#"if ($version -cmatch "\A[^\S\r\n]*(?:(?:vlv|villv)[^\S\r\n]+)?{escaped_ver}(?:\+$identifier(?:\.$identifier)*)?[^\S\r\n]*(?:\r?\n)?\z")"#
-        )),
+        has_trimmed_line(
+            &ps1_launcher,
+            &format!(
+                r#"if ($version -cmatch "\A[^\S\r\n]*(?:(?:vlv|villv)[^\S\r\n]+)?{escaped_ver}(?:\+$identifier(?:\.$identifier)*)?[^\S\r\n]*(?:\r?\n)?\z") {{"#
+            )
+        ),
         "skills/villv/bin/vlv.ps1 version matcher must match CARGO_PKG_VERSION ({pkg_ver})"
     );
 
