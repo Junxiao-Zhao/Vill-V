@@ -633,7 +633,7 @@ fn build_trace_snapshot(state: &Path, run_id: &str) -> Result<Value, VlvError> {
             }
         }
     }
-    sweep.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    sweep.sort_by_key(|a| (a.0, a.1));
     let (mut active, mut peak) = (0_i64, 0_i64);
     let (mut peak_at, mut peak_offset) = (None, None);
     for (offset, delta, at) in sweep {
