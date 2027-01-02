@@ -1680,7 +1680,7 @@ impl AcquireRequest<'_> {
             .warnings
             .extend(exclusions.unmatched.iter().map(|token| {
                 warning(
-                    "UNMATCHED_EXCLUDE_MODEL",
+                    crate::protocol::WarningCode::UnmatchedExcludeModel,
                     format!(
                     "exclude-model token {token:?} matches no configured logical or dispatch model"
                 ),

@@ -77,7 +77,7 @@ pub fn cmd_ask(
         match notify(cmd, state_dir, &ask_id, &run.id, &args) {
             Ok(()) => succeeded = true,
             Err(err) => result.warnings.push(warning(
-                "NOTIFY_HOOK_FAILED",
+                crate::protocol::WarningCode::NotifyHookFailed,
                 format!("ask {ask_id} was persisted before notification (do not re-ask; if still awaiting an answer, keep node active and end this turn); notification hook failed: {err}"),
             )),
         }
@@ -347,7 +347,7 @@ pub fn cmd_note_add(
         let mut result = output("note add", data);
         if is_root && actor.id != node.id && args.scope == NoteScope::Run {
             result.warnings.push(warning(
-                "ROOT_RUN_NOTE_ON_CHILD",
+                crate::protocol::WarningCode::RootRunNoteOnChild,
                 format!(
                     "note {note_id} is attached to {} and is visible across run {}",
                     node.id, run.id
@@ -430,7 +430,7 @@ pub fn cmd_note_list(state_dir: &Path, args: NoteListArgs) -> Result<CommandOutp
     );
     if page.omitted > 0 {
         result.warnings.push(warning(
-            "NOTES_TRUNCATED",
+            crate::protocol::WarningCode::NotesTruncated,
             format!(
                 "{} note(s) omitted; pass --limit {total_matching} or filter by --topic",
                 page.omitted

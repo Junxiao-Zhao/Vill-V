@@ -136,7 +136,7 @@ fn spawn_output(
         let next_cmd = format_command(state_dir, &format!("next {parent_id}"));
         let show_cmd = format_command(state_dir, &format!("show {}", node.id));
         result.warnings.push(warning(
-            "IDEMPOTENT_REUSE_NON_PENDING",
+            crate::protocol::WarningCode::IdempotentReuseNonPending,
             format!(
                 "reused node {} is already {}; brief omitted; skip dispatch and reconcile via {next_cmd} or {show_cmd}",
                 node.id,
@@ -389,7 +389,7 @@ pub fn cmd_resume(
             }),
         );
         if node.status == NodeStatus::Active && !(entry.just_unblocked || entry.needs_attention) {
-            result.warnings.push(warning("RECLAIMED_ACTIVE_NODE",
+            result.warnings.push(warning(crate::protocol::WarningCode::ReclaimedActiveNode,
                 format!("reclaimed active node {} at attempt {attempt}; earlier workers can no longer write to this node", node.id)));
         }
         if notes.omitted > 0 {
@@ -399,7 +399,7 @@ pub fn cmd_resume(
                 &format!("note list --node {} --limit {total}", node.id),
             );
             result.warnings.push(warning(
-                "NOTES_TRUNCATED",
+                crate::protocol::WarningCode::NotesTruncated,
                 format!(
                     "{} older note(s) omitted; run {list_cmd} to inspect them",
                     notes.omitted

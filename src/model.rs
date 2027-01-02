@@ -586,12 +586,54 @@ pub struct RoutingModelInput {
     pub routes: BTreeMap<String, RouteInput>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum HostOptionValue {
     String(String),
     Bool(bool),
     Number(serde_json::Number),
+}
+
+impl<'de> Deserialize<'de> for HostOptionValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HostOptionVisitor;
+
+        impl de::Visitor<'_> for HostOptionVisitor {
+            type Value = HostOptionValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string, boolean, or finite number")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(HostOptionValue::Bool(value))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(HostOptionValue::Number(value.into()))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(HostOptionValue::Number(value.into()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(HostOptionValue::Number)
+                    .ok_or_else(|| E::invalid_value(de::Unexpected::Float(value), &self))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(HostOptionValue::String(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(HostOptionValue::String(value))
+            }
+        }
+
+        deserializer.deserialize_any(HostOptionVisitor)
+    }
 }
 
 pub type HostOptions = BTreeMap<String, HostOptionValue>;
@@ -634,7 +676,7 @@ pub struct RolePolicyInput {
 
 #[derive(Args)]
 pub struct ResourceSetArgs {
-    /// Resource policy JSON file or '-' (reads stdin until EOF; deny_unknown_fields)
+    /// Resource policy JSON file or '-' (reads stdin until EOF; optional tier_order, quota_groups, models, roles, slots; deny_unknown_fields)
     #[arg(long, value_name = "FILE|-")]
     pub file: PathBuf,
     /// Target run ID (defaults to the actor's run)

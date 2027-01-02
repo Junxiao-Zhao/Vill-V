@@ -531,7 +531,7 @@ pub fn cmd_amend(
             )?;
             if removed == 0 {
                 warnings.push(warning(
-                    "DEPENDENCY_NOT_FOUND",
+                    crate::protocol::WarningCode::DependencyNotFound,
                     format!("dependency {dep} is not attached to {}", node.id),
                 ));
             }

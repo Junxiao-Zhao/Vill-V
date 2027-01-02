@@ -7,9 +7,52 @@ use crate::error::VlvError;
 
 pub const VLV_SCHEMA: &str = "vlv/v0.1.0-beta.1";
 
+macro_rules! define_warning_codes {
+    ($( $variant:ident => $name:literal ),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum WarningCode {
+            $( $variant, )+
+        }
+
+        impl WarningCode {
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $name, )+
+                }
+            }
+        }
+
+        impl Serialize for WarningCode {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+    };
+}
+
+define_warning_codes! {
+    DependencyNotFound => "DEPENDENCY_NOT_FOUND",
+    IdempotentReuseNonPending => "IDEMPOTENT_REUSE_NON_PENDING",
+    NoActiveRuns => "NO_ACTIVE_RUNS",
+    NotesTruncated => "NOTES_TRUNCATED",
+    NotifyHookFailed => "NOTIFY_HOOK_FAILED",
+    ParentOpenAsksBlocking => "PARENT_OPEN_ASKS_BLOCKING",
+    ReclaimedActiveNode => "RECLAIMED_ACTIVE_NODE",
+    RootRunNoteOnChild => "ROOT_RUN_NOTE_ON_CHILD",
+    UnmatchedExcludeModel => "UNMATCHED_EXCLUDE_MODEL",
+}
+
+pub fn all_warning_codes() -> Vec<&'static str> {
+    let mut codes: Vec<&'static str> = WarningCode::ALL.iter().map(|c| c.as_str()).collect();
+    codes.sort_unstable();
+    codes
+}
+
 #[derive(Debug, Serialize)]
 pub struct WarningItem {
-    pub code: &'static str,
+    pub code: WarningCode,
     pub message: String,
 }
 
@@ -172,7 +215,7 @@ mod tests {
             command: "show",
             data: json!({"node_id": "n1"}),
             warnings: vec![WarningItem {
-                code: "TEST",
+                code: WarningCode::NoActiveRuns,
                 message: "test warning".into(),
             }],
         };

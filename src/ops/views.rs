@@ -86,7 +86,7 @@ pub fn cmd_show(state_dir: &Path, args: ShowArgs) -> Result<CommandOutput, VlvEr
             &format!("note list --node {} --limit {total}", node.id),
         );
         result.warnings.push(warning(
-            "NOTES_TRUNCATED",
+            crate::protocol::WarningCode::NotesTruncated,
             format!(
                 "{} older note(s) omitted; run {list_cmd} to inspect them",
                 omitted
@@ -174,7 +174,7 @@ pub fn cmd_tree(state_dir: &Path, args: TreeArgs) -> Result<CommandOutput, VlvEr
     );
     if no_active_runs {
         result.warnings.push(warning(
-            "NO_ACTIVE_RUNS",
+            crate::protocol::WarningCode::NoActiveRuns,
             "no active runs; pass --all to inspect completed or cancelled runs".into(),
         ));
     }
@@ -291,7 +291,10 @@ pub fn cmd_next(state_dir: &Path, args: NextArgs) -> Result<CommandOutput, VlvEr
                 "{suppressed_ready} ready child(ren) withheld from ready_to_start until node {}'s open asks are answered; inspect open asks via {tree_cmd} and wait for the root node to record the human's answer",
                 parent.id
             );
-            warnings.push(warning("PARENT_OPEN_ASKS_BLOCKING", message));
+            warnings.push(warning(
+                crate::protocol::WarningCode::ParentOpenAsksBlocking,
+                message,
+            ));
         }
 
         if args.explain {

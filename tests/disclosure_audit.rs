@@ -190,6 +190,20 @@ fn extract_table_first_col_backticks(section: &str) -> BTreeSet<String> {
     items
 }
 
+fn extract_all_backtick_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        tokens.push(after[..end].to_owned());
+        rest = &after[end + 1..];
+    }
+    tokens
+}
+
 fn run_vlv(state: &Path, args: &[&str]) -> (i32, Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_vlv"))
         .arg("--state")
@@ -256,12 +270,18 @@ fn forward_disclosure_byte_budgets() {
         total_bytes <= 142_000,
         "full skills/ family is {total_bytes} B (cap 142000 B)"
     );
+    let agents = fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    assert!(
+        agents.lines().count() <= 50,
+        "AGENTS.md grew to {} lines (cap 50 lines)",
+        agents.lines().count()
+    );
 }
 
 #[test]
 fn markdown_local_links_and_anchors_resolve() {
     let root = repo_root();
-    let mut docs = vec![root.join("README.md")];
+    let mut docs = vec![root.join("README.md"), root.join("AGENTS.md")];
     collect_files(&root.join("skills"), "md", &mut docs);
 
     let mut anchors_by_file: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
@@ -380,12 +400,86 @@ fn code_to_doc_structural_parity() {
         readme.contains(pkg_ver),
         "README.md must mention current CARGO_PKG_VERSION ({pkg_ver})"
     );
+
+    // 4. Cross-platform launcher version & regex parity (POSIX sh + Windows pwsh)
+    let escaped_ver = pkg_ver.replace('.', r"\.");
+    let posix_launcher = fs::read_to_string(root.join("skills/villv/bin/vlv")).unwrap();
+    assert!(
+        posix_launcher.contains(&format!("required_version='{pkg_ver}'")),
+        "skills/villv/bin/vlv required_version must match CARGO_PKG_VERSION ({pkg_ver})"
+    );
+    assert!(
+        posix_launcher.contains(&format!("^{escaped_ver}(\\+")),
+        "skills/villv/bin/vlv version regex must match CARGO_PKG_VERSION ({pkg_ver})"
+    );
+    let ps1_launcher = fs::read_to_string(root.join("skills/villv/bin/vlv.ps1")).unwrap();
+    assert!(
+        ps1_launcher.contains(&format!("$requiredVersion = '{pkg_ver}'")),
+        "skills/villv/bin/vlv.ps1 $requiredVersion must match CARGO_PKG_VERSION ({pkg_ver})"
+    );
+    assert!(
+        ps1_launcher.contains(&format!("{escaped_ver}(?:\\+")),
+        "skills/villv/bin/vlv.ps1 version regex must match CARGO_PKG_VERSION ({pkg_ver})"
+    );
+
+    // 5. Nested subcommand parity for `note` and `resource` against cli-reference.md §2 rows
+    let note_row = sec2
+        .lines()
+        .find(|l| l.trim_start().starts_with("| `note` |"))
+        .expect("expected `note` row in cli-reference.md §2");
+    let doc_note_subs: BTreeSet<String> = extract_all_backtick_tokens(note_row)
+        .into_iter()
+        .filter_map(|tok| tok.strip_prefix("note ").map(str::to_owned))
+        .collect();
+    let clap_note_subs: BTreeSet<String> =
+        villv::cli::nested_subcommands("note").into_iter().collect();
+    assert_eq!(
+        clap_note_subs, doc_note_subs,
+        "Mismatch between clap `note` subcommands and cli-reference.md §2 `note` row"
+    );
+
+    let resource_row = sec2
+        .lines()
+        .find(|l| l.trim_start().starts_with("| `resource` |"))
+        .expect("expected `resource` row in cli-reference.md §2");
+    let resource_parens = resource_row
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(inner, _)| inner)
+        .expect("expected parenthesized subcommand list in cli-reference.md §2 `resource` row");
+    let doc_resource_subs: BTreeSet<String> = extract_all_backtick_tokens(resource_parens)
+        .into_iter()
+        .collect();
+    let clap_resource_subs: BTreeSet<String> = villv::cli::nested_subcommands("resource")
+        .into_iter()
+        .collect();
+    assert_eq!(
+        clap_resource_subs, doc_resource_subs,
+        "Mismatch between clap `resource` subcommands and cli-reference.md §2 `resource` row"
+    );
+
+    // 6. Exact WarningCode parity: compiler-enforced WarningCode set == cli-reference.md §5 Warnings line
+    let warnings_line = sec5
+        .lines()
+        .find(|l| l.trim_start().starts_with("- **Warnings**:"))
+        .expect("expected Warnings bullet in cli-reference.md §5");
+    let doc_warnings: BTreeSet<String> = extract_all_backtick_tokens(warnings_line)
+        .into_iter()
+        .collect();
+    let const_warnings: BTreeSet<String> = villv::protocol::all_warning_codes()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        const_warnings, doc_warnings,
+        "Mismatch between villv::protocol::all_warning_codes() and cli-reference.md §5 Warnings line"
+    );
 }
 
 #[test]
 fn no_hardcoded_vendor_model_names_in_public_docs() {
     let root = repo_root();
-    let mut docs = vec![root.join("README.md")];
+    let mut docs = vec![root.join("README.md"), root.join("AGENTS.md")];
     collect_files(&root.join("skills"), "md", &mut docs);
 
     // Finite vendor/model-family deny-list to keep public Vill-V docs model/vendor-agnostic.
@@ -472,6 +566,81 @@ fn reverse_disclosure_cli_errors_and_brief_self_explain() {
         msg.contains("--node") && msg.contains("omit --scope") && msg.contains("--run"),
         "expected actionable hint in note list error, got: {msg}"
     );
+
+    // Missing required flags on resource acquire/release suggest all alternative flags
+    let (code, err) = run_vlv(&state, &["resource", "acquire", "--as", &root_id]);
+    assert_eq!(code, 2);
+    assert_eq!(err["error"]["code"], "USAGE_ERROR");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("--role <ROLE> (or --slot <SLOT_ID>)"),
+        "expected slot alternative hint in resource acquire error, got: {msg}"
+    );
+
+    let (code, err) = run_vlv(
+        &state,
+        &["resource", "acquire", "--exclude", "g/m1", "--as", &root_id],
+    );
+    assert_eq!(code, 2);
+    assert_eq!(err["error"]["code"], "USAGE_ERROR");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("--role <ROLE>") && !msg.contains("(or --slot <SLOT_ID>)"),
+        "expected --role without --slot alternative when --exclude is passed, got: {msg}"
+    );
+
+    let (code, err) = run_vlv(&state, &["resource", "release", "--as", &root_id]);
+    assert_eq!(code, 2);
+    assert_eq!(err["error"]["code"], "USAGE_ERROR");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("--model (or --slot <SLOT_ID> or --all)"),
+        "expected slot/all alternative hint in resource release error, got: {msg}"
+    );
+
+    // resource set --help summarizes top-level v5 JSON policy fields
+    let set_help = Command::new(env!("CARGO_BIN_EXE_vlv"))
+        .args(["resource", "set", "--help"])
+        .output()
+        .expect("failed to execute vlv resource set --help");
+    assert!(set_help.status.success());
+    let help_text = String::from_utf8_lossy(&set_help.stdout);
+    for field in ["tier_order", "quota_groups", "models", "roles", "slots"] {
+        assert!(
+            help_text.contains(field),
+            "resource set --help missing top-level field {field:?}:\n{help_text}"
+        );
+    }
+
+    // Invalid HostOptionValue types explain allowed primitives without leaking internal enum names
+    for bad_val in ["null", "[]", "{}"] {
+        let bad_policy = dir.path().join("bad_opt.json");
+        fs::write(
+            &bad_policy,
+            format!(
+                r#"{{"quota_groups":{{"g":{{}}}},"models":{{"m":{{"routes":{{"g":{{"capacity":1,"options":{{"k":{bad_val}}}}}}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let (code, err) = run_vlv(
+            &state,
+            &[
+                "resource",
+                "set",
+                "--file",
+                bad_policy.to_str().unwrap(),
+                "--as",
+                &root_id,
+            ],
+        );
+        assert_eq!(code, 2);
+        assert_eq!(err["error"]["code"], "USAGE_ERROR");
+        let msg = err["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("a string, boolean, or finite number") && !msg.contains("untagged enum"),
+            "expected clear primitive hint for invalid HostOptionValue ({bad_val}), got: {msg}"
+        );
+    }
 
     let (_, err) = run_vlv(&state, &["resource", "acquire", "--role", "missing_role"]);
     assert_eq!(err["error"]["code"], "USAGE_ERROR");

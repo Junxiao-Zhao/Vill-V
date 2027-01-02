@@ -18,7 +18,7 @@ use crate::{
     db,
     error::{RuleCode, VlvError},
     model::{NodeRecord, NodeStatus},
-    protocol::{CommandOutput, WarningItem},
+    protocol::{CommandOutput, WarningCode, WarningItem},
 };
 
 fn json_io_error(path: &Path, label: &str, error: &io::Error) -> VlvError {
@@ -130,7 +130,7 @@ fn output(command: &'static str, data: Value) -> CommandOutput {
     }
 }
 
-fn warning(code: &'static str, message: String) -> WarningItem {
+fn warning(code: WarningCode, message: String) -> WarningItem {
     WarningItem { code, message }
 }
 

@@ -109,7 +109,7 @@ Confirm `--version` prints `0.1.0-beta.7`, `show --help` lists `--brief`, `trace
 Run the local checks with the Rust `rustfmt` and `clippy` components and Python 3 on `PATH`.
 
 ```bash
-cargo fmt --all -- --check && cargo clippy --locked --all-targets && cargo test --locked
+cargo fmt --all -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
 ```
 
 To make the family available to your agent, complete both steps.
@@ -212,7 +212,7 @@ Built-in `vlv trace --run <run_id> [--html <file>]` replaces the retired standal
 
 Enable automatic formatting once per clone with `git config --local core.hooksPath .githooks` (Bash and `rustfmt` required). The hook formats staged Rust content and leaves working files untouched, so `git diff` may show formatting differences after a commit. Run `cargo fmt --all` before staging to keep both copies in sync. Path-limited commits such as `git commit -- src/lib.rs` stop if a selected file still needs formatting.
 
-GitHub Actions runs `cargo fmt --all -- --check` and `cargo test --locked` on pushes and pull requests.
+GitHub Actions runs `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked` on pushes and pull requests.
 
 Pushing a tag matching the CLI version (for example, `v0.1.0-beta.7`) also builds and checks all six binaries before publishing a [GitHub Release](https://github.com/Junxiao-Zhao/Vill-V/releases). Tags with a prerelease suffix create prereleases.
 

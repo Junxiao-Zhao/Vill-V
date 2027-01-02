@@ -61,6 +61,18 @@ pub fn top_level_subcommands() -> Vec<String> {
         .collect()
 }
 
+pub fn nested_subcommands(parent: &str) -> Vec<String> {
+    Cli::command()
+        .find_subcommand(parent)
+        .map(|cmd| {
+            cmd.get_subcommands()
+                .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+                .map(|sub| sub.get_name().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Initialize a run and its root node
@@ -327,6 +339,29 @@ fn clap_usage_error(args: &[OsString], error: &clap::Error) -> (String, VlvError
                         1,
                     );
                 }
+            }
+            "resource acquire" if diagnostic.contains("--role <ROLE>") => {
+                let has_role_only_flag = args
+                    .iter()
+                    .skip(1)
+                    .take_while(|arg| *arg != "--")
+                    .filter_map(|arg| arg.to_str())
+                    .any(|arg| {
+                        matches!(arg, "--exclude" | "--exclude-model")
+                            || arg.starts_with("--exclude=")
+                            || arg.starts_with("--exclude-model=")
+                    });
+                if !has_role_only_flag {
+                    diagnostic = diagnostic.replacen(
+                        "--role <ROLE>",
+                        "--role <ROLE> (or --slot <SLOT_ID>)",
+                        1,
+                    );
+                }
+            }
+            "resource release" if diagnostic.contains("--model") => {
+                diagnostic =
+                    diagnostic.replacen("--model", "--model (or --slot <SLOT_ID> or --all)", 1);
             }
             _ => {}
         }
