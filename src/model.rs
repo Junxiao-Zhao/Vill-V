@@ -676,7 +676,7 @@ pub struct RolePolicyInput {
 
 #[derive(Args)]
 pub struct ResourceSetArgs {
-    /// Resource policy JSON file or '-' (reads stdin until EOF; optional tier_order, quota_groups, models, roles, slots; deny_unknown_fields)
+    /// Resource policy JSON file or '-' (reads stdin until EOF; optional tier_order, quota_groups, models, roles, slots; options/overrides accept strings, booleans, or finite numbers; deny_unknown_fields)
     #[arg(long, value_name = "FILE|-")]
     pub file: PathBuf,
     /// Target run ID (defaults to the actor's run)

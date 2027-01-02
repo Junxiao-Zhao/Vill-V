@@ -409,8 +409,10 @@ fn code_to_doc_structural_parity() {
         "skills/villv/bin/vlv required_version must match CARGO_PKG_VERSION ({pkg_ver})"
     );
     assert!(
-        posix_launcher.contains(&format!("^{escaped_ver}(\\+")),
-        "skills/villv/bin/vlv version regex must match CARGO_PKG_VERSION ({pkg_ver})"
+        posix_launcher.contains(&format!(
+            "valid = ($0 ~ /^{escaped_ver}(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$/)"
+        )),
+        "skills/villv/bin/vlv version matcher must match CARGO_PKG_VERSION ({pkg_ver})"
     );
     let ps1_launcher = fs::read_to_string(root.join("skills/villv/bin/vlv.ps1")).unwrap();
     assert!(
@@ -418,8 +420,14 @@ fn code_to_doc_structural_parity() {
         "skills/villv/bin/vlv.ps1 $requiredVersion must match CARGO_PKG_VERSION ({pkg_ver})"
     );
     assert!(
-        ps1_launcher.contains(&format!("{escaped_ver}(?:\\+")),
-        "skills/villv/bin/vlv.ps1 version regex must match CARGO_PKG_VERSION ({pkg_ver})"
+        ps1_launcher.contains("$identifier = '[0-9A-Za-z-]+'"),
+        "skills/villv/bin/vlv.ps1 must define the SemVer build-metadata $identifier class"
+    );
+    assert!(
+        ps1_launcher.contains(&format!(
+            r#"if ($version -cmatch "\A[^\S\r\n]*(?:(?:vlv|villv)[^\S\r\n]+)?{escaped_ver}(?:\+$identifier(?:\.$identifier)*)?[^\S\r\n]*(?:\r?\n)?\z")"#
+        )),
+        "skills/villv/bin/vlv.ps1 version matcher must match CARGO_PKG_VERSION ({pkg_ver})"
     );
 
     // 5. Nested subcommand parity for `note` and `resource` against cli-reference.md §2 rows
